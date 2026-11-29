@@ -780,6 +780,7 @@ async function buildMergedAccountsRegistry(): Promise<{
   const upsertProfile = (entry: {
     id?: number;
     cloudUid?: string;
+    accountKey?: string;
     name: string;
     email: string;
     role: 'student' | 'teacher';
@@ -811,6 +812,7 @@ async function buildMergedAccountsRegistry(): Promise<{
     let existingId =
       (normEmail && emailToId.get(normEmail)) ||
       (entry.cloudUid && uidToId.get(entry.cloudUid)) ||
+      (entry.accountKey && uidToId.get(entry.accountKey)) ||
       entry.id;
     if (existingId && byId.has(existingId)) {
       const collisionCandidate = byId.get(existingId)!;
@@ -824,7 +826,7 @@ async function buildMergedAccountsRegistry(): Promise<{
     }
     let id =
       existingId ||
-      stableNumericId(normEmail || entry.cloudUid || entry.name || String(Math.random()));
+      stableNumericId(normEmail || entry.cloudUid || entry.accountKey || entry.name || String(Math.random()));
     while (byId.has(id)) {
       const candidate = byId.get(id)!;
       const sameEmail = Boolean(normEmail && candidate.email === normEmail);
@@ -836,6 +838,7 @@ async function buildMergedAccountsRegistry(): Promise<{
     }
     if (normEmail) emailToId.set(normEmail, id);
     if (entry.cloudUid) uidToId.set(entry.cloudUid, id);
+    if (entry.accountKey) uidToId.set(entry.accountKey, id);
 
     const prev = byId.get(id);
     const stats = allStats[String(id)];
@@ -953,8 +956,13 @@ async function buildMergedAccountsRegistry(): Promise<{
 
   for (const cu of cloudUsers) {
     upsertProfile({
-      id: cu.uid ? stableNumericId(cu.uid) : stableNumericId(cu.email),
-      cloudUid: cu.uid,
+      id: cu.uid
+        ? stableNumericId(cu.uid)
+        : cu.accountKey
+        ? stableNumericId(cu.accountKey)
+        : stableNumericId(cu.email),
+      cloudUid: cu.uid || cu.accountKey,
+      accountKey: cu.accountKey,
       name: cu.name,
       email: cu.email,
       role: cu.role,

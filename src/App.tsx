@@ -94,7 +94,11 @@ import {
   saveLocalHeroSlides,
 } from './lib/heroSlidesStore';
 import {
+  backfillMissingLeaderboardEntriesAsAdmin,
+  CloudRegisteredAccount,
   fetchCloudHeroBanners,
+  fetchCloudRegisteredUsersAsAdmin,
+  isTrustedCloudAuthUser,
   MAIN_ADMIN_EMAIL,
   pullAllSchoolAccountsAsAdmin,
   pullCloudUserProfile,
@@ -303,8 +307,8 @@ export default function App() {
     try {
       const data = await apiFetch<AdminDashboardSnapshot>('/api/admin/dashboard');
       setAdminSnapshot(data);
-    } catch {
-      // ignore transient errors
+    } catch (err) {
+      console.error('[App] fetchAdminDashboard error:', err);
     }
   }, [isPrivileged]);
 
@@ -409,30 +413,79 @@ export default function App() {
   const syncCloudSchoolMirrorNow = useCallback(async (targetEmail: string) => {
     try {
       const fbUser = auth.currentUser;
-      if (
-        !fbUser ||
-        !fbUser.emailVerified ||
-        (fbUser.email || '').trim().toLowerCase() !== MAIN_ADMIN_EMAIL ||
-        targetEmail.trim().toLowerCase() !== MAIN_ADMIN_EMAIL
-      ) {
+      if (!isTrustedCloudAuthUser(fbUser)) {
         return;
       }
-      const cloudAccounts = await pullAllSchoolAccountsAsAdmin();
+      const fbEmail = (fbUser.email || '').trim().toLowerCase();
+      const targetNorm = targetEmail.trim().toLowerCase();
+      if (!fbEmail || (targetNorm && fbEmail !== targetNorm && fbEmail !== MAIN_ADMIN_EMAIL)) {
+        return;
+      }
+
+      const [cloudAccounts, cloudUsers] = await Promise.all([
+        pullAllSchoolAccountsAsAdmin(),
+        fetchCloudRegisteredUsersAsAdmin(),
+      ]);
+
       const syncRes = await apiFetch<{
         restoredCount?: number;
         localAccounts: SchoolAccountMirrorRow[];
+        allAccountsSnapshot?: CloudRegisteredAccount[];
       }>('/api/admin/cloud-sync', {
         method: 'POST',
-        body: JSON.stringify({ cloudAccounts }),
+        body: JSON.stringify({ cloudAccounts, cloudUsers }),
       });
+
       if (syncRes.localAccounts?.length) {
         await pushSchoolAccountsAsAdmin(syncRes.localAccounts);
       }
-      if ((syncRes.restoredCount || 0) > 0) {
-        void fetchAdminDashboard();
+
+      const mergedByEmail = new Map<string, CloudRegisteredAccount>();
+      for (const cu of cloudUsers) {
+        const em = (cu.email || '').trim().toLowerCase();
+        if (em) mergedByEmail.set(em, { ...cu, email: em });
       }
-    } catch {
-      // ignore transient cloud sync errors
+      for (const sa of syncRes.allAccountsSnapshot || []) {
+        const em = (sa.email || '').trim().toLowerCase();
+        if (!em) continue;
+        const prev = mergedByEmail.get(em);
+        if (prev) {
+          mergedByEmail.set(em, {
+            ...sa,
+            uid: prev.uid || sa.uid,
+            accountKey: prev.accountKey || sa.accountKey,
+            numericId: sa.numericId || prev.numericId,
+            avatarUrl: sa.avatarUrl || prev.avatarUrl,
+            bio: sa.bio || prev.bio,
+            grade: sa.grade || prev.grade,
+            birthday: sa.birthday || prev.birthday,
+            totalPoints: Math.max(prev.totalPoints || 0, sa.totalPoints || 0),
+            quizPoints: Math.max(prev.quizPoints || 0, sa.quizPoints || 0),
+            activityPoints: Math.max(prev.activityPoints || 0, sa.activityPoints || 0),
+            quizzesCompleted: Math.max(prev.quizzesCompleted || 0, sa.quizzesCompleted || 0),
+            correctAnswers: Math.max(prev.correctAnswers || 0, sa.correctAnswers || 0),
+            questionsAnswered: Math.max(prev.questionsAnswered || 0, sa.questionsAnswered || 0),
+            avgScorePercent: Math.max(prev.avgScorePercent || 0, sa.avgScorePercent || 0),
+            bestScorePercent: Math.max(prev.bestScorePercent || 0, sa.bestScorePercent || 0),
+            fairScore: Math.max(prev.fairScore || 0, sa.fairScore || 0),
+            activityScore: Math.max(prev.activityScore || 0, sa.activityScore || 0),
+          });
+        } else {
+          mergedByEmail.set(em, { ...sa, email: em });
+        }
+      }
+
+      const backfilledCount = await backfillMissingLeaderboardEntriesAsAdmin(
+        Array.from(mergedByEmail.values()),
+        true
+      );
+
+      if ((syncRes.restoredCount || 0) > 0 || backfilledCount > 0) {
+        void fetchAdminDashboard();
+        setLeaderboardVersion((v) => v + 1);
+      }
+    } catch (err) {
+      console.error('[App] syncCloudSchoolMirrorNow error:', err);
     }
   }, [fetchAdminDashboard]);
 
@@ -760,13 +813,13 @@ export default function App() {
         } catch {
           // non-fatal cloud profile sync
         }
-        if (user.email.trim().toLowerCase() === MAIN_ADMIN_EMAIL) {
+        if (isPrivileged) {
           void syncCloudSchoolMirrorNow(user.email);
         }
       })();
     });
     return () => unsub();
-  }, [user?.id, user?.email, user?.role, user?.isAdmin, leaderboardVersion, syncCloudSchoolMirrorNow]);
+  }, [user?.id, user?.email, user?.role, user?.isAdmin, isPrivileged, leaderboardVersion, syncCloudSchoolMirrorNow]);
 
   // Real-time WebSocket for student presence & live Admin Dashboard rankings
   useEffect(() => {

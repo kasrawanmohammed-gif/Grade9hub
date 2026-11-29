@@ -34,6 +34,7 @@ import {
 } from '../lib/recoveryVault';
 import {
   backfillMissingLeaderboardEntriesAsAdmin,
+  CloudRegisteredAccount,
   consumePendingRedirectSignIn,
   fetchCloudRegisteredUsersAsAdmin,
   MAIN_ADMIN_EMAIL,
@@ -232,9 +233,10 @@ export const AuthPage: React.FC<AuthPageProps> = ({
         ]);
         const syncRes = await apiFetch<{
           localAccounts: SchoolAccountMirrorRow[];
+          allAccountsSnapshot?: CloudRegisteredAccount[];
         }>('/api/admin/cloud-sync', {
           method: 'POST',
-          body: JSON.stringify({ cloudAccounts, cloudRegisteredUsers }),
+          body: JSON.stringify({ cloudAccounts, cloudUsers: cloudRegisteredUsers }),
         });
         const passwordAccounts = (syncRes.localAccounts || []).filter(
           (a) => !a.passwordHash.startsWith('!FIREBASE_GOOGLE_LINKED!')
@@ -242,13 +244,40 @@ export const AuthPage: React.FC<AuthPageProps> = ({
         if (passwordAccounts.length) {
           await pushSchoolAccountsAsAdmin(passwordAccounts);
         }
+        const mergedByEmail = new Map<string, CloudRegisteredAccount>();
+        for (const cu of cloudRegisteredUsers) {
+          const em = (cu.email || '').trim().toLowerCase();
+          if (em) mergedByEmail.set(em, { ...cu, email: em });
+        }
+        for (const sa of syncRes.allAccountsSnapshot || []) {
+          const em = (sa.email || '').trim().toLowerCase();
+          if (!em) continue;
+          const prev = mergedByEmail.get(em);
+          mergedByEmail.set(
+            em,
+            prev
+              ? {
+                  ...sa,
+                  uid: prev.uid || sa.uid,
+                  accountKey: prev.accountKey || sa.accountKey,
+                  numericId: sa.numericId || prev.numericId,
+                  totalPoints: Math.max(prev.totalPoints || 0, sa.totalPoints || 0),
+                  quizzesCompleted: Math.max(prev.quizzesCompleted || 0, sa.quizzesCompleted || 0),
+                  correctAnswers: Math.max(prev.correctAnswers || 0, sa.correctAnswers || 0),
+                  questionsAnswered: Math.max(prev.questionsAnswered || 0, sa.questionsAnswered || 0),
+                }
+              : { ...sa, email: em }
+          );
+        }
         await backfillMissingLeaderboardEntriesAsAdmin(
-          undefined,
-          syncRes.localAccounts || [],
+          Array.from(mergedByEmail.values()),
           true
-        ).catch(() => false);
-      } catch {
-        // non-fatal cloud mirror sync
+        ).catch((err) => {
+          console.error('[AuthPage] cloud backfill error:', err);
+          return 0;
+        });
+      } catch (err) {
+        console.error('[AuthPage] cloud mirror sync error:', err);
       }
     }
 

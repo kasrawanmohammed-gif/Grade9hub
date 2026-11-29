@@ -289,7 +289,7 @@ export function registerCommunityRoutes(deps: RegisterCommunityDeps): void {
         id: r.id,
         name: r.name,
         email: isPrivileged ? r.email : undefined,
-        role: r.role,
+        role: String(r.role || 'student').trim().toLowerCase() === 'teacher' ? ('teacher' as const) : ('student' as const),
         isAdmin: Boolean(r.is_admin) || r.email.toLowerCase() === TEACHER_EMAIL.toLowerCase(),
         grade: r.grade,
         bio: r.bio,

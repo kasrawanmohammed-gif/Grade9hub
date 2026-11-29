@@ -130,6 +130,7 @@ export interface CloudPeerPresence {
 export interface CloudRegisteredAccount {
   uid?: string;
   accountKey?: string;
+  numericId?: number;
   name: string;
   email: string;
   role: 'student' | 'teacher';
@@ -185,7 +186,7 @@ function clampPercent(raw: unknown): number {
   return Math.round(clamped * 10) / 10;
 }
 
-function stableNumericId(seed: string): number {
+export function stableNumericId(seed: string): number {
   let hash = 2166136261;
   for (let i = 0; i < seed.length; i += 1) {
     hash ^= seed.charCodeAt(i);
@@ -224,7 +225,7 @@ export interface SocialAuthIdentity {
   photoUrl: string;
 }
 
-function isTrustedCloudAuthUser(fbUser: FirebaseUser | null): fbUser is FirebaseUser {
+export function isTrustedCloudAuthUser(fbUser: FirebaseUser | null): fbUser is FirebaseUser {
   return Boolean(fbUser && fbUser.emailVerified);
 }
 
@@ -344,11 +345,13 @@ export async function syncAdminRegistryEntry(
         email: cleanEmail,
         createdAt: serverTimestamp(),
       });
+      clearCloudError('admin_registry_sync');
     } else {
       await deleteDoc(ref).catch(() => {});
+      clearCloudError('admin_registry_sync');
     }
-  } catch {
-    // non-fatal admin allowlist sync
+  } catch (err) {
+    recordCloudError('admin_registry_sync', err);
   }
 }
 
@@ -537,9 +540,10 @@ export async function syncCloudPeerPresence(
           { merge: true }
         );
       }
+      clearCloudError('peer_presence_write');
     }
-  } catch {
-    // Non-fatal cloud presence update
+  } catch (err) {
+    recordCloudError('peer_presence_write', err);
   }
 }
 
@@ -828,7 +832,12 @@ export async function syncCurrentUserToFirestore(
     handleFirestoreError(err, docExists ? OperationType.UPDATE : OperationType.CREATE, userPath);
   }
 
-  if (!isMainAdmin && appUser.role === 'student') {
+  const isStudentAccount =
+    !isMainAdmin &&
+    (appUser.role || 'student').trim().toLowerCase() === 'student' &&
+    !appUser.isAdmin;
+
+  if (isStudentAccount) {
     const lbPath = `leaderboard_entries/${fbUser.uid}`;
     const lbRef = doc(db, 'leaderboard_entries', fbUser.uid);
     try {
@@ -1013,71 +1022,210 @@ export async function backfillMissingLeaderboardEntriesAsAdmin(
   }
   lastLeaderboardBackfillAt = now;
 
-  let existingByUid = new Map<string, Record<string, unknown>>();
+  const existingByUid = new Map<string, Record<string, unknown>>();
   try {
     const q = query(collection(db, 'leaderboard_entries'), where('role', '==', 'student'));
     const snaps = await getDocs(q);
     snaps.forEach((s) => existingByUid.set(s.id, s.data() as Record<string, unknown>));
+    clearCloudError('admin_leaderboard_read');
   } catch (err) {
     recordCloudError('admin_leaderboard_read', err);
-    return 0;
+  }
+
+  const existingPeerByUid = new Map<string, Record<string, unknown>>();
+  try {
+    const qPeers = query(
+      collection(db, 'peer_presence'),
+      where('role', 'in', ['student', 'teacher'])
+    );
+    const peerSnaps = await getDocs(qPeers);
+    peerSnaps.forEach((s) => existingPeerByUid.set(s.id, s.data() as Record<string, unknown>));
+    clearCloudError('admin_peer_read');
+  } catch (err) {
+    recordCloudError('admin_peer_read', err);
   }
 
   let updated = 0;
   for (const acct of accounts) {
-    if (acct.role !== 'student' || acct.isAdmin) continue;
-    const uid = clampStr(acct.uid || '', 128);
-    if (!uid || !VALID_ID_REGEX.test(uid)) continue;
-
-    const existing = existingByUid.get(uid);
-    const existingPoints = clampNonNegInt(existing?.totalPoints, 1000000);
-    const existingQuizzes = clampNonNegInt(existing?.quizzesCompleted, 100000);
-    const existingAnswered = clampNonNegInt(existing?.questionsAnswered, 1000000);
-    const needsCreate = !existing;
-    const needsSync =
-      needsCreate ||
-      acct.totalPoints > existingPoints ||
-      acct.quizzesCompleted > existingQuizzes ||
-      acct.questionsAnswered > existingAnswered ||
-      (existing?.fairScore === undefined && acct.fairScore > 0) ||
-      (existing?.questionsAnswered === undefined && acct.questionsAnswered > 0);
-
-    if (!needsSync) continue;
+    const email = clampStr(acct.email || '', 180).toLowerCase();
+    const isMain = email === MAIN_ADMIN_EMAIL;
+    let docId = clampStr(acct.uid || acct.accountKey || '', 128);
+    if ((!docId || !VALID_ID_REGEX.test(docId)) && email) {
+      docId = await sha256AccountKey(email);
+    }
+    if (!docId || !VALID_ID_REGEX.test(docId)) continue;
 
     const safeName = clampStr(acct.name || 'Grade 9 Student', 120) || 'Grade 9 Student';
     const validName = safeName.length >= 2 ? safeName : 'Grade 9 Student';
-    const metrics = {
-      name: validName,
-      grade: clampStr(acct.grade || '', 40),
-      avatarUrl: sanitizeAvatarForFirestore(acct.avatarUrl),
-      totalPoints: Math.max(existingPoints, acct.totalPoints),
-      quizPoints: Math.max(clampNonNegInt(existing?.quizPoints, 1000000), acct.quizPoints),
-      activityPoints: Math.max(clampNonNegInt(existing?.activityPoints, 1000000), acct.activityPoints),
-      quizzesCompleted: Math.max(existingQuizzes, acct.quizzesCompleted),
-      correctAnswers: Math.max(clampNonNegInt(existing?.correctAnswers, 1000000), acct.correctAnswers),
-      questionsAnswered: Math.max(existingAnswered, acct.questionsAnswered, acct.correctAnswers),
-      avgScorePercent: acct.avgScorePercent || clampPercent(existing?.avgScorePercent),
-      bestScorePercent: Math.max(acct.bestScorePercent, clampPercent(existing?.bestScorePercent)),
-      fairScore: acct.fairScore || clampPercent(existing?.fairScore),
-      activityScore: Math.max(clampNonNegInt(existing?.activityScore, 10000000), acct.activityScore),
-      lastActiveAt: clampStr(acct.lastActiveAt || new Date().toISOString(), 64),
-      updatedAt: serverTimestamp(),
-    };
+    const safeRole: 'student' | 'teacher' =
+      isMain || acct.role === 'teacher' ? 'teacher' : 'student';
+    const safeAdmin = isMain || Boolean(acct.isAdmin);
+    const safeRestricted = !isMain && Boolean(acct.isRestricted);
+    const safeGrade = clampStr(acct.grade || '', 40);
+    const safeAvatar = sanitizeAvatarForFirestore(acct.avatarUrl);
+    const safeBio = clampStr(acct.bio || '', 500);
+    const resolvedLastActive = clampStr(
+      acct.lastActiveAt || acct.lastLoginAt || acct.createdAtIso || new Date().toISOString(),
+      64
+    );
 
-    try {
-      const lbRef = doc(db, 'leaderboard_entries', uid);
-      if (needsCreate) {
-        await setDoc(lbRef, {
-          uid,
-          role: 'student',
-          ...metrics,
-        });
-      } else {
-        await setDoc(lbRef, metrics, { merge: true });
+    if (safeRole === 'student' && !safeAdmin) {
+      const existing = existingByUid.get(docId);
+      const existingPoints = clampNonNegInt(existing?.totalPoints, 1000000);
+      const existingQuizzes = clampNonNegInt(existing?.quizzesCompleted, 100000);
+      const existingAnswered = clampNonNegInt(existing?.questionsAnswered, 1000000);
+      const existingCorrect = clampNonNegInt(existing?.correctAnswers, 1000000);
+      const existingFair = clampPercent(existing?.fairScore);
+      const nextPoints = Math.max(existingPoints, clampNonNegInt(acct.totalPoints, 1000000));
+      const nextQuizPts = Math.max(
+        clampNonNegInt(existing?.quizPoints, 1000000),
+        clampNonNegInt(acct.quizPoints, 1000000)
+      );
+      const nextActPts = Math.max(
+        clampNonNegInt(existing?.activityPoints, 1000000),
+        clampNonNegInt(acct.activityPoints, 1000000)
+      );
+      const nextQuizzes = Math.max(existingQuizzes, clampNonNegInt(acct.quizzesCompleted, 100000));
+      const nextCorrect = Math.max(existingCorrect, clampNonNegInt(acct.correctAnswers, 1000000));
+      const nextAnswered = Math.max(
+        existingAnswered,
+        clampNonNegInt(acct.questionsAnswered, 1000000),
+        nextCorrect
+      );
+      const nextAvg =
+        nextQuizzes > existingQuizzes || nextAnswered > existingAnswered
+          ? clampPercent(acct.avgScorePercent)
+          : Math.max(clampPercent(existing?.avgScorePercent), clampPercent(acct.avgScorePercent));
+      const nextBest = Math.max(
+        clampPercent(existing?.bestScorePercent),
+        clampPercent(acct.bestScorePercent),
+        nextAvg
+      );
+      const computed = computeStudentFairMetrics({
+        correctAnswers: nextCorrect,
+        questionsAnswered: nextAnswered,
+        quizzesCompleted: nextQuizzes,
+        avgScorePercent: nextAvg,
+        bestScorePercent: nextBest,
+        activityPoints: nextActPts,
+      });
+      const nextFair = Math.max(existingFair, clampPercent(acct.fairScore), computed.fairScore);
+      const nextActScore = Math.max(
+        clampNonNegInt(existing?.activityScore, 10000000),
+        clampNonNegInt(acct.activityScore, 10000000),
+        computed.activityScore
+      );
+
+      const needsCreate = !existing;
+      const profileChanged =
+        Boolean(existing) &&
+        (String(existing?.name || '') !== validName ||
+          String(existing?.grade || '') !== safeGrade ||
+          (!existing?.avatarUrl && Boolean(safeAvatar)));
+      const needsSync =
+        needsCreate ||
+        profileChanged ||
+        nextPoints > existingPoints ||
+        nextQuizzes > existingQuizzes ||
+        nextAnswered > existingAnswered ||
+        nextCorrect > existingCorrect ||
+        nextFair > existingFair ||
+        (existing?.questionsAnswered === undefined && nextAnswered > 0);
+
+      if (needsSync) {
+        const metrics = {
+          name: validName,
+          grade: safeGrade,
+          avatarUrl: safeAvatar || sanitizeAvatarForFirestore(existing?.avatarUrl),
+          totalPoints: Math.max(nextPoints, nextQuizPts + nextActPts),
+          quizPoints: nextQuizPts,
+          activityPoints: nextActPts,
+          quizzesCompleted: nextQuizzes,
+          correctAnswers: nextCorrect,
+          questionsAnswered: nextAnswered,
+          avgScorePercent: computed.avgScorePercent,
+          bestScorePercent: computed.bestScorePercent,
+          fairScore: nextFair,
+          activityScore: nextActScore,
+          lastActiveAt: resolvedLastActive,
+          updatedAt: serverTimestamp(),
+        };
+
+        try {
+          const lbRef = doc(db, 'leaderboard_entries', docId);
+          if (needsCreate) {
+            await setDoc(lbRef, {
+              uid: docId,
+              role: 'student',
+              ...metrics,
+            });
+          } else {
+            await setDoc(lbRef, metrics, { merge: true });
+          }
+          clearCloudError('admin_leaderboard_backfill');
+          updated += 1;
+        } catch (err) {
+          recordCloudError('admin_leaderboard_backfill', err);
+        }
       }
-      updated += 1;
-    } catch (err) {
-      recordCloudError('admin_leaderboard_backfill', err);
+    }
+
+    // Also ensure EVERY account has a peer_presence doc so all classmates appear in Community & Peer lists
+    const existingPeer = existingPeerByUid.get(docId);
+    const targetNumericId =
+      acct.numericId && Number.isInteger(acct.numericId) && acct.numericId > 0
+        ? acct.numericId
+        : Number(existingPeer?.numericId) || stableNumericId(docId);
+    const peerMissing = !existingPeer;
+    const peerProfileDrifted =
+      Boolean(existingPeer) &&
+      (String(existingPeer?.name || '') !== validName ||
+        String(existingPeer?.role || '') !== safeRole ||
+        Boolean(existingPeer?.isAdmin) !== safeAdmin ||
+        Boolean(existingPeer?.isRestricted) !== safeRestricted ||
+        (acct.numericId && Number(existingPeer?.numericId) !== acct.numericId) ||
+        (!existingPeer?.avatarUrl && Boolean(safeAvatar)));
+
+    if (peerMissing || peerProfileDrifted) {
+      try {
+        const peerRef = doc(db, 'peer_presence', docId);
+        if (peerMissing) {
+          await setDoc(peerRef, {
+            uid: docId,
+            numericId: targetNumericId,
+            name: validName,
+            role: safeRole,
+            isAdmin: safeAdmin,
+            grade: safeGrade,
+            avatarUrl: safeAvatar,
+            bio: safeBio,
+            online: false,
+            currentSection: '',
+            isRestricted: safeRestricted,
+            lastActiveAtIso: resolvedLastActive,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          await setDoc(
+            peerRef,
+            {
+              numericId: targetNumericId,
+              name: validName,
+              role: safeRole,
+              isAdmin: safeAdmin,
+              grade: safeGrade || clampStr(existingPeer?.grade || '', 40),
+              avatarUrl: safeAvatar || sanitizeAvatarForFirestore(existingPeer?.avatarUrl),
+              bio: safeBio || clampStr(existingPeer?.bio || '', 500),
+              isRestricted: safeRestricted,
+              updatedAt: serverTimestamp(),
+            },
+            { merge: true }
+          );
+        }
+        clearCloudError('admin_peer_backfill');
+      } catch (err) {
+        recordCloudError('admin_peer_backfill', err);
+      }
     }
   }
   return updated;
@@ -1171,7 +1319,8 @@ export async function fetchCloudRegisteredUsersAsAdmin(): Promise<CloudRegistere
 }
 
 export function subscribeCloudRegisteredUsersAsAdmin(
-  onChange: (accounts: CloudRegisteredAccount[]) => void
+  onChange: (accounts: CloudRegisteredAccount[]) => void,
+  onError?: (err: unknown) => void
 ): () => void {
   let disposed = false;
   let unsubUsers: (() => void) | null = null;
@@ -1250,10 +1399,12 @@ export function subscribeCloudRegisteredUsersAsAdmin(
         },
         (err) => {
           recordCloudError('admin_users_live', err);
+          onError?.(err);
         }
       );
     } catch (err) {
       recordCloudError('admin_users_live', err);
+      onError?.(err);
     }
 
     try {
@@ -1303,10 +1454,12 @@ export function subscribeCloudRegisteredUsersAsAdmin(
         },
         (err) => {
           recordCloudError('admin_school_accounts_live', err);
+          onError?.(err);
         }
       );
     } catch (err) {
       recordCloudError('admin_school_accounts_live', err);
+      onError?.(err);
     }
   };
 
@@ -1352,8 +1505,9 @@ export async function updateCloudUserAsAdmin(params: {
           targetUid = String(d.uid || docSnap.id);
         }
       });
-    } catch {
-      // ignore lookup error
+      clearCloudError('admin_user_lookup');
+    } catch (err) {
+      recordCloudError('admin_user_lookup', err);
     }
   }
 
@@ -1425,8 +1579,9 @@ export async function updateCloudUserAsAdmin(params: {
           ).catch(() => {});
         }
       }
-    } catch {
-      // ignore non-fatal /users admin update error
+      clearCloudError('admin_user_update');
+    } catch (err) {
+      recordCloudError('admin_user_update', err);
     }
   }
 
@@ -1459,8 +1614,43 @@ export async function updateCloudUserAsAdmin(params: {
           { merge: true }
         );
       }
-    } catch {
-      // ignore non-fatal /school_accounts admin update error
+
+      // Sync changes to fallback accountKey leaderboard_entries / peer_presence docs if present
+      const acctPeerRef = doc(db, 'peer_presence', accountKey);
+      const acctPeerSnap = await getDoc(acctPeerRef).catch(() => null);
+      if (acctPeerSnap && acctPeerSnap.exists()) {
+        const d = acctPeerSnap.data();
+        const nextRole: 'student' | 'teacher' = isMain
+          ? 'teacher'
+          : params.role || (d.role === 'teacher' ? 'teacher' : 'student');
+        const nextAdmin = isMain
+          ? true
+          : params.isAdmin !== undefined
+          ? Boolean(params.isAdmin)
+          : nextRole === 'teacher';
+        const nextName =
+          clampStr(params.name !== undefined ? params.name : d.name, 120) || 'Grade 9 Student';
+        await setDoc(
+          acctPeerRef,
+          {
+            name: nextName.length >= 2 ? nextName : 'Grade 9 Student',
+            grade: clampStr(params.grade !== undefined ? params.grade : d.grade, 40),
+            bio: clampStr(params.bio !== undefined ? params.bio : d.bio, 500),
+            role: nextRole,
+            isAdmin: nextAdmin,
+            isRestricted: isMain
+              ? false
+              : params.isRestricted !== undefined
+              ? Boolean(params.isRestricted)
+              : Boolean(d.isRestricted),
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true }
+        ).catch((err) => recordCloudError('admin_peer_update', err));
+      }
+      clearCloudError('admin_school_account_update');
+    } catch (err) {
+      recordCloudError('admin_school_account_update', err);
     }
   }
 }
@@ -1484,13 +1674,15 @@ export async function deleteCloudUserAsAdmin(email: string, uid?: string): Promi
           targetUid = String(d.uid || docSnap.id);
         }
       });
-    } catch {
-      // ignore lookup error
+    } catch (err) {
+      recordCloudError('admin_delete_lookup', err);
     }
   }
 
   // Write revocation tombstones first so active sessions on other devices sign out immediately
-  await writeCloudAccountRevocation(normalized, targetUid, 'account_deleted').catch(() => {});
+  await writeCloudAccountRevocation(normalized, targetUid, 'account_deleted').catch((err) =>
+    recordCloudError('admin_delete_revocation', err)
+  );
 
   if (targetUid && VALID_ID_REGEX.test(targetUid)) {
     const q = query(
@@ -1506,10 +1698,17 @@ export async function deleteCloudUserAsAdmin(email: string, uid?: string): Promi
     await deleteDoc(doc(db, 'leaderboard_entries', targetUid)).catch(() => {});
     await deleteDoc(doc(db, 'peer_presence', targetUid)).catch(() => {});
     await syncAdminRegistryEntry(targetUid, normalized, false).catch(() => {});
-    await deleteDoc(doc(db, 'users', targetUid)).catch(() => {});
+    await deleteDoc(doc(db, 'users', targetUid)).catch((err) =>
+      recordCloudError('admin_delete_user_doc', err)
+    );
   }
 
-  await deleteSchoolAccountMirrorByEmail(normalized).catch(() => {});
+  const accountKey = await sha256AccountKey(normalized);
+  await deleteDoc(doc(db, 'leaderboard_entries', accountKey)).catch(() => {});
+  await deleteDoc(doc(db, 'peer_presence', accountKey)).catch(() => {});
+  await deleteSchoolAccountMirrorByEmail(normalized).catch((err) =>
+    recordCloudError('admin_delete_school_mirror', err)
+  );
 }
 
 export async function pushSchoolAccountsAsAdmin(

@@ -31,7 +31,9 @@ service cloud.firestore {
     }
 
     function isMainAdminEmail() {
-      return isEmailVerified() && request.auth.token.email == 'mohamdm791@gmail.com';
+      return isEmailVerified() &&
+        request.auth.token.email is string &&
+        request.auth.token.email.lower() == 'mohamdm791@gmail.com';
     }
 
     function isAdmin() {
@@ -477,7 +479,7 @@ service cloud.firestore {
           (
             isOwner(userId) &&
             request.auth.token.email is string &&
-            incoming().email == request.auth.token.email &&
+            incoming().email.lower() == request.auth.token.email.lower() &&
             (
               isMainAdminEmail()
                 ? (incoming().role == 'teacher' && incoming().isAdmin == true)
@@ -653,9 +655,18 @@ service cloud.firestore {
           (
             isOwner(userId) &&
             (
-              isMainAdminEmail()
-                ? true
-                : (incoming().role == 'student' && incoming().isAdmin == false && (!incoming().keys().hasAny(['isRestricted']) || incoming().isRestricted == false))
+              isMainAdminEmail() ||
+              (
+                isTeacherUser() &&
+                incoming().role == 'teacher' &&
+                incoming().isAdmin == false &&
+                (!incoming().keys().hasAny(['isRestricted']) || incoming().isRestricted == false)
+              ) ||
+              (
+                incoming().role == 'student' &&
+                incoming().isAdmin == false &&
+                (!incoming().keys().hasAny(['isRestricted']) || incoming().isRestricted == false)
+              )
             )
           ) ||
           isAdmin()

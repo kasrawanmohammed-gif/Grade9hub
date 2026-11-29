@@ -46,6 +46,8 @@ export interface AdminUserRecord {
   activityScore?: number;
   aiTutorTurns?: number;
   source?: 'local' | 'cloud';
+  cloudUid?: string;
+  accountKey?: string;
   created_at: string;
 }
 

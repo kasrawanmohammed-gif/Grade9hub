@@ -968,7 +968,8 @@ function buildStudentPerformanceList() {
          FROM competition_point_events
          GROUP BY user_id
        ) cp ON cp.user_id = u.id
-       WHERE u.role = 'student' AND u.is_admin = 0`
+       WHERE COALESCE(u.is_admin, 0) = 0
+         AND LOWER(TRIM(COALESCE(u.role, 'student'))) = 'student'`
     )
     .all() as StudentStatsRow[];
 
@@ -1138,7 +1139,11 @@ function awardCompetitionPoints(params: {
     .prepare('SELECT id, role, is_admin FROM users WHERE id = ?')
     .get(params.userId) as { id: number; role: string; is_admin: number } | undefined;
 
-  if (!target || target.role !== 'student' || target.is_admin) {
+  if (
+    !target ||
+    String(target.role || 'student').trim().toLowerCase() !== 'student' ||
+    Boolean(target.is_admin)
+  ) {
     return { awarded: 0, totalPoints: 0 };
   }
 
@@ -1228,7 +1233,8 @@ function buildCompetitionLeaderboard(viewerUserId: number) {
          WHERE sender_role = 'student'
          GROUP BY sender_id
        ) tm ON tm.sender_id = u.id
-       WHERE u.role = 'student' AND u.is_admin = 0`
+       WHERE COALESCE(u.is_admin, 0) = 0
+         AND LOWER(TRIM(COALESCE(u.role, 'student'))) = 'student'`
     )
     .all() as Array<{
     id: number;
@@ -1425,7 +1431,9 @@ function notifyAllStudents(params: {
           .prepare('SELECT id FROM users WHERE id != ?')
           .all(params.excludeUserId ?? -1)
       : db
-          .prepare("SELECT id FROM users WHERE role = 'student' AND id != ?")
+          .prepare(
+            "SELECT id FROM users WHERE COALESCE(is_admin, 0) = 0 AND LOWER(TRIM(COALESCE(role, 'student'))) = 'student' AND id != ?"
+          )
           .all(params.excludeUserId ?? -1)
   ) as Array<{ id: number }>;
 
@@ -1908,6 +1916,8 @@ async function startServer() {
     writeRecoverySnapshotSync('user-register');
     broadcastAdminDashboard();
     broadcastToAdmins({ type: 'admin:users_updated' });
+    broadcastToAllUsers({ type: 'community:presence', payload: { userId, online: true } });
+    broadcastToAllUsers({ type: 'leaderboard:update', payload: { userId } });
     broadcastToAdmins({ type: 'admin:vault_dirty', payload: { reason: 'user-register' } });
 
     res.status(201).json({
@@ -2093,6 +2103,8 @@ async function startServer() {
     writeRecoverySnapshotSync('user-login');
     broadcastAdminDashboard();
     broadcastToAdmins({ type: 'admin:users_updated' });
+    broadcastToAllUsers({ type: 'community:presence', payload: { userId: row.id, online: true } });
+    broadcastToAllUsers({ type: 'leaderboard:update', payload: { userId: row.id } });
     broadcastToAdmins({ type: 'admin:vault_dirty', payload: { reason: 'user-login' } });
 
     res.json({
@@ -2326,6 +2338,8 @@ async function startServer() {
     writeRecoverySnapshotSync('firebase-google-login');
     broadcastAdminDashboard();
     broadcastToAdmins({ type: 'admin:users_updated' });
+    broadcastToAllUsers({ type: 'community:presence', payload: { userId, online: true } });
+    broadcastToAllUsers({ type: 'leaderboard:update', payload: { userId } });
     broadcastToAdmins({ type: 'admin:vault_dirty', payload: { reason: 'firebase-google-login' } });
 
     const compTotal = getUserCompetitionTotal(userId);
@@ -2384,12 +2398,45 @@ async function startServer() {
         }>)
       : [];
 
+    const incomingCloudUsers = Array.isArray(req.body?.cloudUsers)
+      ? (req.body.cloudUsers as Array<{
+          uid?: string;
+          email?: string;
+          name?: string;
+          role?: string;
+          isAdmin?: boolean;
+          grade?: string;
+          bio?: string;
+          birthday?: string;
+          avatarUrl?: string;
+          isRestricted?: boolean;
+          restrictionReason?: string;
+          totalPoints?: number;
+          quizPoints?: number;
+          activityPoints?: number;
+          quizzesCompleted?: number;
+          correctAnswers?: number;
+          questionsAnswered?: number;
+          avgScorePercent?: number;
+          bestScorePercent?: number;
+          lastLoginAt?: string;
+          lastActiveAt?: string;
+          createdAtIso?: string;
+        }>)
+      : [];
+
     let restoredCount = 0;
     const tx = db.transaction(() => {
       for (const acct of incomingAccounts) {
         const email = String(acct.email || '').trim().toLowerCase();
         const pwHash = String(acct.passwordHash || '').trim();
         if (!email || !pwHash || pwHash === BOOTSTRAP_PENDING_HASH) continue;
+
+        const deletedAtMs = getAccountDeletedAtMs(email);
+        const createdMs = acct.createdAtIso ? Date.parse(acct.createdAtIso) : 0;
+        if (deletedAtMs !== null && (!Number.isFinite(createdMs) || createdMs <= deletedAtMs + 1000)) {
+          continue;
+        }
 
         const isMain = email === TEACHER_EMAIL.toLowerCase();
         const safeRole: 'student' | 'teacher' = isMain
@@ -2454,6 +2501,135 @@ async function startServer() {
           }
         }
       }
+
+      for (const cu of incomingCloudUsers) {
+        const email = String(cu.email || '').trim().toLowerCase();
+        if (!email) continue;
+
+        const deletedAtMs = getAccountDeletedAtMs(email);
+        const createdMs = cu.createdAtIso ? Date.parse(cu.createdAtIso) : 0;
+        if (deletedAtMs !== null && (!Number.isFinite(createdMs) || createdMs <= deletedAtMs + 1000)) {
+          continue;
+        }
+
+        const isMain = email === TEACHER_EMAIL.toLowerCase();
+        const safeRole: 'student' | 'teacher' = isMain
+          ? 'teacher'
+          : cu.role === 'teacher'
+          ? 'teacher'
+          : 'student';
+        const safeAdmin = isMain ? 1 : cu.isAdmin ? 1 : 0;
+        const safeName = String(cu.name || (isMain ? 'Mr. Kasrawan' : 'Grade 9 Student')).trim().slice(0, 120) || 'Grade 9 Student';
+        const safeAvatar = String(cu.avatarUrl || '').trim();
+        const validCloudAvatar = safeAvatar.startsWith('data:image/') ? safeAvatar : '';
+
+        const existing = db
+          .prepare('SELECT id, password_hash, avatar_url, last_login_at, last_active_at FROM users WHERE LOWER(email) = LOWER(?)')
+          .get(email) as
+          | {
+              id: number;
+              password_hash: string;
+              avatar_url: string;
+              last_login_at: string;
+              last_active_at: string;
+            }
+          | undefined;
+
+        let userId: number;
+        if (!existing) {
+          const markerHash = `!FIREBASE_GOOGLE_LINKED!cloudsync_${crypto.randomUUID()}`;
+          const inserted = db
+            .prepare(
+              `INSERT INTO users (
+                 name, email, password_hash, role, is_admin, grade, bio, birthday, avatar_url,
+                 is_restricted, restriction_reason, last_login_at, last_active_at, created_at
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(NULLIF(?, ''), ''), COALESCE(NULLIF(?, ''), ''), COALESCE(NULLIF(?, ''), datetime('now')))`
+            )
+            .run(
+              safeName,
+              email,
+              markerHash,
+              safeRole,
+              safeAdmin,
+              String(cu.grade || '').slice(0, 40),
+              String(cu.bio || '').slice(0, 500),
+              String(cu.birthday || '').slice(0, 20),
+              validCloudAvatar,
+              !isMain && cu.isRestricted ? 1 : 0,
+              !isMain && cu.isRestricted ? String(cu.restrictionReason || '').slice(0, 300) : '',
+              String(cu.lastLoginAt || '').slice(0, 64),
+              String(cu.lastActiveAt || '').slice(0, 64),
+              String(cu.createdAtIso || '').slice(0, 64)
+            );
+          userId = Number(inserted.lastInsertRowid);
+          restoredCount += 1;
+        } else {
+          userId = existing.id;
+          if (existing.password_hash === BOOTSTRAP_PENDING_HASH && isMain) {
+            db.prepare(
+              `UPDATE users
+               SET name = ?, password_hash = ?, role = 'teacher', is_admin = 1
+               WHERE id = ?`
+            ).run(safeName, `!FIREBASE_GOOGLE_LINKED!cloudsync_${crypto.randomUUID()}`, userId);
+            restoredCount += 1;
+          }
+          if (
+            validCloudAvatar &&
+            (!existing.avatar_url || existing.avatar_url.startsWith('/uploads/'))
+          ) {
+            db.prepare('UPDATE users SET avatar_url = ? WHERE id = ?').run(validCloudAvatar, userId);
+          }
+          if (cu.lastActiveAt && (!existing.last_active_at || cu.lastActiveAt > existing.last_active_at)) {
+            db.prepare('UPDATE users SET last_active_at = ? WHERE id = ?').run(
+              String(cu.lastActiveAt).slice(0, 64),
+              userId
+            );
+          }
+          if (cu.lastLoginAt && (!existing.last_login_at || cu.lastLoginAt > existing.last_login_at)) {
+            db.prepare('UPDATE users SET last_login_at = ? WHERE id = ?').run(
+              String(cu.lastLoginAt).slice(0, 64),
+              userId
+            );
+          }
+        }
+
+        // Reconcile cloud stats into SQLite for students when SQLite has missing progress
+        if (safeRole === 'student' && !safeAdmin) {
+          const cloudTotalPts = Math.max(0, Math.round(Number(cu.totalPoints || 0)));
+          const localTotalPts = getUserCompetitionTotal(userId);
+          if (cloudTotalPts > localTotalPts) {
+            const diff = cloudTotalPts - localTotalPts;
+            db.prepare(
+              `INSERT OR IGNORE INTO competition_point_events
+                 (user_id, event_key, event_type, points, chapter_number, details)
+               VALUES (?, ?, 'curriculum_activity', ?, NULL, 'Synced from Firebase Cloud')`
+            ).run(userId, `cloud-sync-pts-${userId}-${cloudTotalPts}`, diff);
+            restoredCount += 1;
+          }
+
+          const cloudQuizzes = Math.max(0, Math.round(Number(cu.quizzesCompleted || 0)));
+          const cloudAnswered = Math.max(0, Math.round(Number(cu.questionsAnswered || 0)));
+          const cloudCorrect = Math.min(
+            cloudAnswered,
+            Math.max(0, Math.round(Number(cu.correctAnswers || 0)))
+          );
+          const localQaCountRow = db
+            .prepare('SELECT COUNT(*) AS cnt FROM quiz_attempts WHERE user_id = ?')
+            .get(userId) as { cnt: number };
+          if (cloudQuizzes > 0 && (localQaCountRow?.cnt || 0) === 0 && cloudAnswered > 0) {
+            const avgScore =
+              Number(cu.avgScorePercent || 0) ||
+              Math.round((cloudCorrect / cloudAnswered) * 1000) / 10;
+            db.prepare(
+              `INSERT INTO quiz_attempts
+                 (user_id, mode, chapter_number, total_questions, correct_count, score_percent, answers_json)
+               VALUES (?, 'all_chapters', NULL, ?, ?, ?, '{}')`
+            ).run(userId, cloudAnswered, cloudCorrect, avgScore);
+            restoredCount += 1;
+          }
+        }
+      }
+
       ensureMainAdminPermissions();
     });
 
@@ -2461,6 +2637,10 @@ async function startServer() {
     checkpointDatabase();
     if (restoredCount > 0) {
       writeRecoverySnapshotSync('cloud-accounts-sync');
+      broadcastAdminDashboard();
+      broadcastToAdmins({ type: 'admin:users_updated' });
+      broadcastToAllUsers({ type: 'leaderboard:update', payload: {} });
+      broadcastToAllUsers({ type: 'community:presence', payload: {} });
     }
 
     const allUsers = db
@@ -2468,7 +2648,8 @@ async function startServer() {
         `SELECT email, name, role, is_admin, password_hash, grade, bio, birthday, avatar_url,
                 notif_prompt_status, notifications_enabled, created_at
          FROM users
-         WHERE password_hash != ?`
+         WHERE password_hash != ?
+           AND password_hash NOT LIKE '!FIREBASE_GOOGLE_LINKED!%'`
       )
       .all(BOOTSTRAP_PENDING_HASH) as Array<{
       email: string;
@@ -2484,6 +2665,62 @@ async function startServer() {
       notifications_enabled: number;
       created_at: string;
     }>;
+
+    const studentPerfById = new Map(buildStudentPerformanceList().map((s) => [s.id, s]));
+    const allSqlUsers = db
+      .prepare(
+        `SELECT id, name, email, role, is_admin, grade, bio, birthday, avatar_url,
+                is_restricted, restriction_reason, last_login_at, last_active_at, created_at
+         FROM users
+         WHERE password_hash != ?`
+      )
+      .all(BOOTSTRAP_PENDING_HASH) as Array<{
+      id: number;
+      name: string;
+      email: string;
+      role: 'student' | 'teacher';
+      is_admin: number;
+      grade: string;
+      bio: string;
+      birthday: string;
+      avatar_url: string;
+      is_restricted: number;
+      restriction_reason: string;
+      last_login_at: string;
+      last_active_at: string;
+      created_at: string;
+    }>;
+
+    const allAccountsSnapshot = allSqlUsers.map((u) => {
+      const perf = studentPerfById.get(u.id);
+      const isMain = u.email.toLowerCase() === TEACHER_EMAIL.toLowerCase();
+      return {
+        numericId: u.id,
+        email: u.email.trim().toLowerCase(),
+        name: u.name,
+        role: isMain || u.role === 'teacher' ? ('teacher' as const) : ('student' as const),
+        isAdmin: isMain || Boolean(u.is_admin),
+        grade: u.grade || '',
+        bio: u.bio || '',
+        birthday: u.birthday || '',
+        avatarUrl: u.avatar_url || '',
+        isRestricted: !isMain && Boolean(u.is_restricted),
+        restrictionReason: u.restriction_reason || '',
+        totalPoints: perf?.totalPoints ?? 0,
+        quizPoints: perf?.totalPoints ?? 0,
+        activityPoints: 0,
+        quizzesCompleted: perf?.quizzesCompleted ?? 0,
+        correctAnswers: perf?.correctAnswers ?? 0,
+        questionsAnswered: perf?.questionsAnswered ?? 0,
+        avgScorePercent: perf?.avgScorePercent ?? 0,
+        bestScorePercent: perf?.bestScorePercent ?? 0,
+        fairScore: perf?.fairScore ?? 0,
+        activityScore: perf?.activityScore ?? 0,
+        lastLoginAt: u.last_login_at || '',
+        lastActiveAt: perf?.lastActiveAt || u.last_active_at || '',
+        createdAtIso: u.created_at || '',
+      };
+    });
 
     res.json({
       ok: true,
@@ -2505,6 +2742,7 @@ async function startServer() {
         notificationsEnabled: u.notifications_enabled !== 0,
         createdAtIso: u.created_at || '',
       })),
+      allAccountsSnapshot,
     });
   });
 

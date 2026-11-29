@@ -28,7 +28,18 @@ import {
   X,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api';
-import { subscribeCloudDirectMessages } from '../lib/cloudAccounts';
+import {
+  CloudLeaderboardRow,
+  CloudPeerPresence,
+  fetchFirestoreLeaderboard,
+  isTrustedCloudAuthUser,
+  pullAllPeerPresence,
+  stableNumericId,
+  subscribeAllPeerPresence,
+  subscribeCloudDirectMessages,
+  subscribeFirestoreLeaderboard,
+} from '../lib/cloudAccounts';
+import { auth } from '../lib/firebase';
 import { isStaticHostMode } from '../lib/staticFallback';
 import { useLanguage } from '../contexts/LanguageContext';
 import {
@@ -126,6 +137,8 @@ export const CommunityView: React.FC<CommunityViewProps> = ({
 
   // Peers & Presence
   const [peers, setPeers] = useState<CommunityPeer[]>([]);
+  const [cloudPeers, setCloudPeers] = useState<CloudPeerPresence[]>([]);
+  const [cloudLeaderboard, setCloudLeaderboard] = useState<CloudLeaderboardRow[]>([]);
   const [peerSearch, setPeerSearch] = useState('');
   const [peerStatusFilter, setPeerStatusFilter] = useState<'all' | 'online' | 'offline'>('all');
 
@@ -194,12 +207,23 @@ export const CommunityView: React.FC<CommunityViewProps> = ({
 
   const fetchPeers = useCallback(async () => {
     try {
-      const data = await apiFetch<{ peers: CommunityPeer[] }>('/api/community/peers');
+      await auth.authStateReady().catch(() => {});
+      const hasCloud = isTrustedCloudAuthUser(auth.currentUser);
+      const [data, fetchedCloudPeers, fetchedCloudLb] = await Promise.all([
+        apiFetch<{ peers: CommunityPeer[] }>('/api/community/peers'),
+        hasCloud ? pullAllPeerPresence() : Promise.resolve([] as CloudPeerPresence[]),
+        hasCloud ? fetchFirestoreLeaderboard() : Promise.resolve([] as CloudLeaderboardRow[]),
+      ]);
       setPeers(data.peers);
-    } catch {
-      // ignore transient error
+      if (hasCloud) {
+        setCloudPeers(fetchedCloudPeers);
+        setCloudLeaderboard(fetchedCloudLb);
+      }
+    } catch (err) {
+      console.error('[CommunityView] fetchPeers error:', err);
+      showToast('err', err instanceof Error ? err.message : 'Failed to load classmates.');
     }
-  }, []);
+  }, [showToast]);
 
   const fetchPosts = useCallback(async () => {
     try {
@@ -211,8 +235,8 @@ export const CommunityView: React.FC<CommunityViewProps> = ({
         `/api/community/posts${qs ? `?${qs}` : ''}`
       );
       setPosts(data.posts);
-    } catch {
-      // ignore
+    } catch (err) {
+      console.error('[CommunityView] fetchPosts error:', err);
     } finally {
       setLoadingPosts(false);
     }
@@ -222,10 +246,11 @@ export const CommunityView: React.FC<CommunityViewProps> = ({
     try {
       const data = await apiFetch<{ threads: CommunityDmThread[] }>('/api/community/dm/threads');
       setDmThreads(data.threads);
-    } catch {
-      // ignore
+    } catch (err) {
+      console.error('[CommunityView] fetchDmThreads error:', err);
+      showToast('err', err instanceof Error ? err.message : 'Failed to load direct message list.');
     }
-  }, []);
+  }, [showToast]);
 
   const fetchDmConversation = useCallback(async (peerId: number) => {
     setLoadingDm(true);
@@ -362,9 +387,31 @@ export const CommunityView: React.FC<CommunityViewProps> = ({
     }
   }, [selectedPeerId, fetchDmConversation]);
 
-  // Live Firestore DM subscription on static/Vercel hosts so cross-device DMs update immediately
+  // Live Firestore peer presence & leaderboard subscriptions so all classmates appear across devices
   useEffect(() => {
-    if (tab !== 'dm' || !isStaticHostMode()) return;
+    const unsubPeers = subscribeAllPeerPresence(
+      (rows) => setCloudPeers(rows),
+      (err) => {
+        console.error('[CommunityView] peer presence subscription error:', err);
+      }
+    );
+    const unsubLb = subscribeFirestoreLeaderboard(
+      (rows) => setCloudLeaderboard(rows),
+      (err) => {
+        console.error('[CommunityView] leaderboard peer subscription error:', err);
+      }
+    );
+    return () => {
+      unsubPeers();
+      unsubLb();
+    };
+  }, []);
+
+  // Live Firestore DM subscription so cross-device DMs update immediately
+  useEffect(() => {
+    if (tab !== 'dm' || (!isStaticHostMode() && !isTrustedCloudAuthUser(auth.currentUser))) {
+      return;
+    }
     const unsubscribe = subscribeCloudDirectMessages(() => {
       void fetchDmThreads();
       if (selectedPeerId !== null) {
@@ -872,21 +919,192 @@ export const CommunityView: React.FC<CommunityViewProps> = ({
     }
   };
 
+  const mergedPeers = useMemo<CommunityPeer[]>(() => {
+    const list: CommunityPeer[] = peers.map((p) => ({ ...p }));
+    const idxById = new Map<number, number>();
+    const idxByName = new Map<string, number>();
+
+    list.forEach((p, idx) => {
+      idxById.set(p.id, idx);
+      const nm = (p.name || '').trim().toLowerCase();
+      if (nm && nm !== 'grade 9 student' && !idxByName.has(nm)) {
+        idxByName.set(nm, idx);
+      }
+    });
+
+    const uidToMergedIdx = new Map<string, number>();
+    for (const cp of cloudPeers) {
+      const stableId = stableNumericId(cp.uid);
+      const cleanName = (cp.name || 'Grade 9 Student').trim() || 'Grade 9 Student';
+      const normName = cleanName.toLowerCase();
+      const matchedIdx =
+        idxById.get(cp.numericId) ??
+        idxById.get(stableId) ??
+        (normName !== 'grade 9 student' ? idxByName.get(normName) : undefined);
+
+      if (matchedIdx !== undefined) {
+        const cur = list[matchedIdx];
+        list[matchedIdx] = {
+          ...cur,
+          name: cur.name || cleanName,
+          grade: cur.grade || cp.grade || '',
+          bio: cur.bio || cp.bio || '',
+          avatar_url: cur.avatar_url || cp.avatarUrl || '',
+          online: Boolean(cur.online || cp.online || cur.id === user.id),
+          currentSection: cur.online ? cur.currentSection : cp.currentSection || cur.currentSection,
+          lastActiveAt:
+            [cur.lastActiveAt, cp.lastActiveAtIso]
+              .filter((v): v is string => Boolean(v && v.trim()))
+              .sort()
+              .pop() || '',
+          isRestricted: Boolean(cur.isRestricted || cp.isRestricted),
+        };
+        uidToMergedIdx.set(cp.uid, matchedIdx);
+      } else {
+        const newIdx = list.length;
+        const targetId = cp.numericId || stableId;
+        idxById.set(targetId, newIdx);
+        idxById.set(stableId, newIdx);
+        if (normName !== 'grade 9 student' && !idxByName.has(normName)) {
+          idxByName.set(normName, newIdx);
+        }
+        uidToMergedIdx.set(cp.uid, newIdx);
+        list.push({
+          id: targetId,
+          name: cleanName,
+          role: cp.role === 'teacher' ? 'teacher' : 'student',
+          isAdmin: Boolean(cp.isAdmin),
+          grade: cp.grade || 'Grade 9',
+          bio: cp.bio || '',
+          avatar_url: cp.avatarUrl || '',
+          online: Boolean(cp.online || targetId === user.id),
+          currentSection: cp.currentSection || '',
+          lastActiveAt: cp.lastActiveAtIso || '',
+          lastLoginAt: '',
+          isRestricted: Boolean(cp.isRestricted),
+        });
+      }
+    }
+
+    for (const lb of cloudLeaderboard) {
+      if (uidToMergedIdx.has(lb.uid)) continue;
+      const stableId = stableNumericId(lb.uid);
+      const cleanName = (lb.name || 'Grade 9 Student').trim() || 'Grade 9 Student';
+      const normName = cleanName.toLowerCase();
+      const matchedIdx =
+        idxById.get(stableId) ??
+        (normName !== 'grade 9 student' ? idxByName.get(normName) : undefined);
+
+      if (matchedIdx !== undefined) {
+        const cur = list[matchedIdx];
+        list[matchedIdx] = {
+          ...cur,
+          grade: cur.grade || lb.grade || '',
+          avatar_url: cur.avatar_url || lb.avatarUrl || '',
+          lastActiveAt:
+            [cur.lastActiveAt, lb.lastActiveAt]
+              .filter((v): v is string => Boolean(v && v.trim()))
+              .sort()
+              .pop() || '',
+        };
+      } else {
+        const newIdx = list.length;
+        idxById.set(stableId, newIdx);
+        if (normName !== 'grade 9 student' && !idxByName.has(normName)) {
+          idxByName.set(normName, newIdx);
+        }
+        list.push({
+          id: stableId,
+          name: cleanName,
+          role: 'student',
+          isAdmin: false,
+          grade: lb.grade || 'Grade 9',
+          bio: '',
+          avatar_url: lb.avatarUrl || '',
+          online: stableId === user.id,
+          currentSection: '',
+          lastActiveAt: lb.lastActiveAt || '',
+          lastLoginAt: '',
+          isRestricted: false,
+        });
+      }
+    }
+
+    if (!idxById.has(user.id)) {
+      list.push({
+        id: user.id,
+        name: user.name,
+        role: user.role,
+        isAdmin: Boolean(user.isAdmin),
+        grade: user.grade || 'Grade 9',
+        bio: user.bio || '',
+        avatar_url: user.avatar_url || '',
+        online: true,
+        currentSection: 'community',
+        lastActiveAt: new Date().toISOString(),
+        lastLoginAt: user.lastLoginAt || '',
+        isRestricted: Boolean(user.isRestricted),
+      });
+    }
+
+    return list.sort((a, b) => {
+      if (Boolean(a.online) !== Boolean(b.online)) return a.online ? -1 : 1;
+      if (a.role !== b.role) return a.role === 'teacher' ? -1 : 1;
+      return a.name.localeCompare(b.name);
+    });
+  }, [cloudLeaderboard, cloudPeers, peers, user.avatar_url, user.bio, user.grade, user.id, user.isAdmin, user.isRestricted, user.lastLoginAt, user.name, user.role]);
+
+  const mergedDmThreads = useMemo<CommunityDmThread[]>(() => {
+    const peerById = new Map(mergedPeers.map((p) => [p.id, p]));
+    const threads: CommunityDmThread[] = dmThreads.map((th) => {
+      const matched = peerById.get(th.peer_id);
+      if (!matched) return th;
+      return {
+        ...th,
+        peer_name: matched.name || th.peer_name,
+        peer_grade: matched.grade || th.peer_grade,
+        peer_avatar_url: matched.avatar_url || th.peer_avatar_url,
+        peer_online: Boolean(th.peer_online || matched.online),
+        peer_is_restricted: Boolean(th.peer_is_restricted || matched.isRestricted),
+      };
+    });
+    const seenIds = new Set(threads.map((th) => th.peer_id));
+    for (const p of mergedPeers) {
+      if (p.id === user.id || seenIds.has(p.id)) continue;
+      seenIds.add(p.id);
+      threads.push({
+        peer_id: p.id,
+        peer_name: p.name,
+        peer_avatar_url: p.avatar_url,
+        peer_role: p.role,
+        peer_is_admin: Boolean(p.isAdmin),
+        peer_grade: p.grade,
+        peer_online: Boolean(p.online),
+        peer_is_restricted: Boolean(p.isRestricted),
+        last_message_at: null,
+        last_message_text: '',
+        last_attachment_name: null,
+        unread_count: 0,
+      });
+    }
+    return threads;
+  }, [dmThreads, mergedPeers, user.id]);
+
   const peerOnlineMap = useMemo(() => {
     const map = new Map<number, boolean>();
     map.set(user.id, true);
-    for (const p of peers) {
+    for (const p of mergedPeers) {
       map.set(p.id, Boolean(p.online));
     }
     return map;
-  }, [peers, user.id]);
+  }, [mergedPeers, user.id]);
 
-  const onlineStudentsCount = peers.filter((p) => p.online && p.role === 'student').length;
-  const totalOnlinePeersCount = peers.filter((p) => p.online).length;
-  const totalOfflinePeersCount = peers.filter((p) => !p.online).length;
-  const totalUnreadDms = dmThreads.reduce((sum, th) => sum + (th.unread_count || 0), 0);
+  const onlineStudentsCount = mergedPeers.filter((p) => p.online && p.role === 'student').length;
+  const totalOnlinePeersCount = mergedPeers.filter((p) => p.online).length;
+  const totalOfflinePeersCount = mergedPeers.filter((p) => !p.online).length;
+  const totalUnreadDms = mergedDmThreads.reduce((sum, th) => sum + (th.unread_count || 0), 0);
 
-  const filteredPeers = peers.filter((p) => {
+  const filteredPeers = mergedPeers.filter((p) => {
     if (peerStatusFilter === 'online' && !p.online) return false;
     if (peerStatusFilter === 'offline' && p.online) return false;
     const q = peerSearch.trim().toLowerCase();
@@ -894,7 +1112,7 @@ export const CommunityView: React.FC<CommunityViewProps> = ({
     return p.name.toLowerCase().includes(q) || p.grade.toLowerCase().includes(q);
   });
 
-  const filteredDmThreads = dmThreads.filter((th) => {
+  const filteredDmThreads = mergedDmThreads.filter((th) => {
     const q = dmSearch.trim().toLowerCase();
     if (!q) return true;
     return th.peer_name.toLowerCase().includes(q) || th.peer_grade.toLowerCase().includes(q);
@@ -902,9 +1120,9 @@ export const CommunityView: React.FC<CommunityViewProps> = ({
 
   const selectedDmThread = useMemo<CommunityDmThread | null>(() => {
     if (selectedPeerId === null) return null;
-    const existing = dmThreads.find((th) => th.peer_id === selectedPeerId);
+    const existing = mergedDmThreads.find((th) => th.peer_id === selectedPeerId);
     if (existing) return existing;
-    const peer = peers.find((p) => p.id === selectedPeerId);
+    const peer = mergedPeers.find((p) => p.id === selectedPeerId);
     if (!peer) return null;
     return {
       peer_id: peer.id,
@@ -920,8 +1138,8 @@ export const CommunityView: React.FC<CommunityViewProps> = ({
       last_attachment_name: null,
       last_message_at: null,
     };
-  }, [selectedPeerId, dmThreads, peers]);
-  const nonMemberPeers = peers.filter(
+  }, [selectedPeerId, mergedDmThreads, mergedPeers]);
+  const nonMemberPeers = mergedPeers.filter(
     (p) => p.id !== user.id && !groupMembers.some((m) => m.id === p.id)
   );
 
@@ -1498,7 +1716,7 @@ export const CommunityView: React.FC<CommunityViewProps> = ({
           <div className="flex flex-wrap gap-2">
             {(
               [
-                { id: 'all', label: `${t.community.filterAllPeers} (${peers.length})` },
+                { id: 'all', label: `${t.community.filterAllPeers} (${mergedPeers.length})` },
                 {
                   id: 'online',
                   label: `${t.community.filterOnlinePeers} (${totalOnlinePeersCount})`,
@@ -2386,7 +2604,7 @@ export const CommunityView: React.FC<CommunityViewProps> = ({
                 {t.community.selectMembersLabel}
               </label>
               <div className="max-h-40 overflow-y-auto border border-[#E6DFD5] rounded-xl divide-y divide-[#E6DFD5] bg-[#FAF8F5]">
-                {peers
+                {mergedPeers
                   .filter((p) => p.id !== user.id)
                   .map((p) => {
                     const checked = newGroupMembers.includes(p.id);

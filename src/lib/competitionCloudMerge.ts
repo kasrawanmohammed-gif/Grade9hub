@@ -197,7 +197,7 @@ export async function mergeCloudStudentsIntoLeaderboard(
       quizzesCompleted: cr.quizzesCompleted,
       correctAnswers: cr.correctAnswers,
       questionsAnswered: cr.questionsAnswered,
-      hasQuestionsAnswered: cr.hasQuestionsAnswered,
+      hasQuestionsAnswered: cr.questionsAnswered > 0,
       isCurrentUser: isMe,
     });
   }

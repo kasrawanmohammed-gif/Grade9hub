@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -42,7 +42,9 @@ import {
   deleteCloudAnnouncement,
   deleteCloudUserAsAdmin,
   fetchCloudRegisteredUsersAsAdmin,
+  getLastCloudSyncDiagnostics,
   MAIN_ADMIN_EMAIL,
+  stableNumericId,
   subscribeCloudRegisteredUsersAsAdmin,
   updateCloudUserAsAdmin,
 } from '../lib/cloudAccounts';
@@ -52,6 +54,11 @@ import { formatMsg } from '../i18n/translations';
 import { ScientificText } from './ScientificText';
 import { UserAvatar } from './UserAvatar';
 import { formatUtcDate, formatUtcDateTime } from '../utils/dateFormat';
+import {
+  compareStudentsByActivity,
+  compareStudentsByFairRank,
+  computeStudentFairMetrics,
+} from '../utils/studentScoring';
 import {
   AdminBackupsResponse,
   AdminCommunityOverview,
@@ -102,37 +109,79 @@ type MonitoringTab =
   | 'settings'
   | 'backups';
 
-function stableCloudNumericId(seed: string): number {
-  let hash = 2166136261;
-  for (let i = 0; i < seed.length; i += 1) {
-    hash ^= seed.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
-  return (Math.abs(hash) % 900000000) + 100000;
-}
-
 function mergeRegisteredAccountsWithCloud(
   serverUsers: AdminUserRecord[],
   cloudUsers: CloudRegisteredAccount[]
 ): AdminUserRecord[] {
-  const merged = [...serverUsers];
-  const seenEmails = new Set(
-    merged.map((u) => u.email.trim().toLowerCase()).filter(Boolean)
-  );
-  const usedIds = new Set(merged.map((u) => u.id));
+  const merged = serverUsers.map((u) => ({ ...u }));
+  const emailToIdx = new Map<string, number>();
+  const usedIds = new Set<number>();
+
+  merged.forEach((u, idx) => {
+    const norm = u.email.trim().toLowerCase();
+    if (norm && !emailToIdx.has(norm)) {
+      emailToIdx.set(norm, idx);
+    }
+    usedIds.add(u.id);
+  });
 
   for (const c of cloudUsers) {
     const normEmail = c.email.trim().toLowerCase();
-    if (!normEmail || seenEmails.has(normEmail)) continue;
-    seenEmails.add(normEmail);
-    let candidateId = stableCloudNumericId(c.uid || normEmail);
+    if (!normEmail) continue;
+    const isMain = normEmail === MAIN_ADMIN_EMAIL;
+    const existingIdx = emailToIdx.get(normEmail);
+
+    if (existingIdx !== undefined) {
+      const cur = merged[existingIdx];
+      const bestLastActive =
+        [cur.lastActiveAt, c.lastActiveAt]
+          .filter((v): v is string => Boolean(v && v.trim()))
+          .sort()
+          .pop() || '';
+      const bestLastLogin =
+        [cur.lastLoginAt, c.lastLoginAt]
+          .filter((v): v is string => Boolean(v && v.trim()))
+          .sort()
+          .pop() || '';
+
+      merged[existingIdx] = {
+        ...cur,
+        cloudUid: c.uid || cur.cloudUid,
+        accountKey: c.accountKey || cur.accountKey,
+        grade: cur.grade || c.grade || '',
+        bio: cur.bio || c.bio || '',
+        birthday: cur.birthday || c.birthday || '',
+        avatar_url: cur.avatar_url || c.avatarUrl || '',
+        lastActiveAt: bestLastActive,
+        lastLoginAt: bestLastLogin,
+        isRestricted: isMain ? false : Boolean(cur.isRestricted || c.isRestricted),
+        restrictionReason: cur.restrictionReason || c.restrictionReason || '',
+        quizzesCompleted: Math.max(cur.quizzesCompleted || 0, c.quizzesCompleted || 0),
+        questionsAnswered: Math.max(cur.questionsAnswered || 0, c.questionsAnswered || 0),
+        correctAnswers: Math.max(cur.correctAnswers || 0, c.correctAnswers || 0),
+        avgScorePercent: Math.max(cur.avgScorePercent || 0, c.avgScorePercent || 0),
+        bestScorePercent: Math.max(cur.bestScorePercent || 0, c.bestScorePercent || 0),
+        fairScore: Math.max(cur.fairScore || 0, c.fairScore || 0),
+        activityScore: Math.max(cur.activityScore || 0, c.activityScore || 0),
+        totalPoints: Math.max(cur.totalPoints || 0, c.totalPoints || 0),
+      };
+      continue;
+    }
+
+    let candidateId =
+      c.numericId && Number.isInteger(c.numericId) && c.numericId > 0
+        ? c.numericId
+        : stableNumericId(c.uid || c.accountKey || normEmail);
     while (usedIds.has(candidateId)) {
       candidateId += 1;
     }
     usedIds.add(candidateId);
-    const isMain = normEmail === MAIN_ADMIN_EMAIL;
+    emailToIdx.set(normEmail, merged.length);
+
     merged.push({
       id: candidateId,
+      cloudUid: c.uid,
+      accountKey: c.accountKey,
       name: c.name || 'Grade 9 Student',
       email: c.email,
       role: isMain || c.role === 'teacher' ? 'teacher' : 'student',
@@ -157,6 +206,7 @@ function mergeRegisteredAccountsWithCloud(
       activityScore: c.activityScore || 0,
       totalPoints: c.totalPoints || 0,
       aiTutorTurns: 0,
+      source: 'cloud',
     });
   }
   return merged;
@@ -215,7 +265,12 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   const [moderationError, setModerationError] = useState<string | null>(null);
 
   // Safe Account Deletion State
-  const [deleteTarget, setDeleteTarget] = useState<{ id: number; name: string; email: string } | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<{
+    id: number;
+    name: string;
+    email: string;
+    cloudUid?: string;
+  } | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [accountActionMsg, setAccountActionMsg] = useState<string | null>(null);
   const [accountActionError, setAccountActionError] = useState<string | null>(null);
@@ -362,15 +417,25 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   const fetchRegisteredUsers = async () => {
     setLoadingAccounts(true);
     setAccountsError(null);
+    let cloudFetchError: string | null = null;
     try {
       const [data, cloudUsers] = await Promise.all([
         apiFetch<{ users: AdminUserRecord[] }>('/api/admin/users'),
         isStaticBackendActive()
           ? Promise.resolve([] as CloudRegisteredAccount[])
-          : fetchCloudRegisteredUsersAsAdmin().catch(() => [] as CloudRegisteredAccount[]),
+          : fetchCloudRegisteredUsersAsAdmin().catch((err) => {
+              cloudFetchError = err instanceof Error ? err.message : 'Failed to fetch cloud accounts.';
+              return [] as CloudRegisteredAccount[];
+            }),
       ]);
       const baseList = Array.isArray(data.users) ? data.users : [];
       setRegisteredUsers(mergeRegisteredAccountsWithCloud(baseList, cloudUsers));
+      const cloudDiag = getLastCloudSyncDiagnostics();
+      if (cloudFetchError) {
+        setAccountsError(cloudFetchError);
+      } else if (cloudDiag.hasError && cloudDiag.errors.length > 0) {
+        setAccountsError(cloudDiag.errors.join(' · '));
+      }
     } catch (err) {
       setAccountsError(err instanceof Error ? err.message : t.profile.loadAccountsError);
     } finally {
@@ -426,9 +491,14 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
     const unsubAuth = onAuthStateChanged(auth, () => {
       void fetchRegisteredUsers();
     });
-    const unsubCloudUsers = subscribeCloudRegisteredUsersAsAdmin(() => {
-      void fetchRegisteredUsers();
-    });
+    const unsubCloudUsers = subscribeCloudRegisteredUsersAsAdmin(
+      () => {
+        void fetchRegisteredUsers();
+      },
+      (err) => {
+        setAccountsError(err instanceof Error ? err.message : 'Cloud account sync error.');
+      }
+    );
     return () => {
       unsubAuth();
       unsubCloudUsers();
@@ -542,13 +612,18 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
     setSelectedStudentId(studentId);
     setLoadingDetail(true);
     setStudentDetail(null);
+    const fallbackStudent = allStudents.find((s) => s.id === studentId) || null;
     try {
       const detail = await apiFetch<AdminStudentDetailResponse>(
         `/api/admin/students/${studentId}/stats?lang=${language}`
       );
       setStudentDetail(detail);
     } catch {
-      setStudentDetail(null);
+      if (fallbackStudent) {
+        setStudentDetail({ student: fallbackStudent, attempts: [] });
+      } else {
+        setStudentDetail(null);
+      }
     } finally {
       setLoadingDetail(false);
     }
@@ -677,13 +752,18 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
       if (!isStaticBackendActive()) {
         await updateCloudUserAsAdmin({
           email: updatedRecord.email,
+          uid: editUserTarget.cloudUid,
           name: updatedRecord.name,
           grade: updatedRecord.grade,
           birthday: updatedRecord.birthday || '',
           bio: updatedRecord.bio || '',
           role: updatedRecord.role,
           isAdmin: updatedRecord.isAdmin,
-        }).catch(() => {});
+        });
+        const diag = getLastCloudSyncDiagnostics();
+        if (diag.hasError && diag.errors.some((e) => e.includes('admin_user'))) {
+          setEditError(diag.errors.join(' · '));
+        }
       }
       setEditUserTarget(updatedRecord);
       setRegisteredUsers((prev) =>
@@ -723,9 +803,10 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
       if (!isStaticBackendActive()) {
         await updateCloudUserAsAdmin({
           email: target.email,
+          uid: target.cloudUid,
           role: nextRole,
           isAdmin: nextRole === 'teacher',
-        }).catch(() => {});
+        });
       }
       setAccountActionMsg(
         formatMsg(t.profile.roleUpdatedMsg, {
@@ -814,7 +895,12 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
     }
   };
 
-  const openDeleteUserModal = (target: { id: number; name: string; email: string }) => {
+  const openDeleteUserModal = (target: {
+    id: number;
+    name: string;
+    email: string;
+    cloudUid?: string;
+  }) => {
     setAccountActionMsg(null);
     setAccountActionError(null);
     if (target.id === currentUser.id) {
@@ -853,7 +939,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
           throw apiErr;
         }
       }
-      await deleteCloudUserAsAdmin(removed.email).catch(() => {});
+      await deleteCloudUserAsAdmin(removed.email, removed.cloudUid);
 
       setDeleteTarget(null);
       if (selectedStudentId === removed.id) {
@@ -1136,10 +1222,186 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
     />
   );
 
-  const activeStudents = snapshot?.activeStudents || [];
-  const topStudent = snapshot?.topStudent || null;
-  const mostActiveStudent = snapshot?.mostActiveStudent || null;
-  const allStudents = snapshot?.students || [];
+  const allStudents = useMemo<AdminStudentPerformance[]>(() => {
+    const baseStudents = snapshot?.students || [];
+    const merged: AdminStudentPerformance[] = baseStudents.map((s) => ({ ...s }));
+    const idxByEmail = new Map<string, number>();
+    const idxById = new Map<number, number>();
+
+    merged.forEach((s, idx) => {
+      const em = (s.email || '').trim().toLowerCase();
+      if (em && !idxByEmail.has(em)) idxByEmail.set(em, idx);
+      idxById.set(s.id, idx);
+    });
+
+    for (const u of registeredUsers) {
+      const normEmail = (u.email || '').trim().toLowerCase();
+      if (u.role === 'teacher' || u.isAdmin || normEmail === MAIN_ADMIN_EMAIL) continue;
+
+      const existingIdx =
+        (normEmail ? idxByEmail.get(normEmail) : undefined) ?? idxById.get(u.id);
+
+      const metrics = computeStudentFairMetrics({
+        correctAnswers: u.correctAnswers ?? 0,
+        questionsAnswered: u.questionsAnswered ?? u.correctAnswers ?? 0,
+        quizzesCompleted: u.quizzesCompleted ?? 0,
+        avgScorePercent: u.avgScorePercent ?? 0,
+        bestScorePercent: u.bestScorePercent ?? 0,
+        aiTutorTurns: u.aiTutorTurns ?? 0,
+      });
+
+      if (existingIdx !== undefined) {
+        const cur = merged[existingIdx];
+        const correct = Math.max(cur.correctAnswers || 0, metrics.correctAnswers);
+        const answered = Math.max(cur.questionsAnswered || 0, metrics.questionsAnswered, correct);
+        const quizzes = Math.max(cur.quizzesCompleted || 0, metrics.quizzesCompleted);
+        const reconciled = computeStudentFairMetrics({
+          correctAnswers: correct,
+          questionsAnswered: answered,
+          quizzesCompleted: quizzes,
+          avgScorePercent: Math.max(cur.avgScorePercent || 0, metrics.avgScorePercent),
+          bestScorePercent: Math.max(cur.bestScorePercent || 0, metrics.bestScorePercent),
+          teacherMessagesCount: cur.teacherMessagesCount || 0,
+          aiTutorTurns: Math.max(cur.aiTutorTurns || 0, u.aiTutorTurns || 0),
+        });
+        merged[existingIdx] = {
+          ...cur,
+          name: cur.name || u.name,
+          grade: cur.grade || u.grade || '',
+          avatar_url: cur.avatar_url || u.avatar_url || '',
+          online: Boolean(cur.online || u.online),
+          currentSection: cur.currentSection || u.currentSection || '',
+          lastActiveAt:
+            [cur.lastActiveAt, u.lastActiveAt]
+              .filter((v): v is string => Boolean(v && v.trim()))
+              .sort()
+              .pop() || '',
+          lastLoginAt:
+            [cur.lastLoginAt, u.lastLoginAt]
+              .filter((v): v is string => Boolean(v && v.trim()))
+              .sort()
+              .pop() || '',
+          isRestricted: Boolean(cur.isRestricted || u.isRestricted),
+          restrictionReason: cur.restrictionReason || u.restrictionReason || '',
+          quizzesCompleted: reconciled.quizzesCompleted,
+          questionsAnswered: reconciled.questionsAnswered,
+          correctAnswers: reconciled.correctAnswers,
+          accuracyPercent: reconciled.accuracyPercent,
+          avgScorePercent: reconciled.avgScorePercent,
+          bestScorePercent: reconciled.bestScorePercent,
+          performanceScore: Math.max(cur.performanceScore || 0, reconciled.fairScore),
+          fairScore: Math.max(cur.fairScore ?? 0, u.fairScore ?? 0, reconciled.fairScore),
+          totalPoints: Math.max(cur.totalPoints ?? 0, u.totalPoints ?? 0),
+          activityScore: Math.max(cur.activityScore || 0, u.activityScore || 0, reconciled.activityScore),
+        };
+      } else {
+        const entry: AdminStudentPerformance = {
+          id: u.id,
+          name: u.name || 'Grade 9 Student',
+          email: u.email,
+          grade: u.grade || 'Grade 9',
+          avatar_url: u.avatar_url || '',
+          online: Boolean(u.online),
+          currentSection: u.currentSection || '',
+          lastActiveAt: u.lastActiveAt || '',
+          lastLoginAt: u.lastLoginAt || '',
+          isRestricted: Boolean(u.isRestricted),
+          restrictionReason: u.restrictionReason || '',
+          quizzesCompleted: metrics.quizzesCompleted,
+          questionsAnswered: metrics.questionsAnswered,
+          correctAnswers: metrics.correctAnswers,
+          accuracyPercent: metrics.accuracyPercent,
+          avgScorePercent: metrics.avgScorePercent,
+          bestScorePercent: metrics.bestScorePercent,
+          teacherMessagesCount: 0,
+          aiTutorTurns: u.aiTutorTurns || 0,
+          performanceScore: Math.max(u.fairScore ?? 0, metrics.fairScore),
+          fairScore: Math.max(u.fairScore ?? 0, metrics.fairScore),
+          totalPoints: u.totalPoints ?? 0,
+          activityScore: Math.max(u.activityScore ?? 0, metrics.activityScore),
+        };
+        if (normEmail) idxByEmail.set(normEmail, merged.length);
+        idxById.set(entry.id, merged.length);
+        merged.push(entry);
+      }
+    }
+
+    return merged.sort((a, b) =>
+      compareStudentsByFairRank(
+        {
+          name: a.name,
+          online: a.online,
+          fairScore: a.fairScore ?? a.performanceScore,
+          accuracyPercent: a.accuracyPercent,
+          avgScorePercent: a.avgScorePercent,
+          totalPoints: a.totalPoints ?? 0,
+          quizzesCompleted: a.quizzesCompleted,
+          correctAnswers: a.correctAnswers,
+          questionsAnswered: a.questionsAnswered,
+          activityScore: a.activityScore,
+        },
+        {
+          name: b.name,
+          online: b.online,
+          fairScore: b.fairScore ?? b.performanceScore,
+          accuracyPercent: b.accuracyPercent,
+          avgScorePercent: b.avgScorePercent,
+          totalPoints: b.totalPoints ?? 0,
+          quizzesCompleted: b.quizzesCompleted,
+          correctAnswers: b.correctAnswers,
+          questionsAnswered: b.questionsAnswered,
+          activityScore: b.activityScore,
+        }
+      )
+    );
+  }, [snapshot?.students, registeredUsers]);
+
+  const activeStudents = useMemo(
+    () => allStudents.filter((s) => Boolean(s.online)),
+    [allStudents]
+  );
+
+  const topStudent = useMemo(() => {
+    const candidates = allStudents.filter(
+      (s) => s.questionsAnswered > 0 || s.quizzesCompleted > 0 || (s.totalPoints ?? 0) > 0
+    );
+    if (candidates.length > 0) return candidates[0];
+    return snapshot?.topStudent || null;
+  }, [allStudents, snapshot?.topStudent]);
+
+  const mostActiveStudent = useMemo(() => {
+    const candidates = allStudents.filter((s) => s.activityScore > 0 || s.online);
+    if (candidates.length === 0) return snapshot?.mostActiveStudent || null;
+    const sorted = [...candidates].sort((a, b) =>
+      compareStudentsByActivity(
+        {
+          name: a.name,
+          online: a.online,
+          fairScore: a.fairScore ?? a.performanceScore,
+          accuracyPercent: a.accuracyPercent,
+          avgScorePercent: a.avgScorePercent,
+          totalPoints: a.totalPoints ?? 0,
+          quizzesCompleted: a.quizzesCompleted,
+          correctAnswers: a.correctAnswers,
+          questionsAnswered: a.questionsAnswered,
+          activityScore: a.activityScore,
+        },
+        {
+          name: b.name,
+          online: b.online,
+          fairScore: b.fairScore ?? b.performanceScore,
+          accuracyPercent: b.accuracyPercent,
+          avgScorePercent: b.avgScorePercent,
+          totalPoints: b.totalPoints ?? 0,
+          quizzesCompleted: b.quizzesCompleted,
+          correctAnswers: b.correctAnswers,
+          questionsAnswered: b.questionsAnswered,
+          activityScore: b.activityScore,
+        }
+      )
+    );
+    return sorted[0] || null;
+  }, [allStudents, snapshot?.mostActiveStudent]);
 
   const filteredRegisteredUsers = registeredUsers.filter((u) => {
     const q = accountQuery.trim().toLowerCase();
@@ -1472,12 +1734,19 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
       </section>
 
       {/* Diagnostic Sync Warning Banner */}
-      {snapshot?.diagnostics?.hasError && snapshot.diagnostics.errors.length > 0 && (
+      {(accountsError || (snapshot?.diagnostics?.hasError && snapshot.diagnostics.errors.length > 0)) && (
         <div className="rounded-xl border border-[#DC2626]/35 bg-[#FEF2F2] px-4 py-3 flex items-start gap-2.5 text-xs sm:text-sm text-[#991B1B]">
           <AlertTriangle className="w-4 h-4 text-[#DC2626] shrink-0 mt-0.5" />
           <div>
             <p className="font-semibold">{t.admin.syncErrorNotice}</p>
-            <p className="mt-0.5 break-words">{snapshot.diagnostics.errors.join(' · ')}</p>
+            <p className="mt-0.5 break-words">
+              {[
+                ...(snapshot?.diagnostics?.errors || []),
+                ...(accountsError ? [accountsError] : []),
+              ]
+                .filter(Boolean)
+                .join(' · ')}
+            </p>
           </div>
         </div>
       )}
@@ -2218,7 +2487,12 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                             <button
                               type="button"
                               onClick={() =>
-                                openDeleteUserModal({ id: u.id, name: u.name, email: u.email })
+                                openDeleteUserModal({
+                                  id: u.id,
+                                  name: u.name,
+                                  email: u.email,
+                                  cloudUid: u.cloudUid,
+                                })
                               }
                               className="inline-flex items-center gap-1 rounded-lg border border-[#DC2626]/30 bg-[#FEF2F2] px-2.5 py-1.5 font-semibold text-[#DC2626] hover:bg-[#DC2626] hover:text-white cursor-pointer min-h-[34px]"
                             >
