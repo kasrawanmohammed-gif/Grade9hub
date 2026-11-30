@@ -1,10 +1,14 @@
 /// <reference lib="webworker" />
 import { clientsClaim } from 'workbox-core';
-import { cleanupOutdatedCaches, precacheAndRoute } from 'workbox-precaching';
+import { cleanupOutdatedCaches, matchPrecache, precacheAndRoute } from 'workbox-precaching';
+import { NavigationRoute, registerRoute } from 'workbox-routing';
+import { NetworkFirst } from 'workbox-strategies';
 
 declare const self: ServiceWorkerGlobalScope & {
   __WB_MANIFEST: Array<{ url: string; revision: string | null }>;
 };
+
+const HTML_CACHE_NAME = 'grade9hub-html-v2';
 
 interface PushNotificationPayload {
   title: string;
@@ -26,7 +30,23 @@ self.addEventListener('install', (event: ExtendableEvent) => {
 });
 
 self.addEventListener('activate', (event: ExtendableEvent) => {
-  event.waitUntil(self.clients.claim());
+  event.waitUntil(
+    (async () => {
+      try {
+        if (typeof caches !== 'undefined') {
+          const keys = await caches.keys();
+          await Promise.all(
+            keys
+              .filter((k) => k.startsWith('grade9hub-html-') && k !== HTML_CACHE_NAME)
+              .map((k) => caches.delete(k).catch(() => false))
+          );
+        }
+      } catch {
+        // ignore cache cleanup error
+      }
+      await self.clients.claim();
+    })()
+  );
 });
 
 self.addEventListener('message', (event: ExtendableMessageEvent) => {
@@ -37,6 +57,50 @@ self.addEventListener('message', (event: ExtendableMessageEvent) => {
 
 self.skipWaiting();
 clientsClaim();
+
+// Register Network-First navigation routing BEFORE precacheAndRoute so HTML navigations
+// always fetch the newest index.html & hashed chunk references after deployments.
+try {
+  const navStrategy = new NetworkFirst({
+    cacheName: HTML_CACHE_NAME,
+    networkTimeoutSeconds: 4,
+    fetchOptions: {
+      cache: 'no-store',
+    },
+    plugins: [
+      {
+        cacheWillUpdate: async ({ response }) => {
+          if (!response || response.status !== 200) return null;
+          const ct = (response.headers.get('content-type') || '').toLowerCase();
+          if (ct && !ct.includes('text/html')) return null;
+          return response;
+        },
+      },
+    ],
+  });
+
+  const navigationRoute = new NavigationRoute(
+    async (params) => {
+      try {
+        const res = await navStrategy.handle(params);
+        if (res) return res;
+      } catch {
+        // Fall through to precached index.html offline fallback
+      }
+      const precached = await matchPrecache('/index.html');
+      if (precached) return precached;
+      const rootCached = await caches.match('/index.html');
+      if (rootCached) return rootCached;
+      return Response.error();
+    },
+    {
+      denylist: [/^\/api\//, /^\/ws/, /^\/sw\.js$/, /^\/uploads\//, /^\/assets\//],
+    }
+  );
+  registerRoute(navigationRoute);
+} catch {
+  // Never fail SW initialization if NavigationRoute setup errors
+}
 
 try {
   cleanupOutdatedCaches();

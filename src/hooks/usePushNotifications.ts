@@ -177,21 +177,31 @@ export function usePushNotifications({
   const refreshStatus = useCallback(() => {
     const iosDevice = detectIosDevice();
     const standalone = detectStandalonePwa();
-    const hasNotificationApi = typeof window !== 'undefined' && 'Notification' in window;
-    const hasPushApi =
-      hasNotificationApi && 'serviceWorker' in navigator && 'PushManager' in window;
+    let hasNotificationApi = false;
+    let hasPushApi = false;
+    let currentPermission: NotificationPermission = 'default';
+    try {
+      hasNotificationApi = typeof window !== 'undefined' && 'Notification' in window && Boolean(window.Notification);
+      hasPushApi =
+        hasNotificationApi &&
+        typeof navigator !== 'undefined' &&
+        'serviceWorker' in navigator &&
+        'PushManager' in window;
+      if (hasNotificationApi) {
+        currentPermission = window.Notification.permission || 'default';
+      }
+    } catch {
+      hasNotificationApi = false;
+      hasPushApi = false;
+      currentPermission = 'default';
+    }
 
     setIsIosDevice(iosDevice);
     setIsStandalonePwa(standalone);
     setIsIosBrowserTab(iosDevice && !standalone && !hasPushApi);
     setSupported(hasNotificationApi && hasPushApi);
-
     if (hasNotificationApi) {
-      try {
-        setPermission(Notification.permission);
-      } catch {
-        setPermission('default');
-      }
+      setPermission(currentPermission);
     }
 
     if (hasPushApi && isAuthenticated) {
@@ -219,11 +229,18 @@ export function usePushNotifications({
         if (!reg?.pushManager) return;
         let sub = await reg.pushManager.getSubscription().catch(() => null);
 
+        let grantedNow = false;
+        try {
+          grantedNow = typeof window !== 'undefined' && 'Notification' in window && window.Notification.permission === 'granted';
+        } catch {
+          grantedNow = false;
+        }
+
         if (sub && keyPresent && !subscriptionMatchesPublicKey(sub, vapidInfo.publicKey)) {
           await sub.unsubscribe().catch(() => {});
           sub = null;
           lastSyncSigRef.current = '';
-          if (Notification.permission === 'granted' && userNotificationsEnabled) {
+          if (grantedNow && userNotificationsEnabled) {
             sub = await reg.pushManager
               .subscribe({
                 userVisibleOnly: true,
@@ -238,7 +255,7 @@ export function usePushNotifications({
         const active = Boolean(sub) && keyPresent;
         setHasPushSubscription(active);
 
-        if (sub && keyPresent && Notification.permission === 'granted' && userNotificationsEnabled) {
+        if (sub && keyPresent && grantedNow && userNotificationsEnabled) {
           const sig = `${sub.endpoint}|${language}|${userId || ''}|${userRole}`;
           if (lastSyncSigRef.current !== sig) {
             lastSyncSigRef.current = sig;
@@ -298,9 +315,19 @@ export function usePushNotifications({
 
   const subscribe = useCallback(
     async (options?: { silentError?: boolean }) => {
-      const hasNotificationApi = typeof window !== 'undefined' && 'Notification' in window;
-      const hasPushApi =
-        hasNotificationApi && 'serviceWorker' in navigator && 'PushManager' in window;
+      let hasNotificationApi = false;
+      let hasPushApi = false;
+      try {
+        hasNotificationApi = typeof window !== 'undefined' && 'Notification' in window && Boolean(window.Notification);
+        hasPushApi =
+          hasNotificationApi &&
+          typeof navigator !== 'undefined' &&
+          'serviceWorker' in navigator &&
+          'PushManager' in window;
+      } catch {
+        hasNotificationApi = false;
+        hasPushApi = false;
+      }
 
       if (!hasNotificationApi || !hasPushApi) {
         if (!options?.silentError) {

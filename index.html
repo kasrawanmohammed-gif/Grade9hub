@@ -31,6 +31,211 @@
   </head>
   <body class="bg-[#FAF8F5] text-[#1C1917] antialiased selection:bg-[#6B1118]/15 selection:text-[#6B1118]">
     <div id="root"></div>
+    <script>
+      (function () {
+        var CHUNK_RELOAD_KEY = 'grade9hub_chunk_reloaded_at';
+        var NAME_PREFIX = '__g9h_retry=';
+        window.__G9H_MOUNTED__ = false;
+
+        function safeText(val) {
+          if (val === null || val === undefined) return '';
+          return String(val).slice(0, 600);
+        }
+
+        function escapeHtml(str) {
+          return safeText(str)
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;');
+        }
+
+        function getRetryTs() {
+          try {
+            if (window.sessionStorage) {
+              var s = Number(window.sessionStorage.getItem(CHUNK_RELOAD_KEY) || '0');
+              if (s > 0) return s;
+            }
+          } catch (e) {}
+          try {
+            var nm = String(window.name || '');
+            var idx = nm.indexOf(NAME_PREFIX);
+            if (idx !== -1) {
+              var rest = nm.slice(idx + NAME_PREFIX.length).split(';')[0];
+              return Number(rest) || 0;
+            }
+          } catch (e) {}
+          return 0;
+        }
+
+        function setRetryTs(ts) {
+          try {
+            if (window.sessionStorage) {
+              window.sessionStorage.setItem(CHUNK_RELOAD_KEY, String(ts));
+            }
+          } catch (e) {}
+          try {
+            var cleanName = String(window.name || '').replace(/__g9h_retry=\d+;?/g, '');
+            window.name = cleanName + NAME_PREFIX + String(ts) + ';';
+          } catch (e) {}
+        }
+
+        function clearRetryTs() {
+          try {
+            if (window.sessionStorage) {
+              window.sessionStorage.removeItem(CHUNK_RELOAD_KEY);
+              window.sessionStorage.removeItem('grade9hub_sw_reloaded_at');
+            }
+          } catch (e) {}
+          try {
+            window.name = String(window.name || '').replace(/__g9h_retry=\d+;?/g, '');
+          } catch (e) {}
+        }
+
+        function isChunkLoadMessage(msg) {
+          var lower = safeText(msg).toLowerCase();
+          return (
+            lower.indexOf('chunkloaderror') !== -1 ||
+            lower.indexOf('loading chunk') !== -1 ||
+            lower.indexOf('failed to fetch dynamically imported module') !== -1 ||
+            lower.indexOf('importing a module script failed') !== -1 ||
+            lower.indexOf('error loading dynamically imported module') !== -1 ||
+            lower.indexOf('unable to preload css') !== -1
+          );
+        }
+
+        window.__G9H_RECOVER__ = function (isManual) {
+          if (isManual) {
+            clearRetryTs();
+          }
+          var jobs = [];
+          try {
+            if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator && navigator.serviceWorker.getRegistrations) {
+              jobs.push(
+                navigator.serviceWorker.getRegistrations().then(function (regs) {
+                  return Promise.all(
+                    regs.map(function (r) {
+                      return r.unregister().catch(function () { return false; });
+                    })
+                  );
+                }).catch(function () {})
+              );
+            }
+          } catch (e) {}
+          try {
+            if (typeof window.caches !== 'undefined' && window.caches && window.caches.keys) {
+              jobs.push(
+                window.caches.keys().then(function (keys) {
+                  return Promise.all(
+                    keys.map(function (k) {
+                      return window.caches.delete(k).catch(function () { return false; });
+                    })
+                  );
+                }).catch(function () {})
+              );
+            }
+          } catch (e) {}
+
+          Promise.all(jobs).then(function () {
+            try {
+              var url = new URL(window.location.href);
+              url.searchParams.set('_cb', String(Date.now()));
+              window.location.replace(url.toString());
+            } catch (e) {
+              window.location.reload();
+            }
+          }).catch(function () {
+            window.location.reload();
+          });
+        };
+
+        window.__G9H_TRY_CHUNK_RELOAD__ = function (reason) {
+          var now = Date.now();
+          var last = getRetryTs();
+          if (last && now - last < 20000) {
+            return false;
+          }
+          setRetryTs(now);
+          window.__G9H_RECOVER__(false);
+          return true;
+        };
+
+        window.__G9H_SHOW_RECOVERY__ = function (errorMsg) {
+          var root = document.getElementById('root');
+          if (!root) return;
+          var safeMsg = escapeHtml(errorMsg || 'Unable to start Grade 9 Hub on this browser.');
+          root.innerHTML =
+            '<div style="min-height:100vh;display:flex;align-items:center;justify-content:center;background:#FAF8F5;color:#1C1917;padding:24px;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;">' +
+              '<div style="max-width:420px;width:100%;background:#FFFFFF;border:1px solid #E6DFD5;border-radius:16px;padding:24px;box-shadow:0 4px 20px rgba(28,25,23,0.06);">' +
+                '<div style="display:flex;align-items:center;gap:10px;color:#6B1118;margin-bottom:10px;">' +
+                  '<span style="font-size:20px;line-height:1;">&#9888;</span>' +
+                  '<h2 style="margin:0;font-size:18px;font-weight:700;">Grade 9 Hub — Recovery Notice</h2>' +
+                '</div>' +
+                '<p style="margin:0 0 12px 0;font-size:14px;line-height:1.5;color:#57534E;">' +
+                  'Something prevented the app from loading cleanly on this device. Tap below to clear cached files and reload.' +
+                '</p>' +
+                '<div style="font-size:12px;line-height:1.4;color:#78716C;background:#FAF8F5;border:1px solid #E6DFD5;border-radius:10px;padding:10px 12px;margin-bottom:16px;word-break:break-word;">' +
+                  safeMsg +
+                '</div>' +
+                '<button id="g9h-recover-btn" type="button" style="width:100%;border:0;border-radius:12px;background:#6B1118;color:#FFFFFF;font-size:14px;font-weight:600;padding:12px 16px;cursor:pointer;">' +
+                  'Reload &amp; Clear Cache' +
+                '</button>' +
+              '</div>' +
+            '</div>';
+          var btn = document.getElementById('g9h-recover-btn');
+          if (btn) {
+            btn.onclick = function () {
+              btn.disabled = true;
+              btn.textContent = 'Clearing cache & reloading...';
+              window.__G9H_RECOVER__(true);
+            };
+          }
+        };
+
+        window.addEventListener('error', function (event) {
+          var target = event && event.target;
+          if (target && target !== window && (target.tagName === 'SCRIPT' || target.tagName === 'LINK')) {
+            var src = target.src || target.href || '';
+            if (src.indexOf('/assets/') !== -1 || src.indexOf('/src/') !== -1) {
+              if (!window.__G9H_TRY_CHUNK_RELOAD__('Asset failed to load: ' + src)) {
+                window.__G9H_SHOW_RECOVERY__('Failed to load app asset: ' + src);
+              }
+            }
+            return;
+          }
+          var msg = (event && (event.message || (event.error && event.error.message))) || 'Unexpected startup error';
+          if (String(msg).toLowerCase().indexOf('websocket') !== -1) return;
+          if (isChunkLoadMessage(msg)) {
+            if (window.__G9H_TRY_CHUNK_RELOAD__(msg)) return;
+          }
+          if (!window.__G9H_MOUNTED__) {
+            window.__G9H_SHOW_RECOVERY__(msg);
+          }
+        }, true);
+
+        window.addEventListener('unhandledrejection', function (event) {
+          var reason = event && event.reason;
+          var msg =
+            (reason && reason.message) ? reason.message : safeText(reason || 'Unhandled promise rejection');
+          if (String(msg).toLowerCase().indexOf('websocket') !== -1) return;
+          if (isChunkLoadMessage(msg)) {
+            if (window.__G9H_TRY_CHUNK_RELOAD__(msg)) return;
+          }
+          if (!window.__G9H_MOUNTED__) {
+            window.__G9H_SHOW_RECOVERY__(msg);
+          }
+        });
+
+        window.setTimeout(function () {
+          if (!window.__G9H_MOUNTED__) {
+            var root = document.getElementById('root');
+            if (root && !root.innerHTML.trim()) {
+              window.__G9H_SHOW_RECOVERY__('App startup timed out (cached script or incompatible browser state).');
+            }
+          }
+        }, 12000);
+      })();
+    </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

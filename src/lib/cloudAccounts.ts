@@ -209,12 +209,28 @@ function toIsoFromTimestampOrString(raw: unknown): string {
 
 export async function sha256AccountKey(email: string): Promise<string> {
   const norm = email.trim().toLowerCase();
-  const data = new TextEncoder().encode(norm);
-  const hashBuf = await window.crypto.subtle.digest('SHA-256', data);
-  const hex = Array.from(new Uint8Array(hashBuf))
-    .map((b) => b.toString(16).padStart(2, '0'))
-    .join('');
-  return `acct_${hex.slice(0, 48)}`;
+  try {
+    if (
+      typeof window !== 'undefined' &&
+      window.crypto &&
+      window.crypto.subtle &&
+      typeof window.crypto.subtle.digest === 'function' &&
+      typeof TextEncoder !== 'undefined'
+    ) {
+      const data = new TextEncoder().encode(norm);
+      const hashBuf = await window.crypto.subtle.digest('SHA-256', data);
+      const hex = Array.from(new Uint8Array(hashBuf))
+        .map((b) => b.toString(16).padStart(2, '0'))
+        .join('');
+      return `acct_${hex.slice(0, 48)}`;
+    }
+  } catch {
+    // Fallback below if WebCrypto subtle is unavailable in restricted WebViews
+  }
+  const h1 = (stableNumericId(norm) >>> 0).toString(16).padStart(8, '0');
+  const h2 = (stableNumericId(`salt:${norm}`) >>> 0).toString(16).padStart(8, '0');
+  const h3 = (stableNumericId(`${norm}:key`) >>> 0).toString(16).padStart(8, '0');
+  return `acct_${h1}${h2}${h3}`;
 }
 
 export interface SocialAuthIdentity {
@@ -230,7 +246,11 @@ export function isTrustedCloudAuthUser(fbUser: FirebaseUser | null): fbUser is F
 }
 
 async function isCurrentUserCloudAdmin(): Promise<boolean> {
-  await auth.authStateReady().catch(() => {});
+  try {
+    await auth.authStateReady?.();
+  } catch {
+    // ignore authStateReady failure
+  }
   const fbUser = auth.currentUser;
   if (!fbUser || !fbUser.emailVerified) return false;
   if ((fbUser.email || '').trim().toLowerCase() === MAIN_ADMIN_EMAIL) {

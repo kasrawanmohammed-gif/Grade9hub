@@ -135,6 +135,20 @@ function parsePositiveInt(raw: string | null | undefined): number | null {
   return Number.isInteger(parsed) && parsed > 0 ? parsed : null;
 }
 
+function getSafeNotificationState(): { supported: boolean; permission: NotificationPermission } {
+  try {
+    if (typeof window !== 'undefined' && 'Notification' in window && window.Notification) {
+      return {
+        supported: true,
+        permission: window.Notification.permission || 'default',
+      };
+    }
+  } catch {
+    // ignore restricted WebView Notification access
+  }
+  return { supported: false, permission: 'default' };
+}
+
 interface ParsedNotificationTarget {
   tab: TabId;
   announcementId: number | null;
@@ -660,7 +674,11 @@ export default function App() {
         }
 
         // 3. If Firebase Google session is active on this browser, silently resume/restore
-        await auth.authStateReady().catch(() => {});
+        try {
+          await auth.authStateReady?.();
+        } catch {
+          // ignore authStateReady error
+        }
         const currentFbUser = auth.currentUser;
         if (currentFbUser && currentFbUser.emailVerified && !cancelled) {
           const restoredFbUser = await resumeFirebaseSignedInUser(currentFbUser);
@@ -843,7 +861,17 @@ export default function App() {
         token ? `?token=${encodeURIComponent(token)}` : ''
       }`;
 
-      const ws = new WebSocket(wsUrl);
+      let ws: WebSocket;
+      try {
+        if (typeof WebSocket === 'undefined') {
+          setWsConnected(false);
+          return;
+        }
+        ws = new WebSocket(wsUrl);
+      } catch {
+        setWsConnected(false);
+        return;
+      }
       wsRef.current = ws;
 
       ws.onopen = () => {
@@ -1122,8 +1150,7 @@ export default function App() {
       bannerClosed = false;
     }
 
-    const hasNotificationApi = typeof window !== 'undefined' && 'Notification' in window;
-    const browserPerm: NotificationPermission = hasNotificationApi ? Notification.permission : 'default';
+    const { supported: hasNotificationApi, permission: browserPerm } = getSafeNotificationState();
 
     const alreadyAnswered = Boolean(user.notif_prompt_status) || Boolean(localChoice);
     if (alreadyAnswered) {
@@ -1198,10 +1225,7 @@ export default function App() {
       return;
     }
 
-    const browserPerm =
-      typeof window !== 'undefined' && 'Notification' in window
-        ? Notification.permission
-        : 'default';
+    const { permission: browserPerm } = getSafeNotificationState();
 
     if (browserPerm === 'denied') {
       setShowNotifBanner(false);
@@ -1230,11 +1254,7 @@ export default function App() {
     if (ok) {
       setShowNotifBanner(false);
       await saveNotificationChoice(user.id, 'allowed');
-    } else if (
-      typeof window !== 'undefined' &&
-      'Notification' in window &&
-      Notification.permission === 'denied'
-    ) {
+    } else if (getSafeNotificationState().permission === 'denied') {
       setShowNotifBanner(false);
       await saveNotificationChoice(user.id, 'denied');
     }

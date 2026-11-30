@@ -50,12 +50,16 @@ function normalizeEmail(email: string): string {
 }
 
 function isVaultSupported(): boolean {
-  return (
-    typeof window !== 'undefined' &&
-    typeof window.indexedDB !== 'undefined' &&
-    typeof window.crypto !== 'undefined' &&
-    typeof window.crypto.subtle !== 'undefined'
-  );
+  try {
+    return (
+      typeof window !== 'undefined' &&
+      typeof window.indexedDB !== 'undefined' &&
+      typeof window.crypto !== 'undefined' &&
+      typeof window.crypto.subtle !== 'undefined'
+    );
+  } catch {
+    return false;
+  }
 }
 
 function openVaultDb(): Promise<IDBDatabase> {

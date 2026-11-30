@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
@@ -42,7 +42,10 @@ import {
   getOfficialBookChapterTitle,
 } from '../lib/textbookCatalog';
 import { ScientificText } from './ScientificText';
-import { TextbookPdfViewerModal } from './TextbookPdfViewerModal';
+
+const TextbookPdfViewerModal = lazy(() =>
+  import('./TextbookPdfViewerModal').then((m) => ({ default: m.TextbookPdfViewerModal }))
+);
 
 interface MultipleChoiceViewProps {
   user: User;
@@ -966,14 +969,16 @@ export const MultipleChoiceView: React.FC<MultipleChoiceViewProps> = ({
         </div>
 
         {readerConfig && (
-          <TextbookPdfViewerModal
-            url={OFFICIAL_BOOK_PDF_URL}
-            title={readerConfig.title}
-            fileName={OFFICIAL_BOOK_FILENAME}
-            initialPage={readerConfig.initialPage}
-            isOfficialBook={true}
-            onClose={() => setReaderConfig(null)}
-          />
+          <Suspense fallback={null}>
+            <TextbookPdfViewerModal
+              url={OFFICIAL_BOOK_PDF_URL}
+              title={readerConfig.title}
+              fileName={OFFICIAL_BOOK_FILENAME}
+              initialPage={readerConfig.initialPage}
+              isOfficialBook={true}
+              onClose={() => setReaderConfig(null)}
+            />
+          </Suspense>
         )}
       </div>
     );
@@ -1574,14 +1579,16 @@ export const MultipleChoiceView: React.FC<MultipleChoiceViewProps> = ({
         </div>
       )}
       {readerConfig && (
-        <TextbookPdfViewerModal
-          url={OFFICIAL_BOOK_PDF_URL}
-          title={readerConfig.title}
-          fileName={OFFICIAL_BOOK_FILENAME}
-          initialPage={readerConfig.initialPage}
-          isOfficialBook={true}
-          onClose={() => setReaderConfig(null)}
-        />
+        <Suspense fallback={null}>
+          <TextbookPdfViewerModal
+            url={OFFICIAL_BOOK_PDF_URL}
+            title={readerConfig.title}
+            fileName={OFFICIAL_BOOK_FILENAME}
+            initialPage={readerConfig.initialPage}
+            isOfficialBook={true}
+            onClose={() => setReaderConfig(null)}
+          />
+        </Suspense>
       )}
     </div>
   );

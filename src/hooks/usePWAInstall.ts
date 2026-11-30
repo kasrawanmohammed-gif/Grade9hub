@@ -9,14 +9,18 @@ let earlyDeferredPrompt: BeforeInstallPromptEvent | null = null;
 let earlyAppInstalled = false;
 
 if (typeof window !== 'undefined') {
-  window.addEventListener('beforeinstallprompt', (e: Event) => {
-    e.preventDefault();
-    earlyDeferredPrompt = e as BeforeInstallPromptEvent;
-  });
-  window.addEventListener('appinstalled', () => {
-    earlyAppInstalled = true;
-    earlyDeferredPrompt = null;
-  });
+  try {
+    window.addEventListener('beforeinstallprompt', (e: Event) => {
+      e.preventDefault();
+      earlyDeferredPrompt = e as BeforeInstallPromptEvent;
+    });
+    window.addEventListener('appinstalled', () => {
+      earlyAppInstalled = true;
+      earlyDeferredPrompt = null;
+    });
+  } catch {
+    // ignore restricted WebView event listener issues
+  }
 }
 
 export function usePWAInstall() {

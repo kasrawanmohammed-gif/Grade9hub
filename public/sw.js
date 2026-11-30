@@ -1,12 +1,72 @@
 /* Grade 9 Hub Service Worker (Push Notifications + Immediate Activation) */
 /* eslint-disable no-restricted-globals */
 
+var HTML_CACHE_NAME = 'grade9hub-html-v2';
+
 self.addEventListener('install', (event) => {
   event.waitUntil(self.skipWaiting());
 });
 
 self.addEventListener('activate', (event) => {
-  event.waitUntil(self.clients.claim());
+  event.waitUntil(
+    (async () => {
+      try {
+        if (typeof caches !== 'undefined') {
+          const keys = await caches.keys();
+          await Promise.all(
+            keys
+              .filter((k) => k !== HTML_CACHE_NAME)
+              .map((k) => caches.delete(k).catch(() => false))
+          );
+        }
+      } catch {
+        // ignore cache cleanup error
+      }
+      await self.clients.claim();
+    })()
+  );
+});
+
+self.addEventListener('fetch', (event) => {
+  try {
+    const req = event.request;
+    if (!req || req.method !== 'GET' || req.mode !== 'navigate') return;
+    const url = new URL(req.url);
+    if (
+      url.origin !== self.location.origin ||
+      url.pathname.startsWith('/api/') ||
+      url.pathname.startsWith('/ws') ||
+      url.pathname.startsWith('/uploads/') ||
+      url.pathname.startsWith('/assets/') ||
+      url.pathname === '/sw.js'
+    ) {
+      return;
+    }
+
+    event.respondWith(
+      (async () => {
+        try {
+          const networkRes = await fetch(req, { cache: 'no-store' });
+          if (networkRes && networkRes.status === 200 && typeof caches !== 'undefined') {
+            const ct = (networkRes.headers.get('content-type') || '').toLowerCase();
+            if (!ct || ct.includes('text/html')) {
+              const cache = await caches.open(HTML_CACHE_NAME);
+              cache.put('/index.html', networkRes.clone()).catch(() => {});
+            }
+          }
+          return networkRes;
+        } catch {
+          if (typeof caches !== 'undefined') {
+            const cached = (await caches.match(req)) || (await caches.match('/index.html'));
+            if (cached) return cached;
+          }
+          return Response.error();
+        }
+      })()
+    );
+  } catch {
+    // ignore fetch interception error
+  }
 });
 
 self.addEventListener('message', (event) => {

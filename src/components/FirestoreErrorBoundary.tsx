@@ -85,22 +85,62 @@ export class FirestoreErrorBoundary extends React.Component<Props, State> {
     }
   }
 
-  private handleResetAndReload = () => {
+  private clearSwAndCachesAndReload = async (clearSession = false) => {
+    if (clearSession) {
+      try {
+        const keysToClear = [
+          'grade9hub_token',
+          'grade9hub_session_token',
+          'grade9hub_cached_user',
+          'grade9hub_user',
+          'grade9hub_login_ts',
+          'grade9hub_session_notice',
+          'grade9hub_sw_reloaded_at',
+          'grade9hub_chunk_reloaded_at',
+        ];
+        for (const key of keysToClear) {
+          window.localStorage?.removeItem(key);
+          window.sessionStorage?.removeItem(key);
+        }
+      } catch {
+        // ignore storage errors
+      }
+    }
+
     try {
-      const keysToClear = [
-        'grade9hub_token',
-        'grade9hub_user',
-        'grade9hub_login_ts',
-        'grade9hub_session_notice',
-      ];
-      for (const key of keysToClear) {
-        window.localStorage?.removeItem(key);
-        window.sessionStorage?.removeItem(key);
+      if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+        const regs = await navigator.serviceWorker.getRegistrations().catch(() => []);
+        await Promise.all(regs.map((reg) => reg.unregister().catch(() => false)));
       }
     } catch {
-      // ignore storage errors
+      // ignore SW unregister errors
     }
+
+    try {
+      if (typeof window !== 'undefined' && 'caches' in window && window.caches) {
+        const keys = await window.caches.keys().catch(() => []);
+        await Promise.all(keys.map((k) => window.caches.delete(k).catch(() => false)));
+      }
+    } catch {
+      // ignore CacheStorage errors
+    }
+
+    try {
+      window.sessionStorage?.removeItem('grade9hub_sw_reloaded_at');
+      window.sessionStorage?.removeItem('grade9hub_chunk_reloaded_at');
+    } catch {
+      // ignore
+    }
+
     window.location.reload();
+  };
+
+  private handleReloadAndClearCache = () => {
+    void this.clearSwAndCachesAndReload(false);
+  };
+
+  private handleResetAndReload = () => {
+    void this.clearSwAndCachesAndReload(true);
   };
 
   render() {
@@ -140,11 +180,11 @@ export class FirestoreErrorBoundary extends React.Component<Props, State> {
             <div className="space-y-2.5 pt-1">
               <button
                 type="button"
-                onClick={() => window.location.reload()}
+                onClick={this.handleReloadAndClearCache}
                 className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-[#6B1118] px-4 py-2.5 text-sm font-semibold text-white hover:bg-[#530D12] transition-colors cursor-pointer"
               >
                 <RefreshCw className="w-4 h-4" />
-                <span>{copy.reloadBtn}</span>
+                <span>{lang === 'en' ? 'Reload & Clear Cache' : copy.reloadBtn}</span>
               </button>
               <button
                 type="button"

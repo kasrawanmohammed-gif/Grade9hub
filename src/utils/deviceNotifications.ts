@@ -31,7 +31,11 @@ export async function showDeviceScreenNotification(
   if (typeof window === 'undefined' || !('Notification' in window)) {
     return false;
   }
-  if (window.Notification.permission !== 'granted') {
+  try {
+    if (window.Notification.permission !== 'granted') {
+      return false;
+    }
+  } catch {
     return false;
   }
 
