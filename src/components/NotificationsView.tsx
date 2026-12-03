@@ -2,14 +2,11 @@ import React, { useState } from 'react';
 import {
   Bell,
   BellOff,
-  BellRing,
   BookOpen,
   CheckCheck,
   FileText,
   Megaphone,
   MessageSquare,
-  Monitor,
-  Smartphone,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 import { type PushUnsupportedReason } from '../hooks/usePushNotifications';
@@ -46,11 +43,8 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
   pushError,
   pushUnsupportedReason = null,
   pushVapidMissingDetails = null,
-  pushTestBusy = false,
-  pushTestResult = null,
   onEnablePush,
   onDisablePush,
-  onSendTestPush,
   onRefresh,
   onNavigate,
 }) => {
@@ -155,20 +149,6 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
             </button>
           )}
 
-          {pushSubscribed && onSendTestPush && (
-            <button
-              type="button"
-              disabled={pushTestBusy}
-              onClick={() => void onSendTestPush()}
-              className="inline-flex items-center gap-2 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] px-4 py-2.5 text-sm font-semibold text-[#6B1118] hover:border-[#6B1118] transition-colors cursor-pointer min-h-[44px] disabled:opacity-60"
-            >
-              <BellRing className="w-4 h-4 text-[#D9A62E]" />
-              <span>
-                {pushTestBusy ? t.notifications.sendingTestPush : t.notifications.sendTestPush}
-              </span>
-            </button>
-          )}
-
           {unreadCount > 0 && (
             <button
               type="button"
@@ -185,19 +165,6 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
       {(pushError || actionError) && (
         <div className="rounded-xl border border-[#DC2626]/30 bg-[#FEF2F2] px-4 py-3 text-sm text-[#991B1B]">
           {actionError || pushError}
-        </div>
-      )}
-
-      {pushTestResult && (
-        <div
-          role="status"
-          className={`rounded-xl border px-4 py-3 text-sm ${
-            pushTestResult.ok
-              ? 'border-[#059669]/30 bg-[#ECFDF5] text-[#065F46]'
-              : 'border-[#DC2626]/30 bg-[#FEF2F2] text-[#991B1B]'
-          }`}
-        >
-          {pushTestResult.ok ? t.notifications.testPushSuccess : t.notifications.testPushError}
         </div>
       )}
 
@@ -255,28 +222,6 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
           )}
         </div>
       )}
-
-      {/* Lock-Screen & Mobile Delivery Guide */}
-      <section className="rounded-2xl border border-[#E6DFD5] bg-white p-5 space-y-3">
-        <div className="flex items-center gap-2">
-          <Smartphone className="w-4 h-4 text-[#6B1118] shrink-0" />
-          <h3 className="text-sm font-bold text-[#1C1917]">
-            {t.notifications.lockScreenGuideTitle}
-          </h3>
-        </div>
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs text-[#57534E] leading-relaxed">
-          <div className="rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] p-3.5">
-            {t.notifications.lockScreenAndroidStep}
-          </div>
-          <div className="rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] p-3.5">
-            {t.notifications.lockScreenIosStep}
-          </div>
-          <div className="rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] p-3.5 flex items-start gap-2">
-            <Monitor className="w-4 h-4 text-[#6B1118] shrink-0 mt-0.5 hidden sm:block" />
-            <span>{t.notifications.lockScreenDesktopStep}</span>
-          </div>
-        </div>
-      </section>
 
       <div className="rounded-2xl bg-white border border-[#E6DFD5] divide-y divide-[#E6DFD5]">
         {notifications.length === 0 ? (
