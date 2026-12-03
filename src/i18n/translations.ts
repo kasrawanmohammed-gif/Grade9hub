@@ -362,6 +362,12 @@ export interface Translations {
     lockScreenAndroidStep: string;
     lockScreenIosStep: string;
     lockScreenDesktopStep: string;
+    closeDetail: string;
+    viewDetails: string;
+    openSection: string;
+    readTag: string;
+    receivedLabel: string;
+    attachmentLabel: string;
   };
   notifPrompt: {
     title: string;
@@ -1356,6 +1362,12 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
         'iPhone / iPad (iOS 16.4+): Open in Safari → Share → Add to Home Screen, launch from the Home Screen icon, enable Background Push Alerts, and verify Lock Screen alerts are enabled in iOS Settings.',
       lockScreenDesktopStep:
         'Desktop (Windows / macOS): Click the lock/tune icon beside the address bar → set Notifications to Allow, and ensure System Focus / Do Not Disturb is turned off.',
+      closeDetail: 'Close',
+      viewDetails: 'View details',
+      openSection: 'Go to',
+      readTag: 'Read',
+      receivedLabel: 'Received',
+      attachmentLabel: 'Attachment',
     },
     notifPrompt: {
       title: 'Allow Grade 9 Hub to send you notifications?',
@@ -2353,6 +2365,12 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
         'ئایفۆن / ئایپاد (iOS 16.4+): لە Safari دوگمەی Share داگرە ← Add to Home Screen، لە ئایکۆنی شاشەی سەرەکییەوە ئەپەکە بکەرەوە، ئاگاداری چالاک بکە و لە ڕێکخستنی iOS ڕێگە بە شاشەی قوفڵ بدە.',
       lockScreenDesktopStep:
         'کۆمپیوتەر (Windows / macOS): کلیک لەسەر ئایکۆنی تەنیشت ناونیشانی ماڵپەڕ بکە ← Notifications بکە بە Allow و دڵنیابە Do Not Disturb کوژاوەتەوە.',
+      closeDetail: 'داخستن',
+      viewDetails: 'بینینی وردەکاری',
+      openSection: 'چوون بۆ',
+      readTag: 'خوێندراوەتەوە',
+      receivedLabel: 'کاتی گەیشتن',
+      attachmentLabel: 'هاوپێچ',
     },
     notifPrompt: {
       title: 'ڕێگە بە ناوەندی پۆلی ٩ دەدەیت ئاگادارکردنەوەت بۆ بنێرێت؟',
@@ -3350,6 +3368,12 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
         'آيفون / آيباد (iOS 16.4+): افتح الموقع في Safari ← زر المشاركة (Share) ← إضافة إلى الشاشة الرئيسية، ثم افتح التطبيق من الأيقونة الجديدة وفعّل الإشعارات مع السماح بشاشة القفل في إعدادات iOS.',
       lockScreenDesktopStep:
         'الحاسوب (Windows / macOS): اضغط على أيقونة القفل/الإعدادات بجانب رابط الموقع ← اجعل الإشعارات "سماح"، وتأكد من إيقاف وضع عدم الإزعاج.',
+      closeDetail: 'إغلاق',
+      viewDetails: 'عرض التفاصيل',
+      openSection: 'الانتقال إلى',
+      readTag: 'مقروء',
+      receivedLabel: 'وقت الوصول',
+      attachmentLabel: 'مرفق',
     },
     notifPrompt: {
       title: 'هل تسمح لمنصة الصف التاسع بإرسال الإشعارات إليك؟',

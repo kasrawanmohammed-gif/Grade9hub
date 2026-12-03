@@ -57,6 +57,7 @@ interface RegisterCommunityDeps {
     userId: number;
     title: string;
     body: string;
+    pushBody?: string;
     category: 'announcement' | 'question' | 'chapter' | 'material' | 'reply';
     linkTab: string;
     linkUrl?: string;
@@ -513,7 +514,8 @@ export function registerCommunityRoutes(deps: RegisterCommunityDeps): void {
       notifySingleUser({
         userId: post.author_id,
         title: `${user.name} commented on your post`,
-        body: content.slice(0, 120),
+        body: content,
+        pushBody: content.slice(0, 120),
         category: 'reply',
         linkTab: 'community',
         linkUrl: postUrl,
@@ -827,12 +829,18 @@ export function registerCommunityRoutes(deps: RegisterCommunityDeps): void {
 
       const dmUrl = `/?tab=community&communityTab=dm&peerId=${user.id}`;
       const dmTag = `grade9hub-dm-${user.id}`;
+      const dmFullBody = messageText
+        ? attachmentName
+          ? `${messageText}\n\nAttachment: ${attachmentName}`
+          : messageText
+        : `Sent an attachment: ${attachmentName}`;
       const dmBody = messageText ? messageText.slice(0, 120) : `Sent an attachment: ${attachmentName}`;
 
       notifySingleUser({
         userId: peerId,
         title: `New message from ${user.name}`,
-        body: dmBody,
+        body: dmFullBody,
+        pushBody: dmBody,
         category: 'reply',
         linkTab: 'community',
         linkUrl: dmUrl,
@@ -1219,6 +1227,11 @@ export function registerCommunityRoutes(deps: RegisterCommunityDeps): void {
       const evt = { type: 'community:group:message', payload: created };
       const groupUrl = `/?tab=community&communityTab=groups&groupId=${groupId}`;
       const groupTag = `grade9hub-group-${groupId}`;
+      const groupFullBody = messageText
+        ? attachmentName
+          ? `${messageText}\n\nAttachment: ${attachmentName}`
+          : messageText
+        : `Sent an attachment: ${attachmentName}`;
       const groupPreview = messageText
         ? messageText.slice(0, 120)
         : `Sent an attachment: ${attachmentName}`;
@@ -1229,7 +1242,8 @@ export function registerCommunityRoutes(deps: RegisterCommunityDeps): void {
           notifySingleUser({
             userId: m.user_id,
             title: `${user.name} · ${group.name}`,
-            body: groupPreview,
+            body: groupFullBody,
+            pushBody: groupPreview,
             category: 'reply',
             linkTab: 'community',
             linkUrl: groupUrl,
@@ -1400,7 +1414,8 @@ export function registerCommunityRoutes(deps: RegisterCommunityDeps): void {
       notifySingleUser({
         userId: t.id,
         title: `Safety Report from ${user.name}`,
-        body: `${targetType}: ${reason.slice(0, 100)}`,
+        body: excerpt ? `${targetType}: ${reason}\n\n${excerpt}` : `${targetType}: ${reason}`,
+        pushBody: `${targetType}: ${reason.slice(0, 100)}`,
         category: 'reply',
         linkTab: 'admin-dashboard',
       });

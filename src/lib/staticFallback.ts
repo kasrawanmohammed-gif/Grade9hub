@@ -368,8 +368,13 @@ function appendStaticNotification(
     user_id: item.user_id ?? getCachedUserLocal()?.id ?? 0,
     title: item.title,
     body: item.body,
+    full_body: item.full_body ?? item.body,
+    message: item.message ?? item.body,
     category: item.category,
     link_tab: item.link_tab,
+    link_url: item.link_url ?? null,
+    attachment_name: item.attachment_name ?? null,
+    author_name: item.author_name ?? null,
     is_read: 0,
     created_at: new Date().toISOString(),
   };
@@ -2530,7 +2535,11 @@ async function triggerVercelPushSend(payload: Record<string, unknown>): Promise<
 
     appendStaticNotification({
       title: type === 'material' ? `New Study Material: ${title}` : `Announcement: ${title}`,
-      body: content.slice(0, 140),
+      body: content,
+      full_body: content,
+      message: content,
+      attachment_name: created.attachment_name,
+      author_name: created.author_name,
       category: type === 'material' ? 'material' : 'announcement',
       link_tab: 'home',
     });
@@ -2585,14 +2594,40 @@ async function triggerVercelPushSend(payload: Record<string, unknown>): Promise<
     }
 
     const viewer = getCachedUserLocal();
-    const existingIds = new Set(localItems.map((n) => n.id));
-    const existingKeys = new Set(localItems.map((n) => `${n.title}::${n.body}`));
+    const annByTitle = new Map<string, Announcement>();
+    for (const ann of byAnnId.values()) {
+      const notifTitle =
+        ann.type === 'material' ? `New Study Material: ${ann.title}` : `Announcement: ${ann.title}`;
+      annByTitle.set(notifTitle, ann);
+    }
+
+    const enrichedLocalItems = localItems.map((item) => {
+      const matchedAnn = byAnnId.get(item.id) || annByTitle.get(item.title);
+      if (
+        matchedAnn &&
+        matchedAnn.content &&
+        (matchedAnn.content.length > item.body.length || item.full_body !== matchedAnn.content)
+      ) {
+        return {
+          ...item,
+          body: matchedAnn.content,
+          full_body: matchedAnn.content,
+          message: matchedAnn.content,
+          attachment_name: item.attachment_name ?? matchedAnn.attachment_name ?? null,
+          author_name: item.author_name ?? matchedAnn.author_name ?? null,
+        };
+      }
+      return item;
+    });
+
+    const existingIds = new Set(enrichedLocalItems.map((n) => n.id));
+    const existingTitles = new Set(enrichedLocalItems.map((n) => n.title));
     const synthesized: NotificationItem[] = [];
     for (const ann of byAnnId.values()) {
       const notifTitle =
         ann.type === 'material' ? `New Study Material: ${ann.title}` : `Announcement: ${ann.title}`;
-      const notifBody = (ann.content || '').slice(0, 140);
-      if (existingIds.has(ann.id) || existingKeys.has(`${notifTitle}::${notifBody}`)) {
+      const notifBody = ann.content || '';
+      if (existingIds.has(ann.id) || existingTitles.has(notifTitle)) {
         continue;
       }
       synthesized.push({
@@ -2600,14 +2635,18 @@ async function triggerVercelPushSend(payload: Record<string, unknown>): Promise<
         user_id: viewer?.id || 0,
         title: notifTitle,
         body: notifBody,
+        full_body: notifBody,
+        message: notifBody,
         category: ann.type === 'material' ? 'material' : 'announcement',
         link_tab: 'home',
+        attachment_name: ann.attachment_name ?? null,
+        author_name: ann.author_name ?? null,
         is_read: readAnnIds.has(ann.id) ? 1 : 0,
         created_at: ann.created_at,
       });
     }
 
-    const merged = [...synthesized, ...localItems]
+    const merged = [...synthesized, ...enrichedLocalItems]
       .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at) || b.id - a.id)
       .slice(0, 60);
     const unreadCount = merged.filter((n) => n.is_read === 0).length;

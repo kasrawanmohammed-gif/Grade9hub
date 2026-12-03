@@ -1485,6 +1485,7 @@ function requireTeacher(req: AuthenticatedRequest, res: Response, next: NextFunc
 function notifyAllStudents(params: {
   title: string;
   body: string;
+  pushBody?: string;
   category: 'announcement' | 'question' | 'chapter' | 'material';
   linkTab: string;
   linkUrl?: string;
@@ -1522,11 +1523,12 @@ function notifyAllStudents(params: {
   const url = params.linkUrl || `/?tab=${encodeURIComponent(params.linkTab)}`;
   const tag = params.tag || `grade9hub-${params.category}`;
   const icon = sanitizePushIconUrl(params.icon);
+  const compactPushBody = params.pushBody ?? params.body.slice(0, 200);
 
   void sendPushToAllStudents(
     params.localizedFactory || {
       title: params.title,
-      body: params.body,
+      body: compactPushBody,
       url,
       tab: params.linkTab,
       tag,
@@ -1544,6 +1546,7 @@ function notifySingleUser(params: {
   userId: number;
   title: string;
   body: string;
+  pushBody?: string;
   category: 'announcement' | 'question' | 'chapter' | 'material' | 'reply';
   linkTab: string;
   linkUrl?: string;
@@ -1560,12 +1563,13 @@ function notifySingleUser(params: {
   const url = params.linkUrl || `/?tab=${encodeURIComponent(params.linkTab)}`;
   const tag = params.tag || `grade9hub-${params.category}`;
   const icon = sanitizePushIconUrl(params.icon);
+  const compactPushBody = params.pushBody ?? params.body.slice(0, 200);
 
   void sendPushToUser(
     params.userId,
     params.localizedFactory || {
       title: params.title,
-      body: params.body,
+      body: compactPushBody,
       url,
       tab: params.linkTab,
       tag,
@@ -4856,14 +4860,16 @@ async function startServer() {
       const announcementId = Number(result.lastInsertRowid);
       const notifTitle =
         type === 'material' ? `New Study Material: ${title}` : `Announcement: ${title}`;
-      const notifBody = content.slice(0, 140);
+      const notifFullBody = attachmentName ? `${content}\n\nAttachment: ${attachmentName}` : content;
+      const notifPushBody = content.slice(0, 140);
       const linkUrl = `/?tab=home&announcementId=${announcementId}`;
       const pushTag = `grade9hub-announcement-${announcementId}`;
       const pushIcon = sanitizePushIconUrl(user.avatar_url);
 
       notifyAllStudents({
         title: notifTitle,
-        body: notifBody,
+        body: notifFullBody,
+        pushBody: notifPushBody,
         category: type === 'material' ? 'material' : 'announcement',
         linkTab: 'home',
         linkUrl,
@@ -4883,7 +4889,7 @@ async function startServer() {
                 ? `مادة دراسية جديدة: ${title}`
                 : `إعلان: ${title}`
               : notifTitle,
-          body: notifBody,
+          body: notifPushBody,
           url: linkUrl,
           tab: 'home',
           tag: pushTag,
@@ -4910,7 +4916,7 @@ async function startServer() {
         type: 'notification:new',
         payload: {
           title: notifTitle,
-          body: notifBody,
+          body: notifFullBody,
           category: type === 'material' ? 'material' : 'announcement',
           linkTab: 'home',
           linkUrl,
@@ -5462,6 +5468,11 @@ async function startServer() {
       const teacherChatUrl = `/?tab=ask-teacher&studentId=${targetStudentId}`;
       const teacherChatTag = `grade9hub-teacher-${targetStudentId}`;
       const senderIcon = sanitizePushIconUrl(user.avatar_url);
+      const fullNotifBody = messageText
+        ? attachmentName
+          ? `${messageText}\n\nAttachment: ${attachmentName}`
+          : messageText
+        : `Sent an attachment: ${attachmentName}`;
       const previewBody = messageText
         ? messageText.slice(0, 120)
         : `Sent an attachment: ${attachmentName}`;
@@ -5471,7 +5482,8 @@ async function startServer() {
         notifySingleUser({
           userId: targetStudentId,
           title: `Reply from ${senderDisplay}`,
-          body: previewBody,
+          body: fullNotifBody,
+          pushBody: previewBody,
           category: 'reply',
           linkTab: 'ask-teacher',
           linkUrl: teacherChatUrl,
@@ -5509,7 +5521,8 @@ async function startServer() {
           notifySingleUser({
             userId: t.id,
             title: `Question from ${user.name}`,
-            body: previewBody,
+            body: fullNotifBody,
+            pushBody: previewBody,
             category: 'reply',
             linkTab: 'ask-teacher',
             linkUrl: teacherChatUrl,

@@ -1,12 +1,17 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Bell,
   BellOff,
   BookOpen,
   CheckCheck,
+  ChevronLeft,
+  ChevronRight,
   FileText,
   Megaphone,
   MessageSquare,
+  Paperclip,
+  User as UserIcon,
+  X,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 import { type PushUnsupportedReason } from '../hooks/usePushNotifications';
@@ -48,27 +53,96 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
   onRefresh,
   onNavigate,
 }) => {
-  const { t } = useLanguage();
+  const { t, dir } = useLanguage();
   const [actionError, setActionError] = useState<string | null>(null);
+  const [selectedNotification, setSelectedNotification] = useState<NotificationItem | null>(null);
+  const [readIds, setReadIds] = useState<Record<number, boolean>>({});
 
-  const handleMarkRead = async (id: number, targetTab: TabId) => {
-    setActionError(null);
-    try {
-      await apiFetch(`/api/notifications/${id}/read`, { method: 'POST' });
-      await onRefresh();
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : 'Unable to mark notification as read.');
+  useEffect(() => {
+    if (!selectedNotification) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setSelectedNotification(null);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [selectedNotification]);
+
+  const isNotificationRead = (item: NotificationItem): boolean =>
+    item.is_read !== 0 || Boolean(readIds[item.id]);
+
+  const getFullNotificationBody = (item: NotificationItem): string =>
+    item.full_body || item.message || item.body || '';
+
+  const getTargetTabLabel = (tab: TabId): string => {
+    switch (tab) {
+      case 'home':
+        return t.nav.home;
+      case 'community':
+        return t.nav.community;
+      case 'competition':
+        return t.nav.competition;
+      case 'admin-dashboard':
+        return t.nav.adminDashboard;
+      case 'multiple-choice':
+        return t.nav.multipleChoice;
+      case 'textbooks-qa':
+        return t.nav.textbooksQa;
+      case 'general-questions':
+        return t.nav.generalQuestions;
+      case 'ask-teacher':
+        return t.nav.askTeacher;
+      case 'notifications':
+        return t.nav.notifications;
+      case 'ai-studio':
+        return t.nav.scienceStudio;
+      case 'profile':
+        return t.nav.profile;
+      case 'settings':
+        return t.nav.settings;
+      case 'about':
+        return t.nav.about;
+      default:
+        return t.nav.home;
     }
-    onNavigate(targetTab);
+  };
+
+  const handleOpenNotification = async (item: NotificationItem) => {
+    setActionError(null);
+    const alreadyRead = isNotificationRead(item);
+    setSelectedNotification({ ...item, is_read: 1 });
+
+    if (!alreadyRead) {
+      setReadIds((prev) => ({ ...prev, [item.id]: true }));
+      try {
+        await apiFetch(`/api/notifications/${item.id}/read`, { method: 'POST' });
+        await onRefresh();
+      } catch (err) {
+        setActionError(
+          err instanceof Error ? err.message : 'Unable to mark notification as read.'
+        );
+      }
+    }
   };
 
   const handleMarkAllRead = async () => {
     setActionError(null);
+    const nextMap: Record<number, boolean> = {};
+    for (const item of notifications) {
+      nextMap[item.id] = true;
+    }
+    setReadIds((prev) => ({ ...prev, ...nextMap }));
+    setSelectedNotification((prev) => (prev ? { ...prev, is_read: 1 } : prev));
     try {
       await apiFetch('/api/notifications/read-all', { method: 'POST' });
       await onRefresh();
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : 'Unable to mark all notifications as read.');
+      setActionError(
+        err instanceof Error ? err.message : 'Unable to mark all notifications as read.'
+      );
     }
   };
 
@@ -85,6 +159,8 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
         return <Megaphone className="w-4 h-4 text-[#6B1118]" />;
     }
   };
+
+  const NavArrow = dir === 'rtl' ? ChevronLeft : ChevronRight;
 
   const statusTone =
     pushUnsupportedReason !== null
@@ -223,7 +299,7 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
         </div>
       )}
 
-      <div className="rounded-2xl bg-white border border-[#E6DFD5] divide-y divide-[#E6DFD5]">
+      <div className="rounded-2xl bg-white border border-[#E6DFD5] divide-y divide-[#E6DFD5] overflow-hidden">
         {notifications.length === 0 ? (
           <div className="p-10 text-center space-y-2">
             <Bell className="w-9 h-9 text-[#D9A62E] mx-auto" />
@@ -233,47 +309,162 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
             <p className="text-sm text-[#57534E]">{t.notifications.emptyDesc}</p>
           </div>
         ) : (
-          notifications.map((n) => (
-            <button
-              key={n.id}
-              type="button"
-              onClick={() => handleMarkRead(n.id, n.link_tab || 'home')}
-              className={`w-full text-start p-5 flex items-start justify-between gap-4 transition-colors cursor-pointer ${
-                n.is_read === 0 ? 'bg-[#F9EFF0]/60 hover:bg-[#F9EFF0]' : 'hover:bg-[#FAF8F5]'
-              }`}
-            >
-              <div className="flex items-start gap-3.5 min-w-0">
-                <div className="w-9 h-9 rounded-xl bg-white border border-[#E6DFD5] flex items-center justify-center shrink-0 mt-0.5">
-                  {getCategoryIcon(n.category)}
-                </div>
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2 text-xs text-[#57534E]">
-                    <span className="font-semibold text-[#6B1118]">
-                      {t.notifications.categories[n.category] || n.category}
-                    </span>
-                    <span aria-hidden="true">·</span>
-                    <span className="tabular-nums">
-                      {formatUtcDateTime(n.created_at)}
-                    </span>
-                    {n.is_read === 0 && (
-                      <>
-                        <span aria-hidden="true">·</span>
-                        <span className="font-bold text-[#6B1118]">
-                          {t.notifications.unreadTag}
-                        </span>
-                      </>
-                    )}
+          notifications.map((n) => {
+            const read = isNotificationRead(n);
+            const fullBody = getFullNotificationBody(n);
+            return (
+              <button
+                key={n.id}
+                type="button"
+                onClick={() => void handleOpenNotification(n)}
+                className={`w-full text-start p-4 sm:p-5 flex items-start justify-between gap-3 sm:gap-4 transition-colors cursor-pointer ${
+                  !read ? 'bg-[#F9EFF0]/60 hover:bg-[#F9EFF0]' : 'hover:bg-[#FAF8F5]'
+                }`}
+              >
+                <div className="flex items-start gap-3.5 min-w-0 flex-1">
+                  <div className="w-9 h-9 rounded-xl bg-white border border-[#E6DFD5] flex items-center justify-center shrink-0 mt-0.5">
+                    {getCategoryIcon(n.category)}
                   </div>
-                  <h4 className="mt-1 text-sm sm:text-base font-semibold text-[#1C1917]">
-                    {n.title}
-                  </h4>
-                  <p className="mt-0.5 text-sm text-[#57534E]">{n.body}</p>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[#57534E]">
+                      <span className="font-semibold text-[#6B1118]">
+                        {t.notifications.categories[n.category] || n.category}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span className="tabular-nums">{formatUtcDateTime(n.created_at)}</span>
+                      {!read && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-bold text-[#6B1118]">
+                            {t.notifications.unreadTag}
+                          </span>
+                        </>
+                      )}
+                    </div>
+                    <h4 className="mt-1 text-sm sm:text-base font-semibold text-[#1C1917] break-words">
+                      {n.title}
+                    </h4>
+                    <p className="mt-0.5 text-sm text-[#57534E] line-clamp-2 whitespace-pre-line break-words">
+                      {fullBody}
+                    </p>
+                    <span className="mt-2 inline-flex items-center gap-1 text-xs font-semibold text-[#6B1118]">
+                      <span>{t.notifications.viewDetails}</span>
+                      <NavArrow className="w-3.5 h-3.5 shrink-0" />
+                    </span>
+                  </div>
                 </div>
-              </div>
-            </button>
-          ))
+              </button>
+            );
+          })
         )}
       </div>
+
+      {selectedNotification && (
+        <div
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/50 backdrop-blur-[2px] p-0 sm:p-4 g9-animate-fade-in overscroll-contain"
+          onClick={() => setSelectedNotification(null)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="notification-detail-title"
+            aria-describedby="notification-detail-body"
+            onClick={(e) => e.stopPropagation()}
+            className="w-full sm:max-w-xl max-h-[85vh] max-h-[85dvh] flex flex-col rounded-t-3xl sm:rounded-2xl bg-white border border-[#E6DFD5] shadow-2xl overflow-hidden g9-animate-modal-pop"
+          >
+            <div className="px-5 py-4 sm:px-6 border-b border-[#E6DFD5] flex items-start justify-between gap-3 shrink-0">
+              <div className="flex items-start gap-3 min-w-0">
+                <div className="w-10 h-10 rounded-xl bg-[#FAF8F5] border border-[#E6DFD5] flex items-center justify-center shrink-0 mt-0.5">
+                  {getCategoryIcon(selectedNotification.category)}
+                </div>
+                <div className="min-w-0 space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="inline-flex items-center rounded-md bg-[#F9EFF0] px-2.5 py-0.5 text-xs font-semibold text-[#6B1118]">
+                      {t.notifications.categories[selectedNotification.category] ||
+                        selectedNotification.category}
+                    </span>
+                    <span className="inline-flex items-center rounded-md bg-[#ECFDF5] px-2 py-0.5 text-[11px] font-semibold text-[#065F46]">
+                      {t.notifications.readTag}
+                    </span>
+                  </div>
+                  <p className="text-xs text-[#57534E] tabular-nums">
+                    {t.notifications.receivedLabel}: {formatUtcDateTime(selectedNotification.created_at)}
+                  </p>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setSelectedNotification(null)}
+                aria-label={t.notifications.closeDetail}
+                className="inline-flex items-center justify-center w-11 h-11 rounded-xl border border-[#E6DFD5] bg-white text-[#57534E] hover:text-[#1C1917] hover:border-[#6B1118] transition-colors cursor-pointer shrink-0"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-5 py-5 sm:px-6 space-y-4">
+              <h3
+                id="notification-detail-title"
+                className="text-lg sm:text-xl font-bold text-[#1C1917] leading-snug break-words"
+              >
+                {selectedNotification.title}
+              </h3>
+
+              {selectedNotification.author_name && (
+                <div className="inline-flex items-center gap-2 text-xs font-medium text-[#57534E]">
+                  <UserIcon className="w-3.5 h-3.5 text-[#6B1118] shrink-0" />
+                  <span className="break-words">{selectedNotification.author_name}</span>
+                </div>
+              )}
+
+              <div
+                id="notification-detail-body"
+                className="text-sm sm:text-base text-[#1C1917] leading-relaxed whitespace-pre-line break-words"
+              >
+                {getFullNotificationBody(selectedNotification)}
+              </div>
+
+              {selectedNotification.attachment_name && (
+                <div className="inline-flex items-center gap-2 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] px-3.5 py-2 text-xs sm:text-sm text-[#57534E] max-w-full">
+                  <Paperclip className="w-4 h-4 text-[#6B1118] shrink-0" />
+                  <span className="break-all">
+                    {t.notifications.attachmentLabel}: {selectedNotification.attachment_name}
+                  </span>
+                </div>
+              )}
+            </div>
+
+            <div className="px-5 pt-4 pb-[calc(1rem+env(safe-area-inset-bottom,0px))] sm:px-6 border-t border-[#E6DFD5] bg-[#FAF8F5] flex flex-wrap items-center justify-end gap-3 shrink-0">
+              <button
+                type="button"
+                onClick={() => setSelectedNotification(null)}
+                className="inline-flex items-center justify-center rounded-xl border border-[#E6DFD5] bg-white px-4 py-2.5 text-sm font-semibold text-[#1C1917] hover:border-[#6B1118] transition-colors cursor-pointer min-h-[44px]"
+              >
+                {t.notifications.closeDetail}
+              </button>
+
+              {selectedNotification.link_tab &&
+                selectedNotification.link_tab !== 'notifications' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const targetTab = selectedNotification.link_tab;
+                      setSelectedNotification(null);
+                      onNavigate(targetTab);
+                    }}
+                    className="inline-flex items-center justify-center gap-2 rounded-xl bg-[#6B1118] px-4 py-2.5 text-sm font-semibold text-white hover:bg-[#530D12] transition-colors cursor-pointer min-h-[44px]"
+                  >
+                    <span>
+                      {t.notifications.openSection} {getTargetTabLabel(selectedNotification.link_tab)}
+                    </span>
+                    <NavArrow className="w-4 h-4 shrink-0" />
+                  </button>
+                )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

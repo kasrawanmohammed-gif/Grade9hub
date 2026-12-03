@@ -191,8 +191,13 @@ export interface NotificationItem {
   user_id: number;
   title: string;
   body: string;
+  full_body?: string | null;
+  message?: string | null;
   category: 'announcement' | 'question' | 'chapter' | 'material' | 'reply';
   link_tab: TabId;
+  link_url?: string | null;
+  attachment_name?: string | null;
+  author_name?: string | null;
   is_read: number;
   created_at: string;
 }
