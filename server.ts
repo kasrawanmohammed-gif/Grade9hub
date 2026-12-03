@@ -46,11 +46,14 @@ import {
 } from './server/authSecret.ts';
 import { seedChapters1To3IfNeeded } from './server/seedChapters123.ts';
 import { seedChapter4IfNeeded } from './server/seedChapter4.ts';
+import { seedChapter5IfNeeded } from './server/seedChapter5.ts';
 import { populateMissingExplanations123 } from './server/explanations123.ts';
 import { populateMissingExplanations4 } from './server/explanationsCh4.ts';
+import { populateMissingExplanations5 } from './server/explanationsCh5.ts';
 import {
   populateTranslations123,
   populateTranslations4,
+  populateTranslations5,
   autoTranslateQuestionInBackground,
   autoTranslateChapterInBackground,
 } from './server/populateTranslations.ts';
@@ -1578,10 +1581,13 @@ async function startServer() {
   db.prepare("DELETE FROM sessions WHERE julianday(expires_at) < julianday('now')").run();
   seedChapters1To3IfNeeded();
   seedChapter4IfNeeded();
+  seedChapter5IfNeeded();
   populateMissingExplanations123();
   populateMissingExplanations4();
+  populateMissingExplanations5();
   populateTranslations123();
   populateTranslations4();
+  populateTranslations5();
   seedTextbooksIfNeeded();
   await migrateDiskAvatarsToBase64();
   checkpointDatabase();

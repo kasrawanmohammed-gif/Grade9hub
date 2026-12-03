@@ -7,7 +7,7 @@ export interface ChapterTranslationItem {
 }
 
 export interface QuestionTranslationItem {
-  chapterNumber: 1 | 2 | 3 | 4;
+  chapterNumber: 1 | 2 | 3 | 4 | 5;
   questionText: string;
   ku: {
     questionText: string;
@@ -58,10 +58,10 @@ export const CHAPTER_TRANSLATIONS: ChapterTranslationItem[] = [
   },
   {
     chapterNumber: 5,
-    titleKu: 'بەشی ٥',
-    descriptionKu: 'هەڵسەنگاندنی فرەبژاردەی بەشی ٥ی پەرتووک',
-    titleAr: 'الفصل ٥',
-    descriptionAr: 'اختبار الاختيار من متعدد للفصل ٥ من الكتاب المدرسي',
+    titleKu: 'ئەستێرەناسی',
+    descriptionKu: 'ئەستێرەکان، گەلەستێرەکان، کۆمەڵەی خۆر و پێداچوونەوەی بەش · بانکی پرسیارە گشتگیرەکان (٤١ پرسیار)',
+    titleAr: 'علم الفلك',
+    descriptionAr: 'النجوم والمجرات والمجموعة الشمسية ومراجعة الفصل · بنك الأسئلة الشامل (٤١ سؤالاً)',
   },
   {
     chapterNumber: 6,
