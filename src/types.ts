@@ -45,6 +45,18 @@ export interface AdminUserRecord {
   fairScore?: number;
   activityScore?: number;
   aiTutorTurns?: number;
+  total_points_v2?: number;
+  quiz_points_v2?: number;
+  activity_points_v2?: number;
+  quiz_attempt_count_v2?: number;
+  questions_answered_v2?: number;
+  correct_answers_v2?: number;
+  avg_score_percent_v2?: number;
+  best_score_percent_v2?: number;
+  fair_score_v2?: number;
+  activity_score_v2?: number;
+  state_version_v2?: number;
+  updated_at_ms?: number;
   source?: 'local' | 'cloud';
   cloudUid?: string;
   accountKey?: string;
@@ -208,7 +220,21 @@ export interface AdminStudentPerformance {
   performanceScore: number;
   fairScore?: number;
   totalPoints?: number;
+  quizPoints?: number;
+  activityPoints?: number;
   activityScore: number;
+  total_points_v2?: number;
+  quiz_points_v2?: number;
+  activity_points_v2?: number;
+  quiz_attempt_count_v2?: number;
+  questions_answered_v2?: number;
+  correct_answers_v2?: number;
+  avg_score_percent_v2?: number;
+  best_score_percent_v2?: number;
+  fair_score_v2?: number;
+  activity_score_v2?: number;
+  state_version_v2?: number;
+  updated_at_ms?: number;
 }
 
 export interface AdminDashboardSnapshot {
@@ -219,6 +245,7 @@ export interface AdminDashboardSnapshot {
   mostActiveStudent: AdminStudentPerformance | null;
   students: AdminStudentPerformance[];
   generatedAt: string;
+  updated_at_ms?: number;
   diagnostics?: {
     hasError: boolean;
     source: string;
@@ -515,6 +542,18 @@ export interface LeaderboardEntry {
   fairScore?: number;
   activityScore?: number;
   lastActiveAt?: string;
+  total_points_v2?: number;
+  quiz_points_v2?: number;
+  activity_points_v2?: number;
+  quiz_attempt_count_v2?: number;
+  questions_answered_v2?: number;
+  correct_answers_v2?: number;
+  avg_score_percent_v2?: number;
+  best_score_percent_v2?: number;
+  fair_score_v2?: number;
+  activity_score_v2?: number;
+  state_version_v2?: number;
+  updated_at_ms?: number;
   badge: CompetitionMedal;
   isCurrentUser: boolean;
 }
@@ -542,6 +581,18 @@ export interface CompetitionMyStats {
   bestScorePercent?: number;
   fairScore?: number;
   activityScore?: number;
+  total_points_v2?: number;
+  quiz_points_v2?: number;
+  activity_points_v2?: number;
+  quiz_attempt_count_v2?: number;
+  questions_answered_v2?: number;
+  correct_answers_v2?: number;
+  avg_score_percent_v2?: number;
+  best_score_percent_v2?: number;
+  fair_score_v2?: number;
+  activity_score_v2?: number;
+  state_version_v2?: number;
+  updated_at_ms?: number;
   badge: CompetitionMedal;
   totalStudents: number;
 }
@@ -563,11 +614,47 @@ export interface CompetitionLeaderboardResponse {
   recentEvents: CompetitionPointEvent[];
   rules: CompetitionRules;
   generatedAt: string;
+  updated_at_ms?: number;
+  state_version_v2?: number;
   diagnostics?: {
     hasError: boolean;
     source: string;
     errors: string[];
   };
+}
+
+export interface CanonicalStatsV2 {
+  total_points_v2: number;
+  quiz_points_v2: number;
+  activity_points_v2: number;
+  quiz_attempt_count_v2: number;
+  questions_answered_v2: number;
+  correct_answers_v2: number;
+  avg_score_percent_v2: number;
+  best_score_percent_v2: number;
+  fair_score_v2: number;
+  activity_score_v2: number;
+  state_version_v2: number;
+  updated_at_ms: number;
+}
+
+export type DataSyncStatePhase = 'idle' | 'syncing' | 'offline' | 'degraded' | 'error';
+
+export interface DataSyncStatus {
+  phase: DataSyncStatePhase;
+  isOnline: boolean;
+  hasLocalData: boolean;
+  lastLocalCommitMs: number;
+  lastServerSyncMs: number;
+  lastConsistencyCheckMs: number;
+  lastMismatchRepairedAtMs: number;
+  pendingCount: number;
+  pendingPoints: number;
+  backoffAttempt: number;
+  nextRetryAtMs: number;
+  permissionDeniedScopes: string[];
+  lastError: string | null;
+  storageEngine: 'indexeddb' | 'localstorage' | 'memory';
 }
 
 export interface QueuedPointEvent {

@@ -131,6 +131,54 @@
           "type": "string",
           "format": "date-time",
           "description": "Server timestamp of latest update."
+        },
+        "total_points_v2": {
+          "type": "number",
+          "description": "Canonical versioned total points aggregate."
+        },
+        "quiz_points_v2": {
+          "type": "number",
+          "description": "Canonical versioned quiz points aggregate."
+        },
+        "activity_points_v2": {
+          "type": "number",
+          "description": "Canonical versioned activity points aggregate."
+        },
+        "quiz_attempt_count_v2": {
+          "type": "number",
+          "description": "Canonical versioned completed quiz attempt count."
+        },
+        "questions_answered_v2": {
+          "type": "number",
+          "description": "Canonical versioned questions answered count."
+        },
+        "correct_answers_v2": {
+          "type": "number",
+          "description": "Canonical versioned correct answers count."
+        },
+        "avg_score_percent_v2": {
+          "type": "number",
+          "description": "Canonical versioned average quiz score percent."
+        },
+        "best_score_percent_v2": {
+          "type": "number",
+          "description": "Canonical versioned best quiz score percent."
+        },
+        "fair_score_v2": {
+          "type": "number",
+          "description": "Canonical versioned fair ranking score."
+        },
+        "activity_score_v2": {
+          "type": "number",
+          "description": "Canonical versioned activity engagement score."
+        },
+        "state_version_v2": {
+          "type": "number",
+          "description": "Monotonic aggregate state version counter for cross-device conflict resolution."
+        },
+        "updated_at_ms": {
+          "type": "number",
+          "description": "Normalized epoch millisecond timestamp for cross-browser compatibility."
         }
       },
       "required": ["uid", "name", "email", "role", "isAdmin", "createdAt", "updatedAt"]
@@ -252,6 +300,54 @@
         "activityScore": {
           "type": "number",
           "description": "Unified engagement and activity score."
+        },
+        "total_points_v2": {
+          "type": "number",
+          "description": "Canonical versioned total points across devices."
+        },
+        "quiz_points_v2": {
+          "type": "number",
+          "description": "Canonical versioned quiz points."
+        },
+        "activity_points_v2": {
+          "type": "number",
+          "description": "Canonical versioned curriculum activity points."
+        },
+        "quiz_attempt_count_v2": {
+          "type": "number",
+          "description": "Canonical versioned completed quiz count."
+        },
+        "questions_answered_v2": {
+          "type": "number",
+          "description": "Canonical versioned total questions answered."
+        },
+        "correct_answers_v2": {
+          "type": "number",
+          "description": "Canonical versioned correct answers count."
+        },
+        "avg_score_percent_v2": {
+          "type": "number",
+          "description": "Canonical versioned average quiz score (0-100)."
+        },
+        "best_score_percent_v2": {
+          "type": "number",
+          "description": "Canonical versioned best quiz score (0-100)."
+        },
+        "fair_score_v2": {
+          "type": "number",
+          "description": "Canonical versioned normalized performance score (0-100)."
+        },
+        "activity_score_v2": {
+          "type": "number",
+          "description": "Canonical versioned engagement and activity score."
+        },
+        "state_version_v2": {
+          "type": "number",
+          "description": "Monotonically increasing state version for cross-device reconciliation."
+        },
+        "updated_at_ms": {
+          "type": "number",
+          "description": "Epoch milliseconds of latest canonical state update."
         },
         "lastActiveAt": {
           "type": "string",

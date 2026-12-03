@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Award,
@@ -13,31 +13,10 @@ import {
   Wifi,
   WifiOff,
 } from 'lucide-react';
-import { apiFetch } from '../lib/api';
-import {
-  CloudLeaderboardRow,
-  CloudPeerPresence,
-  fetchFirestoreLeaderboard,
-  getLastCloudSyncDiagnostics,
-  isTrustedCloudAuthUser,
-  pullAllPeerPresence,
-  stableNumericId,
-  subscribeAllPeerPresence,
-  subscribeFirestoreLeaderboard,
-} from '../lib/cloudAccounts';
-import { auth } from '../lib/firebase';
-import {
-  COMPETITION_UPDATED_EVENT,
-  flushCompetitionQueue,
-  getCachedLeaderboard,
-  getQueuedPointsSummary,
-  QueuedPointsSummary,
-  saveCachedLeaderboard,
-} from '../lib/competitionQueue';
+import { useStats } from '../hooks/useStats';
 import { useLanguage } from '../contexts/LanguageContext';
 import { formatMsg } from '../i18n/translations';
 import {
-  CompetitionLeaderboardResponse,
   CompetitionMedal,
   LeaderboardEntry,
   TabId,
@@ -86,246 +65,76 @@ export const CompetitionView: React.FC<CompetitionViewProps> = ({
   const { t } = useLanguage();
   const isPrivileged = user.role === 'teacher' || Boolean(user.isAdmin);
 
-  const [isOnline, setIsOnline] = useState<boolean>(() =>
-    typeof navigator !== 'undefined' ? navigator.onLine : true
-  );
-  const [data, setData] = useState<CompetitionLeaderboardResponse | null>(null);
-  const [cloudRows, setCloudRows] = useState<CloudLeaderboardRow[]>([]);
-  const [cloudPeers, setCloudPeers] = useState<CloudPeerPresence[]>([]);
-  const [livePresenceMap, setLivePresenceMap] = useState<Record<number, boolean>>({});
-  const [pending, setPending] = useState<QueuedPointsSummary>({
-    count: 0,
-    totalPendingPoints: 0,
-    events: [],
-  });
-  const [loading, setLoading] = useState(true);
-  const [syncing, setSyncing] = useState(false);
-  const [usingCachedOffline, setUsingCachedOffline] = useState(false);
+  const {
+    data,
+    leaderboard: storeLeaderboard,
+    myStats: storeMyStats,
+    topStudent: storeTopStudent,
+    mostActiveStudent: storeMostActiveStudent,
+    pending,
+    status,
+    isInitialHydrating,
+    isSyncing,
+    refreshNow,
+    flushPendingNow,
+  } = useStats(user, { leaderboardVersion, liveEvent });
+
+  const [manualBusy, setManualBusy] = useState(false);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
-  const [loadError, setLoadError] = useState<string | null>(null);
-  const [cloudError, setCloudError] = useState<string | null>(null);
+  const [manualError, setManualError] = useState<string | null>(null);
   const [sortMode, setSortMode] = useState<LeaderboardSortMode>('fair');
   const [search, setSearch] = useState('');
 
-  const cloudRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  const refreshPending = useCallback(async () => {
-    const summary = await getQueuedPointsSummary(user.id);
-    setPending(summary);
-    return summary;
-  }, [user.id]);
-
-  const loadLeaderboard = useCallback(async () => {
-    await refreshPending();
-
-    if (typeof navigator !== 'undefined' && !navigator.onLine) {
-      const cached = await getCachedLeaderboard(user.id);
-      if (cached) {
-        setData(cached);
-        setUsingCachedOffline(true);
-      }
-      setLoadError(null);
-      setLoading(false);
-      return;
-    }
-
-    try {
-      await auth.authStateReady().catch(() => {});
-      const hasCloudAuth = isTrustedCloudAuthUser(auth.currentUser);
-      const [res, fetchedCloudRows, fetchedCloudPeers] = await Promise.all([
-        apiFetch<CompetitionLeaderboardResponse>('/api/competition/leaderboard'),
-        hasCloudAuth ? fetchFirestoreLeaderboard() : Promise.resolve([] as CloudLeaderboardRow[]),
-        hasCloudAuth ? pullAllPeerPresence() : Promise.resolve([] as CloudPeerPresence[]),
-      ]);
-      setData(res);
-      if (hasCloudAuth) {
-        setCloudRows(fetchedCloudRows);
-        setCloudPeers(fetchedCloudPeers);
-        setLivePresenceMap((prev) => {
-          const next = { ...prev };
-          for (const p of fetchedCloudPeers) {
-            next[p.numericId] = Boolean(p.online);
-          }
-          return next;
-        });
-        const diag = getLastCloudSyncDiagnostics();
-        const lbErrors = diag.errors.filter(
-          (e) => e.startsWith('leaderboard_entries') || e.startsWith('peer_presence')
-        );
-        setCloudError(lbErrors.length > 0 ? lbErrors.join(' · ') : null);
-      }
-      setLoadError(null);
-      setUsingCachedOffline(false);
-      await saveCachedLeaderboard(user.id, res);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to load competition leaderboard.';
-      setLoadError(msg);
-      console.error('[CompetitionView] loadLeaderboard error:', err);
-      const cached = await getCachedLeaderboard(user.id);
-      if (cached) {
-        setData(cached);
-        setUsingCachedOffline(true);
-      }
-    } finally {
-      setLoading(false);
-    }
-  }, [refreshPending, user.id]);
+  const isOnline = status.isOnline;
+  const syncing = isSyncing || manualBusy;
+  const loading = isInitialHydrating && !data;
+  const usingCachedOffline = !isOnline && Boolean(data);
 
   const handleManualSync = useCallback(async () => {
-    if (!isOnline || syncing) return;
-    setSyncing(true);
+    if (!isOnline || manualBusy) return;
+    setManualBusy(true);
     setSyncNotice(null);
+    setManualError(null);
+    const prevPendingCount = pending.count;
+    const prevPendingPoints = pending.totalPendingPoints;
     try {
-      const result = await flushCompetitionQueue(user.id);
-      if (result.snapshot) {
-        setData(result.snapshot);
-        setUsingCachedOffline(false);
-        setLoadError(null);
-      } else {
-        await loadLeaderboard();
-      }
-      await refreshPending();
-      if (result.syncedCount > 0) {
+      if (prevPendingCount > 0) {
+        await flushPendingNow();
         setSyncNotice(
           formatMsg(t.competition.syncedSuccessMsg, {
-            count: result.syncedCount,
-            pts: result.awardedPoints,
+            count: prevPendingCount,
+            pts: prevPendingPoints,
           })
         );
+      } else {
+        await refreshNow();
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Sync failed.';
-      setLoadError(msg);
-      console.error('[CompetitionView] handleManualSync error:', err);
+      setManualError(err instanceof Error ? err.message : 'Sync failed.');
     } finally {
-      setSyncing(false);
+      setManualBusy(false);
     }
-  }, [isOnline, loadLeaderboard, refreshPending, syncing, t.competition.syncedSuccessMsg, user.id]);
-
-  useEffect(() => {
-    void loadLeaderboard();
-  }, [loadLeaderboard, leaderboardVersion]);
-
-  useEffect(() => {
-    const onOnline = () => {
-      setIsOnline(true);
-      void (async () => {
-        setSyncing(true);
-        try {
-          const result = await flushCompetitionQueue(user.id);
-          if (result.syncedCount > 0) {
-            setSyncNotice(
-              formatMsg(t.competition.syncedSuccessMsg, {
-                count: result.syncedCount,
-                pts: result.awardedPoints,
-              })
-            );
-          }
-          await loadLeaderboard();
-        } catch (err) {
-          setLoadError(err instanceof Error ? err.message : 'Reconnect sync error.');
-        } finally {
-          setSyncing(false);
-        }
-      })();
-    };
-    const onOffline = () => {
-      setIsOnline(false);
-      void loadLeaderboard();
-    };
-    const onQueueUpdate = () => {
-      void refreshPending();
-    };
-
-    window.addEventListener('online', onOnline);
-    window.addEventListener('offline', onOffline);
-    window.addEventListener(COMPETITION_UPDATED_EVENT, onQueueUpdate);
-    return () => {
-      window.removeEventListener('online', onOnline);
-      window.removeEventListener('offline', onOffline);
-      window.removeEventListener(COMPETITION_UPDATED_EVENT, onQueueUpdate);
-    };
-  }, [loadLeaderboard, refreshPending, t.competition.syncedSuccessMsg, user.id]);
-
-  // Live Firestore leaderboard + peer presence subscriptions so both Admin and Students see updates in real time
-  useEffect(() => {
-    let firstLeaderboardSnapshot = true;
-    const unsubLb = subscribeFirestoreLeaderboard(
-      (rows) => {
-        setCloudError(null);
-        setCloudRows(rows);
-        if (firstLeaderboardSnapshot) {
-          firstLeaderboardSnapshot = false;
-          return;
-        }
-        if (typeof navigator !== 'undefined' && !navigator.onLine) return;
-        if (cloudRefreshTimerRef.current) {
-          clearTimeout(cloudRefreshTimerRef.current);
-        }
-        cloudRefreshTimerRef.current = setTimeout(() => {
-          void loadLeaderboard();
-        }, 250);
-      },
-      (err) => {
-        const msg = err instanceof Error ? err.message : 'Firestore leaderboard subscription failed.';
-        setCloudError(msg);
-      }
-    );
-
-    const unsubPresence = subscribeAllPeerPresence(
-      (peers) => {
-        setCloudPeers(peers);
-        setLivePresenceMap((prev) => {
-          const next = { ...prev };
-          for (const p of peers) {
-            next[p.numericId] = Boolean(p.online);
-          }
-          return next;
-        });
-      },
-      (err) => {
-        const msg = err instanceof Error ? err.message : 'Firestore peer presence subscription failed.';
-        setCloudError((prev) => prev || msg);
-        console.error('[CompetitionView] presence subscription error:', err);
-      }
-    );
-
-    return () => {
-      unsubLb();
-      unsubPresence();
-      if (cloudRefreshTimerRef.current) {
-        clearTimeout(cloudRefreshTimerRef.current);
-        cloudRefreshTimerRef.current = null;
-      }
-    };
-  }, [loadLeaderboard]);
-
-  useEffect(() => {
-    if (!liveEvent || liveEvent.type !== 'community:presence' || !liveEvent.payload) return;
-    const p = liveEvent.payload as { userId?: number; online?: boolean };
-    if (typeof p.userId !== 'number') return;
-    setLivePresenceMap((prev) => ({ ...prev, [p.userId!]: Boolean(p.online) }));
-  }, [liveEvent]);
+  }, [
+    flushPendingNow,
+    isOnline,
+    manualBusy,
+    pending.count,
+    pending.totalPendingPoints,
+    refreshNow,
+    t.competition.syncedSuccessMsg,
+  ]);
 
   const isEntryOnline = useCallback(
-    (entry: LeaderboardEntry) =>
-      entry.userId in livePresenceMap ? livePresenceMap[entry.userId] : Boolean(entry.online),
-    [livePresenceMap]
+    (entry: LeaderboardEntry) => Boolean(entry.online || entry.isCurrentUser),
+    []
   );
 
   const rules = data?.rules || DEFAULT_RULES;
 
-  // Normalize all entries cleanly with fair metrics + overlay cloud leaderboard/peers + unsynced offline points + apply active sortMode
+  // Normalized entries from local IndexedDB store (all cloud + server + offline deltas merged monotonically)
   const displayedLeaderboard = useMemo<LeaderboardEntry[]>(() => {
-    const base = data?.leaderboard || [];
-    let foundMe = false;
-    const currentFbUid = auth.currentUser?.uid || '';
-
-    const normalized: LeaderboardEntry[] = base.map((entry) => {
+    const normalized: LeaderboardEntry[] = storeLeaderboard.map((entry) => {
       const isMe = entry.userId === user.id || Boolean(entry.isCurrentUser);
-      if (isMe) foundMe = true;
-      const pendingPts = isMe && !isPrivileged ? pending.totalPendingPoints : 0;
-
       const fair = computeStudentFairMetrics({
         correctAnswers: entry.correctAnswers,
         questionsAnswered: entry.questionsAnswered,
@@ -339,8 +148,8 @@ export const CompetitionView: React.FC<CompetitionViewProps> = ({
         entry.fairScore !== undefined && entry.fairScore > 0 ? entry.fairScore : fair.fairScore;
       const resolvedActivityScore =
         entry.activityScore !== undefined && entry.activityScore > 0
-          ? entry.activityScore + pendingPts
-          : fair.activityScore + pendingPts;
+          ? entry.activityScore
+          : fair.activityScore;
 
       return {
         ...entry,
@@ -351,197 +160,22 @@ export const CompetitionView: React.FC<CompetitionViewProps> = ({
         bestScorePercent: entry.bestScorePercent ?? fair.bestScorePercent,
         fairScore: resolvedFairScore,
         activityScore: resolvedActivityScore,
-        totalPoints: (entry.totalPoints || 0) + pendingPts,
+        totalPoints: entry.totalPoints || 0,
         isCurrentUser: isMe,
       };
     });
 
-    const uidToPeer = new Map<string, CloudPeerPresence>();
-    for (const cp of cloudPeers) {
-      uidToPeer.set(cp.uid, cp);
-    }
-
-    const idxById = new Map<number, number>();
-    const idxByName = new Map<string, number>();
-    normalized.forEach((entry, idx) => {
-      idxById.set(entry.userId, idx);
-      const nm = (entry.name || '').trim().toLowerCase();
-      if (nm && nm !== 'grade 9 student' && !idxByName.has(nm)) {
-        idxByName.set(nm, idx);
-      }
-    });
-
-    for (const cr of cloudRows) {
-      const peer = uidToPeer.get(cr.uid);
-      if (peer && (peer.role === 'teacher' || peer.isAdmin)) continue;
-
-      const candidateId = peer?.numericId || stableNumericId(cr.uid);
-      const cleanName = (cr.name || peer?.name || 'Grade 9 Student').trim() || 'Grade 9 Student';
-      const normName = cleanName.toLowerCase();
-      const matchedIdx =
-        idxById.get(candidateId) ??
-        idxById.get(stableNumericId(cr.uid)) ??
-        (normName !== 'grade 9 student' ? idxByName.get(normName) : undefined);
-
-      const isMe = Boolean(
-        (currentFbUid && cr.uid === currentFbUid) ||
-          candidateId === user.id ||
-          (matchedIdx !== undefined && normalized[matchedIdx].userId === user.id)
-      );
-      if (isMe) foundMe = true;
-      const pendingPts = isMe && !isPrivileged ? pending.totalPendingPoints : 0;
-
-      if (matchedIdx !== undefined) {
-        const cur = normalized[matchedIdx];
-        const correct = Math.max(cur.correctAnswers || 0, cr.correctAnswers || 0);
-        const answered = Math.max(cur.questionsAnswered || 0, cr.questionsAnswered || 0, correct);
-        const quizzes = Math.max(cur.quizzesCompleted || 0, cr.quizzesCompleted || 0);
-        const actPts = Math.max(cur.activityPoints || 0, cr.activityPoints || 0);
-        const quizPts = Math.max(cur.quizPoints || 0, cr.quizPoints || 0);
-        const totalPts = Math.max(cur.totalPoints || 0, (cr.totalPoints || 0) + pendingPts);
-
-        const fair = computeStudentFairMetrics({
-          correctAnswers: correct,
-          questionsAnswered: answered,
-          quizzesCompleted: quizzes,
-          avgScorePercent: Math.max(cur.avgScorePercent ?? 0, cr.avgScorePercent || 0),
-          bestScorePercent: Math.max(cur.bestScorePercent ?? 0, cr.bestScorePercent || 0),
-          activityPoints: actPts,
-        });
-
-        normalized[matchedIdx] = {
-          ...cur,
-          name: cur.name || cleanName,
-          grade: cur.grade || cr.grade || peer?.grade || '',
-          avatar_url: cur.avatar_url || cr.avatarUrl || peer?.avatarUrl || '',
-          online: Boolean(cur.online || peer?.online || isMe),
-          totalPoints: totalPts,
-          quizPoints: quizPts,
-          activityPoints: actPts,
-          quizzesCompleted: fair.quizzesCompleted,
-          correctAnswers: fair.correctAnswers,
-          questionsAnswered: fair.questionsAnswered,
-          accuracyPercent: fair.accuracyPercent,
-          avgScorePercent: fair.avgScorePercent,
-          bestScorePercent: fair.bestScorePercent,
-          fairScore: Math.max(cur.fairScore ?? 0, cr.fairScore || 0, fair.fairScore),
-          activityScore: Math.max(
-            cur.activityScore ?? 0,
-            (cr.activityScore || 0) + pendingPts,
-            fair.activityScore + pendingPts
-          ),
-          lastActiveAt:
-            [cur.lastActiveAt, cr.lastActiveAt, peer?.lastActiveAtIso]
-              .filter((v): v is string => Boolean(v && v.trim()))
-              .sort()
-              .pop() || '',
-          isCurrentUser: Boolean(cur.isCurrentUser || isMe),
-        };
-      } else {
-        const fair = computeStudentFairMetrics({
-          correctAnswers: cr.correctAnswers,
-          questionsAnswered: cr.questionsAnswered,
-          quizzesCompleted: cr.quizzesCompleted,
-          avgScorePercent: cr.avgScorePercent,
-          bestScorePercent: cr.bestScorePercent,
-          activityPoints: cr.activityPoints,
-        });
-        const newIdx = normalized.length;
-        idxById.set(candidateId, newIdx);
-        idxById.set(stableNumericId(cr.uid), newIdx);
-        if (normName !== 'grade 9 student' && !idxByName.has(normName)) {
-          idxByName.set(normName, newIdx);
-        }
-        normalized.push({
-          rank: newIdx + 1,
-          userId: candidateId,
-          name: cleanName,
-          grade: cr.grade || peer?.grade || 'Grade 9',
-          avatar_url: cr.avatarUrl || peer?.avatarUrl || '',
-          online: Boolean(peer?.online || isMe),
-          totalPoints: (cr.totalPoints || 0) + pendingPts,
-          quizPoints: cr.quizPoints || 0,
-          activityPoints: cr.activityPoints || 0,
-          quizzesCompleted: fair.quizzesCompleted,
-          correctAnswers: fair.correctAnswers,
-          questionsAnswered: fair.questionsAnswered,
-          accuracyPercent: fair.accuracyPercent,
-          avgScorePercent: fair.avgScorePercent,
-          bestScorePercent: fair.bestScorePercent,
-          fairScore: Math.max(cr.fairScore || 0, fair.fairScore),
-          activityScore: Math.max(cr.activityScore || 0, fair.activityScore) + pendingPts,
-          lastActiveAt: cr.lastActiveAt || peer?.lastActiveAtIso || '',
-          badge: null,
-          isCurrentUser: isMe,
-        });
-      }
-    }
-
-    for (const cp of cloudPeers) {
-      if (cp.role !== 'student' || cp.isAdmin) continue;
-      const stableId = stableNumericId(cp.uid);
-      const cleanName = (cp.name || 'Grade 9 Student').trim() || 'Grade 9 Student';
-      const normName = cleanName.toLowerCase();
-      const alreadyIdx =
-        idxById.get(cp.numericId) ??
-        idxById.get(stableId) ??
-        (normName !== 'grade 9 student' ? idxByName.get(normName) : undefined);
-
-      if (alreadyIdx !== undefined) {
-        const cur = normalized[alreadyIdx];
-        normalized[alreadyIdx] = {
-          ...cur,
-          online: Boolean(cur.online || cp.online),
-          avatar_url: cur.avatar_url || cp.avatarUrl || '',
-          grade: cur.grade || cp.grade || '',
-        };
-        continue;
-      }
-
-      const isMe = Boolean((currentFbUid && cp.uid === currentFbUid) || cp.numericId === user.id);
-      if (isMe) foundMe = true;
-      const pendingPts = isMe && !isPrivileged ? pending.totalPendingPoints : 0;
-      const newIdx = normalized.length;
-      idxById.set(cp.numericId, newIdx);
-      if (normName !== 'grade 9 student' && !idxByName.has(normName)) {
-        idxByName.set(normName, newIdx);
-      }
-
-      normalized.push({
-        rank: newIdx + 1,
-        userId: cp.numericId,
-        name: cleanName,
-        grade: cp.grade || 'Grade 9',
-        avatar_url: cp.avatarUrl || '',
-        online: Boolean(cp.online || isMe),
-        totalPoints: pendingPts,
-        quizPoints: 0,
-        activityPoints: 0,
-        quizzesCompleted: 0,
-        correctAnswers: 0,
-        questionsAnswered: 0,
-        accuracyPercent: 0,
-        avgScorePercent: 0,
-        bestScorePercent: 0,
-        fairScore: 0,
-        activityScore: pendingPts,
-        lastActiveAt: cp.lastActiveAtIso || '',
-        badge: null,
-        isCurrentUser: isMe,
-      });
-    }
-
-    if (!foundMe && !isPrivileged) {
-      const baseCorrect = data?.myStats?.correctAnswers ?? 0;
-      const baseAnswered = data?.myStats?.questionsAnswered ?? baseCorrect;
-      const baseQuizzes = data?.myStats?.quizzesCompleted ?? 0;
-      const baseActPts = data?.myStats?.activityPoints ?? 0;
+    if (!isPrivileged && !normalized.some((e) => e.userId === user.id || e.isCurrentUser)) {
+      const baseCorrect = storeMyStats?.correctAnswers ?? 0;
+      const baseAnswered = storeMyStats?.questionsAnswered ?? baseCorrect;
+      const baseQuizzes = storeMyStats?.quizzesCompleted ?? 0;
+      const baseActPts = storeMyStats?.activityPoints ?? 0;
       const fair = computeStudentFairMetrics({
         correctAnswers: baseCorrect,
         questionsAnswered: baseAnswered,
         quizzesCompleted: baseQuizzes,
-        avgScorePercent: data?.myStats?.avgScorePercent ?? data?.myStats?.accuracyPercent ?? 0,
-        bestScorePercent: data?.myStats?.bestScorePercent ?? data?.myStats?.accuracyPercent ?? 0,
+        avgScorePercent: storeMyStats?.avgScorePercent ?? storeMyStats?.accuracyPercent ?? 0,
+        bestScorePercent: storeMyStats?.bestScorePercent ?? storeMyStats?.accuracyPercent ?? 0,
         activityPoints: baseActPts,
       });
 
@@ -551,9 +185,9 @@ export const CompetitionView: React.FC<CompetitionViewProps> = ({
         name: user.name,
         grade: user.grade || '',
         avatar_url: user.avatar_url || '',
-        online: typeof navigator !== 'undefined' ? navigator.onLine : true,
-        totalPoints: (data?.myStats?.totalPoints ?? 0) + pending.totalPendingPoints,
-        quizPoints: data?.myStats?.quizPoints ?? 0,
+        online: isOnline,
+        totalPoints: storeMyStats?.totalPoints ?? 0,
+        quizPoints: storeMyStats?.quizPoints ?? 0,
         activityPoints: baseActPts,
         quizzesCompleted: fair.quizzesCompleted,
         correctAnswers: fair.correctAnswers,
@@ -561,8 +195,8 @@ export const CompetitionView: React.FC<CompetitionViewProps> = ({
         accuracyPercent: fair.accuracyPercent,
         avgScorePercent: fair.avgScorePercent,
         bestScorePercent: fair.bestScorePercent,
-        fairScore: data?.myStats?.fairScore ?? fair.fairScore,
-        activityScore: (data?.myStats?.activityScore ?? fair.activityScore) + pending.totalPendingPoints,
+        fairScore: storeMyStats?.fairScore ?? fair.fairScore,
+        activityScore: storeMyStats?.activityScore ?? fair.activityScore,
         badge: null,
         isCurrentUser: true,
       });
@@ -610,14 +244,12 @@ export const CompetitionView: React.FC<CompetitionViewProps> = ({
       badge: idx === 0 ? 'gold' : idx === 1 ? 'silver' : idx === 2 ? 'bronze' : null,
     }));
   }, [
-    cloudPeers,
-    cloudRows,
-    data?.leaderboard,
-    data?.myStats,
     isEntryOnline,
+    isOnline,
     isPrivileged,
-    pending.totalPendingPoints,
     sortMode,
+    storeLeaderboard,
+    storeMyStats,
     user.avatar_url,
     user.grade,
     user.id,
@@ -628,7 +260,7 @@ export const CompetitionView: React.FC<CompetitionViewProps> = ({
     const candidates = displayedLeaderboard.filter(
       (e) => e.questionsAnswered > 0 || e.quizzesCompleted > 0 || e.totalPoints > 0
     );
-    if (candidates.length === 0) return data?.topStudent || null;
+    if (candidates.length === 0) return storeTopStudent;
     const sorted = [...candidates].sort((a, b) =>
       compareStudentsByFairRank(
         {
@@ -658,13 +290,13 @@ export const CompetitionView: React.FC<CompetitionViewProps> = ({
       )
     );
     return sorted[0] || null;
-  }, [data?.topStudent, displayedLeaderboard, isEntryOnline]);
+  }, [displayedLeaderboard, isEntryOnline, storeTopStudent]);
 
   const mostActiveClassmate = useMemo(() => {
     const candidates = displayedLeaderboard.filter(
       (e) => (e.activityScore ?? 0) > 0 || isEntryOnline(e)
     );
-    if (candidates.length === 0) return data?.mostActiveStudent || null;
+    if (candidates.length === 0) return storeMostActiveStudent;
     const sorted = [...candidates].sort((a, b) =>
       compareStudentsByActivity(
         {
@@ -694,7 +326,7 @@ export const CompetitionView: React.FC<CompetitionViewProps> = ({
       )
     );
     return sorted[0] || null;
-  }, [data?.mostActiveStudent, displayedLeaderboard, isEntryOnline]);
+  }, [displayedLeaderboard, isEntryOnline, storeMostActiveStudent]);
 
   const topThree = useMemo(() => displayedLeaderboard.slice(0, 3), [displayedLeaderboard]);
 
@@ -704,10 +336,8 @@ export const CompetitionView: React.FC<CompetitionViewProps> = ({
   );
 
   const effectiveMyStats = useMemo(() => {
-    const base = data?.myStats;
-    const totalPoints =
-      myRow?.totalPoints ??
-      (base?.totalPoints ?? 0) + (!myRow && !isPrivileged ? pending.totalPendingPoints : 0);
+    const base = storeMyStats;
+    const totalPoints = myRow?.totalPoints ?? base?.totalPoints ?? 0;
     return {
       rank: myRow?.rank ?? base?.rank ?? null,
       totalPoints,
@@ -723,7 +353,7 @@ export const CompetitionView: React.FC<CompetitionViewProps> = ({
       badge: myRow?.badge ?? base?.badge ?? null,
       totalStudents: displayedLeaderboard.length || base?.totalStudents || 0,
     };
-  }, [data?.myStats, displayedLeaderboard.length, isPrivileged, myRow, pending.totalPendingPoints]);
+  }, [displayedLeaderboard.length, myRow, storeMyStats]);
 
   const filteredStudents = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -735,15 +365,18 @@ export const CompetitionView: React.FC<CompetitionViewProps> = ({
     );
   }, [displayedLeaderboard, search]);
 
+  // Show only non-permission operational diagnostics when needed; permission-denied falls back silently to cached data
   const diagnosticMessages = useMemo(() => {
     const msgs: string[] = [];
-    if (loadError) msgs.push(loadError);
-    if (cloudError) msgs.push(cloudError);
-    if (data?.diagnostics?.hasError && data.diagnostics.errors.length > 0) {
+    if (manualError) msgs.push(manualError);
+    if (status.lastError && status.permissionDeniedScopes.length === 0 && !status.hasLocalData) {
+      msgs.push(status.lastError);
+    }
+    if (data?.diagnostics?.hasError && data.diagnostics.errors.length > 0 && !status.hasLocalData) {
       msgs.push(...data.diagnostics.errors);
     }
     return Array.from(new Set(msgs.filter(Boolean)));
-  }, [cloudError, data?.diagnostics, loadError]);
+  }, [data?.diagnostics, manualError, status.hasLocalData, status.lastError, status.permissionDeniedScopes.length]);
 
   const recentEvents = data?.recentEvents || [];
 
@@ -797,7 +430,7 @@ export const CompetitionView: React.FC<CompetitionViewProps> = ({
 
             <button
               type="button"
-              onClick={() => (pending.count > 0 && isOnline ? handleManualSync() : loadLeaderboard())}
+              onClick={() => (pending.count > 0 && isOnline ? handleManualSync() : void refreshNow())}
               disabled={syncing || !isOnline}
               className="inline-flex items-center gap-1.5 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] px-3.5 py-2 text-xs font-semibold text-[#1C1917] hover:border-[#6B1118] disabled:opacity-50 transition-colors cursor-pointer min-h-[38px]"
             >

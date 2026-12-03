@@ -453,7 +453,22 @@ function buildCloudSyncPayload(stats: StoredStaticStats) {
   };
 }
 
-async function runCloudSyncWithTimeout(task: () => Promise<void>, timeoutMs = 3500): Promise<void> {
+function parseStaticTimestampMs(raw: unknown): number {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return raw > 0 ? (raw < 1e12 ? Math.round(raw * 1000) : Math.round(raw)) : 0;
+  }
+  if (typeof raw !== 'string') return 0;
+  const trimmed = raw.trim();
+  if (!trimmed) return 0;
+  const normalized =
+    /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.test(trimmed) && !trimmed.includes('T')
+      ? `${trimmed.replace(' ', 'T')}Z`
+      : trimmed;
+  const ms = Date.parse(normalized);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+async function runCloudSyncWithTimeout(task: () => Promise<unknown>, timeoutMs = 3500): Promise<void> {
   if (typeof navigator !== 'undefined' && !navigator.onLine) return;
   try {
     await Promise.race([
@@ -805,6 +820,8 @@ async function buildMergedAccountsRegistry(): Promise<{
     activityPoints?: number;
     fairScore?: number;
     activityScore?: number;
+    state_version_v2?: number;
+    updated_at_ms?: number;
     source?: 'local' | 'cloud';
     created_at?: string;
   }) => {
@@ -916,6 +933,24 @@ async function buildMergedAccountsRegistry(): Promise<{
       .filter((v): v is string => Boolean(v && v.trim()))
       .sort()
       .pop() || '';
+    const updatedAtMs = Math.max(
+      Number(entry.updated_at_ms || 0),
+      Number(prev?.updated_at_ms || 0),
+      parseStaticTimestampMs(latestActive),
+      parseStaticTimestampMs(entry.lastLoginAt),
+      Date.now()
+    );
+    const activityScoreVal = Math.max(
+      Number(entry.activityScore || 0),
+      Number(prev?.activityScore || 0),
+      fair.activityScore
+    );
+    const stateVersionV2 = Math.max(
+      Number(entry.state_version_v2 || 0),
+      Number(prev?.state_version_v2 || 0),
+      totalPoints + fair.quizzesCompleted + fair.questionsAnswered,
+      1
+    );
 
     byId.set(id, {
       id,
@@ -947,7 +982,19 @@ async function buildMergedAccountsRegistry(): Promise<{
       quizPoints,
       activityPoints,
       fairScore: fair.fairScore,
-      activityScore: Math.max(Number(entry.activityScore || 0), Number(prev?.activityScore || 0), fair.activityScore),
+      activityScore: activityScoreVal,
+      total_points_v2: totalPoints,
+      quiz_points_v2: quizPoints,
+      activity_points_v2: activityPoints,
+      quiz_attempt_count_v2: fair.quizzesCompleted,
+      questions_answered_v2: fair.questionsAnswered,
+      correct_answers_v2: fair.correctAnswers,
+      avg_score_percent_v2: fair.avgScorePercent,
+      best_score_percent_v2: fair.bestScorePercent,
+      fair_score_v2: fair.fairScore,
+      activity_score_v2: activityScoreVal,
+      state_version_v2: stateVersionV2,
+      updated_at_ms: updatedAtMs,
       aiTutorTurns: prev?.aiTutorTurns || 0,
       source: entry.source || prev?.source || 'local',
       created_at: entry.created_at || prev?.created_at || new Date().toISOString(),
@@ -1173,6 +1220,19 @@ async function buildLeaderboardResponse(): Promise<CompetitionLeaderboardRespons
       aiTutorTurns: Number(u.aiTutorTurns || 0),
     });
 
+    const activityScore = Math.max(Number(u.activityScore || 0), metrics.activityScore);
+    const updatedAtMs = Math.max(
+      Number(u.updated_at_ms || 0),
+      parseStaticTimestampMs(u.lastActiveAt),
+      parseStaticTimestampMs(u.lastLoginAt),
+      Date.now()
+    );
+    const stateVersionV2 = Math.max(
+      Number(u.state_version_v2 || 0),
+      totalPoints + metrics.quizzesCompleted + metrics.questionsAnswered,
+      1
+    );
+
     return {
       rank: 0,
       userId: u.id,
@@ -1190,7 +1250,19 @@ async function buildLeaderboardResponse(): Promise<CompetitionLeaderboardRespons
       avgScorePercent: metrics.avgScorePercent,
       bestScorePercent: metrics.bestScorePercent,
       fairScore: metrics.fairScore,
-      activityScore: Math.max(Number(u.activityScore || 0), metrics.activityScore),
+      activityScore,
+      total_points_v2: totalPoints,
+      quiz_points_v2: quizPoints,
+      activity_points_v2: activityPoints,
+      quiz_attempt_count_v2: metrics.quizzesCompleted,
+      questions_answered_v2: metrics.questionsAnswered,
+      correct_answers_v2: metrics.correctAnswers,
+      avg_score_percent_v2: metrics.avgScorePercent,
+      best_score_percent_v2: metrics.bestScorePercent,
+      fair_score_v2: metrics.fairScore,
+      activity_score_v2: activityScore,
+      state_version_v2: stateVersionV2,
+      updated_at_ms: updatedAtMs,
       lastActiveAt: u.lastActiveAt || '',
       badge: null,
       isCurrentUser: isMe,
@@ -1289,8 +1361,21 @@ async function buildLeaderboardResponse(): Promise<CompetitionLeaderboardRespons
       questionsAnswered: meEntry ? meEntry.questionsAnswered : myStats.questionsAnswered,
       accuracyPercent: meEntry ? meEntry.accuracyPercent : myMetrics.accuracyPercent,
       avgScorePercent: meEntry ? meEntry.avgScorePercent : myMetrics.avgScorePercent,
+      bestScorePercent: meEntry ? meEntry.bestScorePercent : myAvgs.bestScorePercent,
       fairScore: meEntry ? meEntry.fairScore : myMetrics.fairScore,
       activityScore: meEntry ? meEntry.activityScore : myMetrics.activityScore,
+      total_points_v2: meEntry ? meEntry.total_points_v2 ?? meEntry.totalPoints : myStats.totalPoints,
+      quiz_points_v2: meEntry ? meEntry.quiz_points_v2 ?? meEntry.quizPoints : myStats.quizPoints,
+      activity_points_v2: meEntry ? meEntry.activity_points_v2 ?? meEntry.activityPoints : myStats.activityPoints,
+      quiz_attempt_count_v2: meEntry ? meEntry.quiz_attempt_count_v2 ?? meEntry.quizzesCompleted : myStats.quizzesCompleted,
+      questions_answered_v2: meEntry ? meEntry.questions_answered_v2 ?? meEntry.questionsAnswered : myStats.questionsAnswered,
+      correct_answers_v2: meEntry ? meEntry.correct_answers_v2 ?? meEntry.correctAnswers : myStats.correctAnswers,
+      avg_score_percent_v2: meEntry ? meEntry.avg_score_percent_v2 ?? meEntry.avgScorePercent : myMetrics.avgScorePercent,
+      best_score_percent_v2: meEntry ? meEntry.best_score_percent_v2 ?? meEntry.bestScorePercent : myAvgs.bestScorePercent,
+      fair_score_v2: meEntry ? meEntry.fair_score_v2 ?? meEntry.fairScore : myMetrics.fairScore,
+      activity_score_v2: meEntry ? meEntry.activity_score_v2 ?? meEntry.activityScore : myMetrics.activityScore,
+      state_version_v2: meEntry?.state_version_v2 ?? Math.max(1, myStats.totalPoints + myStats.quizzesCompleted + myStats.questionsAnswered),
+      updated_at_ms: meEntry?.updated_at_ms ?? Date.now(),
       badge: meEntry ? meEntry.badge : null,
       totalStudents: entries.length,
     },
@@ -3366,6 +3451,8 @@ async function triggerVercelPushSend(payload: Record<string, unknown>): Promise<
         activityPoints: Number(u.activityPoints || 0),
         aiTutorTurns: Number(u.aiTutorTurns || 0),
       });
+      const actScore = Math.max(Number(u.activityScore || 0), metrics.activityScore);
+      const totPts = Number(u.totalPoints || 0);
       return {
         id: u.id,
         name: u.name,
@@ -3388,8 +3475,22 @@ async function triggerVercelPushSend(payload: Record<string, unknown>): Promise<
         aiTutorTurns: Number(u.aiTutorTurns || 0),
         performanceScore: metrics.fairScore,
         fairScore: metrics.fairScore,
-        totalPoints: Number(u.totalPoints || 0),
-        activityScore: Math.max(Number(u.activityScore || 0), metrics.activityScore),
+        totalPoints: totPts,
+        quizPoints: Number(u.quizPoints || 0),
+        activityPoints: Number(u.activityPoints || 0),
+        activityScore: actScore,
+        total_points_v2: totPts,
+        quiz_points_v2: Number(u.quizPoints || 0),
+        activity_points_v2: Number(u.activityPoints || 0),
+        quiz_attempt_count_v2: metrics.quizzesCompleted,
+        questions_answered_v2: metrics.questionsAnswered,
+        correct_answers_v2: metrics.correctAnswers,
+        avg_score_percent_v2: metrics.avgScorePercent,
+        best_score_percent_v2: metrics.bestScorePercent,
+        fair_score_v2: metrics.fairScore,
+        activity_score_v2: actScore,
+        state_version_v2: Math.max(Number(u.state_version_v2 || 0), totPts + metrics.quizzesCompleted + metrics.questionsAnswered, 1),
+        updated_at_ms: u.updated_at_ms || parseStaticTimestampMs(u.lastActiveAt) || Date.now(),
       };
     });
     const activeStudents = students.filter((s) => s.online);

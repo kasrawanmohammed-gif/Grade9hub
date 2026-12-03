@@ -46,8 +46,12 @@ import {
 } from './lib/recoveryVault';
 import {
   COMPETITION_UPDATED_EVENT,
-  flushCompetitionQueue,
 } from './lib/competitionQueue';
+import {
+  flushPendingMutationsWithBackoff,
+  startGlobalConsistencyChecker,
+  syncUserStatsHybrid,
+} from './lib/dataSync';
 import {
   AdminDashboardSnapshot,
   Announcement,
@@ -740,23 +744,11 @@ export default function App() {
     return () => clearInterval(interval);
   }, [user, isPrivileged, hydrateDashboard, fetchNotifications, fetchAdminDashboard]);
 
-  // Background hybrid offline/online competition queue sync & event propagation
+  // Local-first Global Consistency Checker (IndexedDB boot hydrate, delta producers, focus/visibility/online + 5-min sync)
   useEffect(() => {
     if (!user) return;
-    const syncNow = () => {
-      if (typeof navigator === 'undefined' || navigator.onLine) {
-        void flushCompetitionQueue(user.id).then((res) => {
-          if (res.syncedCount > 0) {
-            setLeaderboardVersion((v) => v + 1);
-          }
-        });
-      }
-    };
-    const handleVisibility = () => {
-      if (!document.hidden && navigator.onLine) {
-        syncNow();
-      }
-    };
+    const stopConsistencyChecker = startGlobalConsistencyChecker(user);
+
     const handleCompUpdated = () => {
       setLeaderboardVersion((v) => v + 1);
       if (isPrivileged) {
@@ -764,13 +756,9 @@ export default function App() {
       }
     };
 
-    syncNow();
-    window.addEventListener('online', syncNow);
-    document.addEventListener('visibilitychange', handleVisibility);
     window.addEventListener(COMPETITION_UPDATED_EVENT, handleCompUpdated);
     return () => {
-      window.removeEventListener('online', syncNow);
-      document.removeEventListener('visibilitychange', handleVisibility);
+      stopConsistencyChecker();
       window.removeEventListener(COMPETITION_UPDATED_EVENT, handleCompUpdated);
     };
   }, [user?.id, isPrivileged, fetchAdminDashboard]);
@@ -796,7 +784,7 @@ export default function App() {
     };
   }, [user?.id, user?.email, isPrivileged, syncAdminVaultsNow]);
 
-  // Keep authenticated Firebase Cloud profile, student competition stats, & school accounts synchronized
+  // Keep authenticated Firebase Cloud profile, student competition stats, & school accounts synchronized monotonically
   useEffect(() => {
     if (!user) return;
     const unsub = onAuthStateChanged(auth, (fbUser) => {
@@ -810,24 +798,15 @@ export default function App() {
       void (async () => {
         try {
           if (user.role === 'student' && !user.isAdmin) {
-            const comp = await apiFetch<{
-              myStats?: {
-                totalPoints?: number;
-                quizPoints?: number;
-                activityPoints?: number;
-                quizzesCompleted?: number;
-                correctAnswers?: number;
-                questionsAnswered?: number;
-                avgScorePercent?: number;
-                bestScorePercent?: number;
-                fairScore?: number;
-                activityScore?: number;
-              };
-            }>('/api/competition/leaderboard').catch(() => null);
-            await syncCurrentUserToFirestore(user, comp?.myStats);
+            const localSynced = await syncUserStatsHybrid(user, {
+              flushPending: true,
+              reason: 'firebase-auth-sync',
+            });
+            await syncCurrentUserToFirestore(user, localSynced?.snapshot?.myStats).catch(() => {});
           } else {
-            await syncCurrentUserToFirestore(user);
+            await syncCurrentUserToFirestore(user).catch(() => {});
           }
+          await flushPendingMutationsWithBackoff(user).catch(() => {});
         } catch {
           // non-fatal cloud profile sync
         }

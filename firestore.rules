@@ -77,6 +77,18 @@ service cloud.firestore {
           'bestScorePercent',
           'fairScore',
           'activityScore',
+          'total_points_v2',
+          'quiz_points_v2',
+          'activity_points_v2',
+          'quiz_attempt_count_v2',
+          'questions_answered_v2',
+          'correct_answers_v2',
+          'avg_score_percent_v2',
+          'best_score_percent_v2',
+          'fair_score_v2',
+          'activity_score_v2',
+          'state_version_v2',
+          'updated_at_ms',
           'isRestricted',
           'restrictionReason',
           'lastLoginAt',
@@ -105,6 +117,18 @@ service cloud.firestore {
         (!data.keys().hasAny(['bestScorePercent']) || (data.bestScorePercent is number && data.bestScorePercent >= 0 && data.bestScorePercent <= 100)) &&
         (!data.keys().hasAny(['fairScore']) || (data.fairScore is number && data.fairScore >= 0 && data.fairScore <= 100)) &&
         (!data.keys().hasAny(['activityScore']) || (data.activityScore is number && data.activityScore >= 0 && data.activityScore <= 10000000)) &&
+        (!data.keys().hasAny(['total_points_v2']) || (data.total_points_v2 is number && data.total_points_v2 >= 0 && data.total_points_v2 <= 1000000)) &&
+        (!data.keys().hasAny(['quiz_points_v2']) || (data.quiz_points_v2 is number && data.quiz_points_v2 >= 0 && data.quiz_points_v2 <= 1000000)) &&
+        (!data.keys().hasAny(['activity_points_v2']) || (data.activity_points_v2 is number && data.activity_points_v2 >= 0 && data.activity_points_v2 <= 1000000)) &&
+        (!data.keys().hasAny(['quiz_attempt_count_v2']) || (data.quiz_attempt_count_v2 is number && data.quiz_attempt_count_v2 >= 0 && data.quiz_attempt_count_v2 <= 100000)) &&
+        (!data.keys().hasAny(['questions_answered_v2']) || (data.questions_answered_v2 is number && data.questions_answered_v2 >= 0 && data.questions_answered_v2 <= 1000000)) &&
+        (!data.keys().hasAny(['correct_answers_v2']) || (data.correct_answers_v2 is number && data.correct_answers_v2 >= 0 && data.correct_answers_v2 <= 1000000)) &&
+        (!data.keys().hasAny(['avg_score_percent_v2']) || (data.avg_score_percent_v2 is number && data.avg_score_percent_v2 >= 0 && data.avg_score_percent_v2 <= 100)) &&
+        (!data.keys().hasAny(['best_score_percent_v2']) || (data.best_score_percent_v2 is number && data.best_score_percent_v2 >= 0 && data.best_score_percent_v2 <= 100)) &&
+        (!data.keys().hasAny(['fair_score_v2']) || (data.fair_score_v2 is number && data.fair_score_v2 >= 0 && data.fair_score_v2 <= 100)) &&
+        (!data.keys().hasAny(['activity_score_v2']) || (data.activity_score_v2 is number && data.activity_score_v2 >= 0 && data.activity_score_v2 <= 10000000)) &&
+        (!data.keys().hasAny(['state_version_v2']) || (data.state_version_v2 is number && data.state_version_v2 >= 0 && data.state_version_v2 <= 100000000)) &&
+        (!data.keys().hasAny(['updated_at_ms']) || (data.updated_at_ms is number && data.updated_at_ms >= 0 && data.updated_at_ms <= 9999999999999)) &&
         (!data.keys().hasAny(['isRestricted']) || data.isRestricted is bool) &&
         (!data.keys().hasAny(['restrictionReason']) || (data.restrictionReason is string && data.restrictionReason.size() <= 300)) &&
         (!data.keys().hasAny(['lastLoginAt']) || (data.lastLoginAt is string && data.lastLoginAt.size() <= 64)) &&
@@ -170,6 +194,18 @@ service cloud.firestore {
           'bestScorePercent',
           'fairScore',
           'activityScore',
+          'total_points_v2',
+          'quiz_points_v2',
+          'activity_points_v2',
+          'quiz_attempt_count_v2',
+          'questions_answered_v2',
+          'correct_answers_v2',
+          'avg_score_percent_v2',
+          'best_score_percent_v2',
+          'fair_score_v2',
+          'activity_score_v2',
+          'state_version_v2',
+          'updated_at_ms',
           'lastActiveAt',
           'updatedAt'
         ]) &&
@@ -188,6 +224,18 @@ service cloud.firestore {
         (!data.keys().hasAny(['bestScorePercent']) || (data.bestScorePercent is number && data.bestScorePercent >= 0 && data.bestScorePercent <= 100)) &&
         (!data.keys().hasAny(['fairScore']) || (data.fairScore is number && data.fairScore >= 0 && data.fairScore <= 100)) &&
         (!data.keys().hasAny(['activityScore']) || (data.activityScore is number && data.activityScore >= 0 && data.activityScore <= 10000000)) &&
+        (!data.keys().hasAny(['total_points_v2']) || (data.total_points_v2 is number && data.total_points_v2 >= 0 && data.total_points_v2 <= 1000000)) &&
+        (!data.keys().hasAny(['quiz_points_v2']) || (data.quiz_points_v2 is number && data.quiz_points_v2 >= 0 && data.quiz_points_v2 <= 1000000)) &&
+        (!data.keys().hasAny(['activity_points_v2']) || (data.activity_points_v2 is number && data.activity_points_v2 >= 0 && data.activity_points_v2 <= 1000000)) &&
+        (!data.keys().hasAny(['quiz_attempt_count_v2']) || (data.quiz_attempt_count_v2 is number && data.quiz_attempt_count_v2 >= 0 && data.quiz_attempt_count_v2 <= 100000)) &&
+        (!data.keys().hasAny(['questions_answered_v2']) || (data.questions_answered_v2 is number && data.questions_answered_v2 >= 0 && data.questions_answered_v2 <= 1000000)) &&
+        (!data.keys().hasAny(['correct_answers_v2']) || (data.correct_answers_v2 is number && data.correct_answers_v2 >= 0 && data.correct_answers_v2 <= 1000000)) &&
+        (!data.keys().hasAny(['avg_score_percent_v2']) || (data.avg_score_percent_v2 is number && data.avg_score_percent_v2 >= 0 && data.avg_score_percent_v2 <= 100)) &&
+        (!data.keys().hasAny(['best_score_percent_v2']) || (data.best_score_percent_v2 is number && data.best_score_percent_v2 >= 0 && data.best_score_percent_v2 <= 100)) &&
+        (!data.keys().hasAny(['fair_score_v2']) || (data.fair_score_v2 is number && data.fair_score_v2 >= 0 && data.fair_score_v2 <= 100)) &&
+        (!data.keys().hasAny(['activity_score_v2']) || (data.activity_score_v2 is number && data.activity_score_v2 >= 0 && data.activity_score_v2 <= 10000000)) &&
+        (!data.keys().hasAny(['state_version_v2']) || (data.state_version_v2 is number && data.state_version_v2 >= 0 && data.state_version_v2 <= 100000000)) &&
+        (!data.keys().hasAny(['updated_at_ms']) || (data.updated_at_ms is number && data.updated_at_ms >= 0 && data.updated_at_ms <= 9999999999999)) &&
         (!data.keys().hasAny(['lastActiveAt']) || (data.lastActiveAt is string && data.lastActiveAt.size() <= 64)) &&
         data.updatedAt is timestamp;
     }
@@ -531,6 +579,18 @@ service cloud.firestore {
               'bestScorePercent',
               'fairScore',
               'activityScore',
+              'total_points_v2',
+              'quiz_points_v2',
+              'activity_points_v2',
+              'quiz_attempt_count_v2',
+              'questions_answered_v2',
+              'correct_answers_v2',
+              'avg_score_percent_v2',
+              'best_score_percent_v2',
+              'fair_score_v2',
+              'activity_score_v2',
+              'state_version_v2',
+              'updated_at_ms',
               'lastLoginAt',
               'lastActiveAt',
               'updatedAt'
@@ -590,6 +650,18 @@ service cloud.firestore {
           'bestScorePercent',
           'fairScore',
           'activityScore',
+          'total_points_v2',
+          'quiz_points_v2',
+          'activity_points_v2',
+          'quiz_attempt_count_v2',
+          'questions_answered_v2',
+          'correct_answers_v2',
+          'avg_score_percent_v2',
+          'best_score_percent_v2',
+          'fair_score_v2',
+          'activity_score_v2',
+          'state_version_v2',
+          'updated_at_ms',
           'lastActiveAt',
           'updatedAt'
         ]);

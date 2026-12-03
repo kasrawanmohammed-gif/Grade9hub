@@ -37,17 +37,14 @@ import { onAuthStateChanged } from 'firebase/auth';
 import { ApiError, apiFetch, getStoredSessionToken, isStaticBackendActive } from '../lib/api';
 import { auth } from '../lib/firebase';
 import {
-  CloudRegisteredAccount,
   createCloudAnnouncement,
   deleteCloudAnnouncement,
   deleteCloudUserAsAdmin,
-  fetchCloudRegisteredUsersAsAdmin,
   getLastCloudSyncDiagnostics,
   MAIN_ADMIN_EMAIL,
-  stableNumericId,
-  subscribeCloudRegisteredUsersAsAdmin,
   updateCloudUserAsAdmin,
 } from '../lib/cloudAccounts';
+import { useAdminStats } from '../hooks/useStats';
 import { syncAdminVaultWithStoredKey, syncSessionBoundVault } from '../lib/recoveryVault';
 import { useLanguage } from '../contexts/LanguageContext';
 import { formatMsg } from '../i18n/translations';
@@ -109,24 +106,22 @@ type MonitoringTab =
   | 'settings'
   | 'backups';
 
-function mergeRegisteredAccountsWithCloud(
-  serverUsers: AdminUserRecord[],
-  cloudUsers: CloudRegisteredAccount[]
+function mergeAdminUserLists(
+  baseUsers: AdminUserRecord[],
+  extraUsers: AdminUserRecord[]
 ): AdminUserRecord[] {
-  const merged = serverUsers.map((u) => ({ ...u }));
+  const merged = baseUsers.map((u) => ({ ...u }));
   const emailToIdx = new Map<string, number>();
-  const usedIds = new Set<number>();
 
   merged.forEach((u, idx) => {
     const norm = u.email.trim().toLowerCase();
     if (norm && !emailToIdx.has(norm)) {
       emailToIdx.set(norm, idx);
     }
-    usedIds.add(u.id);
   });
 
-  for (const c of cloudUsers) {
-    const normEmail = c.email.trim().toLowerCase();
+  for (const c of extraUsers) {
+    const normEmail = (c.email || '').trim().toLowerCase();
     if (!normEmail) continue;
     const isMain = normEmail === MAIN_ADMIN_EMAIL;
     const existingIdx = emailToIdx.get(normEmail);
@@ -146,12 +141,13 @@ function mergeRegisteredAccountsWithCloud(
 
       merged[existingIdx] = {
         ...cur,
-        cloudUid: c.uid || cur.cloudUid,
+        cloudUid: c.cloudUid || cur.cloudUid,
         accountKey: c.accountKey || cur.accountKey,
         grade: cur.grade || c.grade || '',
         bio: cur.bio || c.bio || '',
         birthday: cur.birthday || c.birthday || '',
-        avatar_url: cur.avatar_url || c.avatarUrl || '',
+        avatar_url: cur.avatar_url || c.avatar_url || '',
+        online: Boolean(cur.online || c.online),
         lastActiveAt: bestLastActive,
         lastLoginAt: bestLastLogin,
         isRestricted: isMain ? false : Boolean(cur.isRestricted || c.isRestricted),
@@ -165,49 +161,10 @@ function mergeRegisteredAccountsWithCloud(
         activityScore: Math.max(cur.activityScore || 0, c.activityScore || 0),
         totalPoints: Math.max(cur.totalPoints || 0, c.totalPoints || 0),
       };
-      continue;
+    } else {
+      emailToIdx.set(normEmail, merged.length);
+      merged.push({ ...c });
     }
-
-    let candidateId =
-      c.numericId && Number.isInteger(c.numericId) && c.numericId > 0
-        ? c.numericId
-        : stableNumericId(c.uid || c.accountKey || normEmail);
-    while (usedIds.has(candidateId)) {
-      candidateId += 1;
-    }
-    usedIds.add(candidateId);
-    emailToIdx.set(normEmail, merged.length);
-
-    merged.push({
-      id: candidateId,
-      cloudUid: c.uid,
-      accountKey: c.accountKey,
-      name: c.name || 'Grade 9 Student',
-      email: c.email,
-      role: isMain || c.role === 'teacher' ? 'teacher' : 'student',
-      isAdmin: isMain || Boolean(c.isAdmin),
-      grade: c.grade || '',
-      bio: c.bio || '',
-      birthday: c.birthday || '',
-      avatar_url: c.avatarUrl || '',
-      online: false,
-      currentSection: '',
-      lastActiveAt: c.lastActiveAt || '',
-      lastLoginAt: c.lastLoginAt || '',
-      isRestricted: !isMain && Boolean(c.isRestricted),
-      restrictionReason: c.restrictionReason || '',
-      created_at: c.createdAtIso || '',
-      quizzesCompleted: c.quizzesCompleted || 0,
-      questionsAnswered: c.questionsAnswered || 0,
-      correctAnswers: c.correctAnswers || 0,
-      avgScorePercent: c.avgScorePercent || 0,
-      bestScorePercent: c.bestScorePercent || 0,
-      fairScore: c.fairScore || 0,
-      activityScore: c.activityScore || 0,
-      totalPoints: c.totalPoints || 0,
-      aiTutorTurns: 0,
-      source: 'cloud',
-    });
   }
   return merged;
 }
@@ -227,6 +184,14 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
 }) => {
   const { language, t } = useLanguage();
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+
+  const {
+    snapshot: storeSnapshot,
+    allUsers: storeAdminUsers,
+    status: adminSyncStatus,
+    refreshAdminNow,
+  } = useAdminStats(currentUser, snapshot);
+  const effectiveSnapshot = storeSnapshot || snapshot;
 
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<SearchScopeFilter>('all');
@@ -417,31 +382,31 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   const fetchRegisteredUsers = async () => {
     setLoadingAccounts(true);
     setAccountsError(null);
-    let cloudFetchError: string | null = null;
     try {
-      const [data, cloudUsers] = await Promise.all([
+      const [data] = await Promise.all([
         apiFetch<{ users: AdminUserRecord[] }>('/api/admin/users'),
-        isStaticBackendActive()
-          ? Promise.resolve([] as CloudRegisteredAccount[])
-          : fetchCloudRegisteredUsersAsAdmin().catch((err) => {
-              cloudFetchError = err instanceof Error ? err.message : 'Failed to fetch cloud accounts.';
-              return [] as CloudRegisteredAccount[];
-            }),
+        refreshAdminNow().catch(() => null),
       ]);
       const baseList = Array.isArray(data.users) ? data.users : [];
-      setRegisteredUsers(mergeRegisteredAccountsWithCloud(baseList, cloudUsers));
-      const cloudDiag = getLastCloudSyncDiagnostics();
-      if (cloudFetchError) {
-        setAccountsError(cloudFetchError);
-      } else if (cloudDiag.hasError && cloudDiag.errors.length > 0) {
-        setAccountsError(cloudDiag.errors.join(' · '));
-      }
+      setRegisteredUsers((prev) =>
+        mergeAdminUserLists(mergeAdminUserLists(baseList, storeAdminUsers), prev)
+      );
     } catch (err) {
-      setAccountsError(err instanceof Error ? err.message : t.profile.loadAccountsError);
+      if (storeAdminUsers.length > 0) {
+        setRegisteredUsers(storeAdminUsers);
+      } else {
+        setAccountsError(err instanceof Error ? err.message : t.profile.loadAccountsError);
+      }
     } finally {
       setLoadingAccounts(false);
     }
   };
+
+  useEffect(() => {
+    if (storeAdminUsers.length > 0) {
+      setRegisteredUsers((prev) => mergeAdminUserLists(storeAdminUsers, prev));
+    }
+  }, [storeAdminUsers]);
 
   const fetchAdminAnnouncements = async () => {
     try {
@@ -464,10 +429,10 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   };
 
   useEffect(() => {
-    if (!snapshot) {
+    if (!effectiveSnapshot) {
       void onRefreshDashboard();
     }
-  }, [snapshot, onRefreshDashboard]);
+  }, [effectiveSnapshot, onRefreshDashboard]);
 
   useEffect(() => {
     if (appSettings) {
@@ -487,22 +452,6 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
       fetchAdminSettings(),
       fetchBackups(),
     ]);
-
-    const unsubAuth = onAuthStateChanged(auth, () => {
-      void fetchRegisteredUsers();
-    });
-    const unsubCloudUsers = subscribeCloudRegisteredUsersAsAdmin(
-      () => {
-        void fetchRegisteredUsers();
-      },
-      (err) => {
-        setAccountsError(err instanceof Error ? err.message : 'Cloud account sync error.');
-      }
-    );
-    return () => {
-      unsubAuth();
-      unsubCloudUsers();
-    };
   }, []);
 
   useEffect(() => {
@@ -1223,7 +1172,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   );
 
   const allStudents = useMemo<AdminStudentPerformance[]>(() => {
-    const baseStudents = snapshot?.students || [];
+    const baseStudents = effectiveSnapshot?.students || [];
     const merged: AdminStudentPerformance[] = baseStudents.map((s) => ({ ...s }));
     const idxByEmail = new Map<string, number>();
     const idxById = new Map<number, number>();
@@ -1354,7 +1303,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
         }
       )
     );
-  }, [snapshot?.students, registeredUsers]);
+  }, [effectiveSnapshot?.students, registeredUsers]);
 
   const activeStudents = useMemo(
     () => allStudents.filter((s) => Boolean(s.online)),
@@ -1366,12 +1315,12 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
       (s) => s.questionsAnswered > 0 || s.quizzesCompleted > 0 || (s.totalPoints ?? 0) > 0
     );
     if (candidates.length > 0) return candidates[0];
-    return snapshot?.topStudent || null;
-  }, [allStudents, snapshot?.topStudent]);
+    return effectiveSnapshot?.topStudent || null;
+  }, [allStudents, effectiveSnapshot?.topStudent]);
 
   const mostActiveStudent = useMemo(() => {
     const candidates = allStudents.filter((s) => s.activityScore > 0 || s.online);
-    if (candidates.length === 0) return snapshot?.mostActiveStudent || null;
+    if (candidates.length === 0) return effectiveSnapshot?.mostActiveStudent || null;
     const sorted = [...candidates].sort((a, b) =>
       compareStudentsByActivity(
         {
@@ -1401,7 +1350,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
       )
     );
     return sorted[0] || null;
-  }, [allStudents, snapshot?.mostActiveStudent]);
+  }, [allStudents, effectiveSnapshot?.mostActiveStudent]);
 
   const filteredRegisteredUsers = registeredUsers.filter((u) => {
     const q = accountQuery.trim().toLowerCase();
@@ -1733,15 +1682,20 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
         )}
       </section>
 
-      {/* Diagnostic Sync Warning Banner */}
-      {(accountsError || (snapshot?.diagnostics?.hasError && snapshot.diagnostics.errors.length > 0)) && (
+      {/* Diagnostic Sync Warning Banner (PERMISSION_DENIED is handled silently when local cache exists) */}
+      {(accountsError ||
+        (effectiveSnapshot?.diagnostics?.hasError &&
+          effectiveSnapshot.diagnostics.errors.some((e) => !e.includes('PERMISSION_DENIED')) &&
+          !adminSyncStatus.hasLocalData)) && (
         <div className="rounded-xl border border-[#DC2626]/35 bg-[#FEF2F2] px-4 py-3 flex items-start gap-2.5 text-xs sm:text-sm text-[#991B1B]">
           <AlertTriangle className="w-4 h-4 text-[#DC2626] shrink-0 mt-0.5" />
           <div>
             <p className="font-semibold">{t.admin.syncErrorNotice}</p>
             <p className="mt-0.5 break-words">
               {[
-                ...(snapshot?.diagnostics?.errors || []),
+                ...(effectiveSnapshot?.diagnostics?.errors || []).filter(
+                  (e) => !e.includes('PERMISSION_DENIED')
+                ),
                 ...(accountsError ? [accountsError] : []),
               ]
                 .filter(Boolean)

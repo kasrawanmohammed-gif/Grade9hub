@@ -10,7 +10,9 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocFromServer,
   getDocs,
+  getDocsFromServer,
   onSnapshot,
   query,
   serverTimestamp,
@@ -59,6 +61,47 @@ export function getLastCloudSyncDiagnostics(): {
   };
 }
 
+export function isPermissionDeniedError(err: unknown): boolean {
+  if (!err) return false;
+  const code = typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code || '') : '';
+  const msg = err instanceof Error ? err.message : String(err || '');
+  const lowerCode = code.toLowerCase();
+  const lowerMsg = msg.toLowerCase();
+  return (
+    lowerCode.includes('permission-denied') ||
+    lowerCode.includes('permission_denied') ||
+    lowerMsg.includes('permission-denied') ||
+    lowerMsg.includes('permission_denied') ||
+    lowerMsg.includes('missing or insufficient permissions')
+  );
+}
+
+function logStructuredFirestoreError(
+  scope: string,
+  err: unknown,
+  operationType: OperationType,
+  path: string
+): void {
+  const errMessage = err instanceof Error ? err.message : String(err || 'Unknown error');
+  const errCode =
+    err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code || '') : '';
+  const info = {
+    scope,
+    error: errMessage,
+    code: errCode || (isPermissionDeniedError(err) ? 'permission-denied' : 'unknown'),
+    operationType,
+    path,
+    userUid: auth.currentUser?.uid || null,
+    emailVerified: Boolean(auth.currentUser?.emailVerified),
+  };
+  cloudSyncErrors.set(scope, isPermissionDeniedError(err) ? `PERMISSION_DENIED (${path})` : errMessage);
+  if (isPermissionDeniedError(err)) {
+    console.warn(`[Grade9Hub Cloud:${scope}] PERMISSION_DENIED — serving cached/local data safely`, info);
+  } else {
+    console.warn(`[Grade9Hub Cloud:${scope}] Transient sync error — will retry`, info);
+  }
+}
+
 export interface CloudUserProfile {
   uid: string;
   name: string;
@@ -81,6 +124,18 @@ export interface CloudUserProfile {
   bestScorePercent: number;
   fairScore: number;
   activityScore: number;
+  total_points_v2?: number;
+  quiz_points_v2?: number;
+  activity_points_v2?: number;
+  quiz_attempt_count_v2?: number;
+  questions_answered_v2?: number;
+  correct_answers_v2?: number;
+  avg_score_percent_v2?: number;
+  best_score_percent_v2?: number;
+  fair_score_v2?: number;
+  activity_score_v2?: number;
+  state_version_v2?: number;
+  updated_at_ms?: number;
   isRestricted?: boolean;
   restrictionReason?: string;
   lastLoginAt?: string;
@@ -151,6 +206,18 @@ export interface CloudRegisteredAccount {
   bestScorePercent: number;
   fairScore: number;
   activityScore: number;
+  total_points_v2?: number;
+  quiz_points_v2?: number;
+  activity_points_v2?: number;
+  quiz_attempt_count_v2?: number;
+  questions_answered_v2?: number;
+  correct_answers_v2?: number;
+  avg_score_percent_v2?: number;
+  best_score_percent_v2?: number;
+  fair_score_v2?: number;
+  activity_score_v2?: number;
+  state_version_v2?: number;
+  updated_at_ms?: number;
   lastLoginAt: string;
   lastActiveAt: string;
   createdAtIso: string;
@@ -195,16 +262,63 @@ export function stableNumericId(seed: string): number {
   return (Math.abs(hash) % 900000000) + 100000;
 }
 
+export function parseTimestampMs(raw: unknown): number {
+  if (raw == null) return 0;
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    if (raw <= 0) return 0;
+    return raw < 1e12 ? Math.round(raw * 1000) : Math.round(raw);
+  }
+  if (raw instanceof Date) {
+    const ms = raw.getTime();
+    return Number.isFinite(ms) ? ms : 0;
+  }
+  if (typeof raw === 'object') {
+    if ('toMillis' in raw && typeof (raw as { toMillis: () => number }).toMillis === 'function') {
+      try {
+        const ms = (raw as { toMillis: () => number }).toMillis();
+        return Number.isFinite(ms) ? ms : 0;
+      } catch {
+        return 0;
+      }
+    }
+    if ('toDate' in raw && typeof (raw as { toDate: () => Date }).toDate === 'function') {
+      try {
+        const ms = (raw as { toDate: () => Date }).toDate().getTime();
+        return Number.isFinite(ms) ? ms : 0;
+      } catch {
+        return 0;
+      }
+    }
+    if ('seconds' in raw && typeof (raw as { seconds: unknown }).seconds === 'number') {
+      const sec = Number((raw as { seconds: number }).seconds);
+      const ns = 'nanoseconds' in raw ? Number((raw as { nanoseconds?: unknown }).nanoseconds || 0) : 0;
+      return Math.round(sec * 1000 + ns / 1e6);
+    }
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return 0;
+    // Normalize SQLite datetime ("YYYY-MM-DD HH:MM:SS") for older iOS Safari Date.parse compatibility
+    const normalized =
+      /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.test(trimmed) && !trimmed.includes('T')
+        ? `${trimmed.replace(' ', 'T')}Z`
+        : trimmed;
+    const ms = Date.parse(normalized);
+    return Number.isFinite(ms) ? ms : 0;
+  }
+  return 0;
+}
+
 function toIsoFromTimestampOrString(raw: unknown): string {
-  if (typeof raw === 'string') return raw;
-  if (raw && typeof raw === 'object' && 'toDate' in raw && typeof (raw as { toDate: () => Date }).toDate === 'function') {
+  const ms = parseTimestampMs(raw);
+  if (ms > 0) {
     try {
-      return (raw as { toDate: () => Date }).toDate().toISOString();
+      return new Date(ms).toISOString();
     } catch {
       return '';
     }
   }
-  return '';
+  return typeof raw === 'string' ? raw : '';
 }
 
 export async function sha256AccountKey(email: string): Promise<string> {
@@ -375,28 +489,61 @@ export async function syncAdminRegistryEntry(
   }
 }
 
-export async function pullCloudUserProfile(uid: string): Promise<{
-  profile: CloudUserProfile | null;
-  attempts: CloudQuizAttemptInput[];
-}> {
+export interface CloudFetchResult<T> {
+  ok: boolean;
+  data: T;
+  fromServer: boolean;
+  permissionDenied: boolean;
+  error?: string;
+}
+
+export async function fetchUserStatsFromServer(
+  uid: string
+): Promise<CloudFetchResult<{ profile: CloudUserProfile | null; attempts: CloudQuizAttemptInput[] }>> {
   if (!VALID_ID_REGEX.test(uid)) {
-    return { profile: null, attempts: [] };
+    return { ok: false, data: { profile: null, attempts: [] }, fromServer: false, permissionDenied: false };
   }
   if (auth.currentUser && auth.currentUser.uid === uid && !isTrustedCloudAuthUser(auth.currentUser)) {
-    return { profile: null, attempts: [] };
+    return { ok: false, data: { profile: null, attempts: [] }, fromServer: false, permissionDenied: false };
   }
+
   const userPath = `users/${uid}`;
+  const userRef = doc(db, 'users', uid);
   let profile: CloudUserProfile | null = null;
   let rawUserDocData: Record<string, unknown> | null = null;
+  let fromServer = true;
+  let permissionDenied = false;
+  let lastError: string | undefined;
+
   try {
-    const snap = await getDoc(doc(db, 'users', uid));
+    const snap = await getDocFromServer(userRef);
     if (snap.exists()) {
       rawUserDocData = snap.data() as Record<string, unknown>;
-      clearCloudError('users_profile');
     }
+    clearCloudError('users_profile');
   } catch (err) {
-    recordCloudError('users_profile', err);
-    handleFirestoreError(err, OperationType.GET, userPath);
+    fromServer = false;
+    permissionDenied = isPermissionDeniedError(err);
+    lastError = err instanceof Error ? err.message : String(err);
+    logStructuredFirestoreError('users_profile', err, OperationType.GET, userPath);
+    if (permissionDenied) {
+      return {
+        ok: false,
+        data: { profile: null, attempts: [] },
+        fromServer: false,
+        permissionDenied: true,
+        error: lastError,
+      };
+    }
+    // Fallback to SDK local cache only when offline/transient network issue
+    try {
+      const cachedSnap = await getDoc(userRef);
+      if (cachedSnap.exists()) {
+        rawUserDocData = cachedSnap.data() as Record<string, unknown>;
+      }
+    } catch {
+      // ignore cached fallback miss
+    }
   }
 
   const attempts: CloudQuizAttemptInput[] = [];
@@ -407,7 +554,7 @@ export async function pullCloudUserProfile(uid: string): Promise<{
         collection(db, 'users', uid, 'quiz_attempts'),
         where('userId', '==', uid)
       );
-      const snaps = await getDocs(q);
+      const snaps = fromServer ? await getDocsFromServer(q) : await getDocs(q);
       snaps.forEach((docSnap) => {
         const d = docSnap.data();
         const mode =
@@ -423,8 +570,10 @@ export async function pullCloudUserProfile(uid: string): Promise<{
         });
       });
     } catch (err) {
-      recordCloudError('quiz_attempts', err);
-      handleFirestoreError(err, OperationType.LIST, attemptsPath);
+      if (isPermissionDeniedError(err)) {
+        permissionDenied = true;
+      }
+      logStructuredFirestoreError('quiz_attempts', err, OperationType.LIST, attemptsPath);
     }
 
     const d = rawUserDocData;
@@ -437,14 +586,31 @@ export async function pullCloudUserProfile(uid: string): Promise<{
     const attemptBest =
       attempts.length > 0 ? Math.max(...attempts.map((a) => a.scorePercent)) : 0;
 
-    const totalPoints = clampNonNegInt(d.totalPoints, 1000000);
-    const quizPoints =
-      d.quizPoints !== undefined ? clampNonNegInt(d.quizPoints, 1000000) : totalPoints;
-    const activityPoints = clampNonNegInt(d.activityPoints, 1000000);
-    const quizzesCompleted = Math.max(clampNonNegInt(d.quizzesCompleted, 100000), attempts.length);
-    const correctAnswers = Math.max(clampNonNegInt(d.correctAnswers, 1000000), attemptCorrectSum);
+    const totalPoints = Math.max(
+      clampNonNegInt(d.totalPoints, 1000000),
+      clampNonNegInt(d.total_points_v2, 1000000)
+    );
+    const activityPoints = Math.max(
+      clampNonNegInt(d.activityPoints, 1000000),
+      clampNonNegInt(d.activity_points_v2, 1000000)
+    );
+    const quizPoints = Math.max(
+      d.quizPoints !== undefined ? clampNonNegInt(d.quizPoints, 1000000) : totalPoints,
+      clampNonNegInt(d.quiz_points_v2, 1000000)
+    );
+    const quizzesCompleted = Math.max(
+      clampNonNegInt(d.quizzesCompleted, 100000),
+      clampNonNegInt(d.quiz_attempt_count_v2, 100000),
+      attempts.length
+    );
+    const correctAnswers = Math.max(
+      clampNonNegInt(d.correctAnswers, 1000000),
+      clampNonNegInt(d.correct_answers_v2, 1000000),
+      attemptCorrectSum
+    );
     const questionsAnswered = Math.max(
       clampNonNegInt(d.questionsAnswered, 1000000),
+      clampNonNegInt(d.questions_answered_v2, 1000000),
       attemptQuestionsSum,
       correctAnswers
     );
@@ -452,11 +618,45 @@ export async function pullCloudUserProfile(uid: string): Promise<{
       correctAnswers,
       questionsAnswered,
       quizzesCompleted,
-      avgScorePercent: d.avgScorePercent !== undefined ? clampPercent(d.avgScorePercent) : attemptAvg,
+      avgScorePercent:
+        d.avg_score_percent_v2 !== undefined
+          ? clampPercent(d.avg_score_percent_v2)
+          : d.avgScorePercent !== undefined
+          ? clampPercent(d.avgScorePercent)
+          : attemptAvg,
       bestScorePercent:
-        d.bestScorePercent !== undefined ? clampPercent(d.bestScorePercent) : attemptBest,
+        d.best_score_percent_v2 !== undefined
+          ? Math.max(clampPercent(d.best_score_percent_v2), clampPercent(d.bestScorePercent))
+          : d.bestScorePercent !== undefined
+          ? clampPercent(d.bestScorePercent)
+          : attemptBest,
       activityPoints,
     });
+
+    const resolvedTotal = Math.max(totalPoints, quizPoints + activityPoints);
+    const resolvedFair =
+      d.fair_score_v2 !== undefined || d.fairScore !== undefined
+        ? Math.max(clampPercent(d.fair_score_v2), clampPercent(d.fairScore), computed.fairScore)
+        : computed.fairScore;
+    const resolvedActScore =
+      d.activity_score_v2 !== undefined || d.activityScore !== undefined
+        ? Math.max(
+            clampNonNegInt(d.activity_score_v2, 10000000),
+            clampNonNegInt(d.activityScore, 10000000),
+            computed.activityScore
+          )
+        : computed.activityScore;
+    const updatedAtMs = Math.max(
+      Number(d.updated_at_ms || 0),
+      parseTimestampMs(d.updatedAt),
+      parseTimestampMs(d.lastActiveAt),
+      Date.now()
+    );
+    const stateVersionV2 = Math.max(
+      clampNonNegInt(d.state_version_v2, 100000000),
+      resolvedTotal + computed.quizzesCompleted + computed.questionsAnswered,
+      1
+    );
 
     profile = {
       uid: String(d.uid || uid),
@@ -470,7 +670,7 @@ export async function pullCloudUserProfile(uid: string): Promise<{
       avatarUrl: sanitizeAvatarForFirestore(d.avatarUrl),
       notificationsEnabled: d.notificationsEnabled !== false,
       notifPromptStatus: sanitizeNotifStatus(d.notifPromptStatus),
-      totalPoints: Math.max(totalPoints, quizPoints + activityPoints),
+      totalPoints: resolvedTotal,
       quizPoints,
       activityPoints,
       quizzesCompleted: computed.quizzesCompleted,
@@ -478,19 +678,42 @@ export async function pullCloudUserProfile(uid: string): Promise<{
       questionsAnswered: computed.questionsAnswered,
       avgScorePercent: computed.avgScorePercent,
       bestScorePercent: computed.bestScorePercent,
-      fairScore: d.fairScore !== undefined ? clampPercent(d.fairScore) : computed.fairScore,
-      activityScore:
-        d.activityScore !== undefined
-          ? clampNonNegInt(d.activityScore, 10000000)
-          : computed.activityScore,
+      fairScore: resolvedFair,
+      activityScore: resolvedActScore,
+      total_points_v2: resolvedTotal,
+      quiz_points_v2: quizPoints,
+      activity_points_v2: activityPoints,
+      quiz_attempt_count_v2: computed.quizzesCompleted,
+      questions_answered_v2: computed.questionsAnswered,
+      correct_answers_v2: computed.correctAnswers,
+      avg_score_percent_v2: computed.avgScorePercent,
+      best_score_percent_v2: computed.bestScorePercent,
+      fair_score_v2: resolvedFair,
+      activity_score_v2: resolvedActScore,
+      state_version_v2: stateVersionV2,
+      updated_at_ms: updatedAtMs,
       isRestricted: Boolean(d.isRestricted),
       restrictionReason: clampStr(d.restrictionReason || '', 300),
       lastLoginAt: clampStr(d.lastLoginAt || '', 64),
-      lastActiveAt: clampStr(d.lastActiveAt || '', 64),
+      lastActiveAt: clampStr(d.lastActiveAt || '', 64) || toIsoFromTimestampOrString(d.updatedAt),
     };
   }
 
-  return { profile, attempts };
+  return {
+    ok: Boolean(profile) || fromServer,
+    data: { profile, attempts },
+    fromServer,
+    permissionDenied,
+    error: lastError,
+  };
+}
+
+export async function pullCloudUserProfile(uid: string): Promise<{
+  profile: CloudUserProfile | null;
+  attempts: CloudQuizAttemptInput[];
+}> {
+  const res = await fetchUserStatsFromServer(uid);
+  return res.data;
 }
 
 export async function syncCloudPeerPresence(
@@ -567,26 +790,25 @@ export async function syncCloudPeerPresence(
   }
 }
 
-export async function pullAllPeerPresence(): Promise<CloudPeerPresence[]> {
+export async function fetchAllPeerPresenceFromServer(): Promise<
+  CloudFetchResult<CloudPeerPresence[]>
+> {
   await auth.authStateReady().catch(() => {});
   const fbUser = auth.currentUser;
   if (!isTrustedCloudAuthUser(fbUser)) {
-    return [];
+    return { ok: false, data: [], fromServer: false, permissionDenied: false };
   }
-  try {
-    const q = query(
-      collection(db, 'peer_presence'),
-      where('role', 'in', ['student', 'teacher'])
-    );
-    const snaps = await getDocs(q);
+  const mapSnaps = (snaps: { forEach: (cb: (docSnap: { id: string; data: () => Record<string, unknown> }) => void) => void }) => {
     const now = Date.now();
     const list: CloudPeerPresence[] = [];
     snaps.forEach((docSnap) => {
       const d = docSnap.data();
-      const updatedIso =
-        toIsoFromTimestampOrString(d.updatedAt) || clampStr(d.lastActiveAtIso || '', 64);
-      const updatedMs = updatedIso ? Date.parse(updatedIso) : 0;
-      const isFresh = Number.isFinite(updatedMs) && updatedMs > 0 && now - updatedMs <= PEER_ONLINE_TTL_MS;
+      const updatedMs = Math.max(
+        parseTimestampMs(d.updatedAt),
+        parseTimestampMs(d.lastActiveAtIso)
+      );
+      const updatedIso = updatedMs > 0 ? new Date(updatedMs).toISOString() : clampStr(d.lastActiveAtIso || '', 64);
+      const isFresh = updatedMs > 0 && now - updatedMs <= PEER_ONLINE_TTL_MS;
       const uid = clampStr(d.uid || docSnap.id, 128);
       if (!uid) return;
       list.push({
@@ -605,10 +827,32 @@ export async function pullAllPeerPresence(): Promise<CloudPeerPresence[]> {
       });
     });
     return list;
+  };
+
+  try {
+    const q = query(
+      collection(db, 'peer_presence'),
+      where('role', 'in', ['student', 'teacher'])
+    );
+    const snaps = await getDocsFromServer(q);
+    clearCloudError('peer_presence');
+    return { ok: true, data: mapSnaps(snaps), fromServer: true, permissionDenied: false };
   } catch (err) {
-    recordCloudError('peer_presence', err);
-    return [];
+    const denied = isPermissionDeniedError(err);
+    logStructuredFirestoreError('peer_presence', err, OperationType.LIST, 'peer_presence');
+    return {
+      ok: false,
+      data: [],
+      fromServer: false,
+      permissionDenied: denied,
+      error: err instanceof Error ? err.message : String(err),
+    };
   }
+}
+
+export async function pullAllPeerPresence(): Promise<CloudPeerPresence[]> {
+  const res = await fetchAllPeerPresenceFromServer();
+  return res.data;
 }
 
 export function subscribeAllPeerPresence(
@@ -617,8 +861,14 @@ export function subscribeAllPeerPresence(
 ): () => void {
   let disposed = false;
   let unsubSnap: (() => void) | null = null;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let retryAttempt = 0;
 
   const stopSnap = () => {
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
     if (unsubSnap) {
       try {
         unsubSnap();
@@ -627,6 +877,16 @@ export function subscribeAllPeerPresence(
       }
       unsubSnap = null;
     }
+  };
+
+  const scheduleReconnect = () => {
+    if (disposed || retryTimer) return;
+    const delayMs = Math.min(30_000, 2_000 * Math.pow(2, retryAttempt));
+    retryAttempt = Math.min(retryAttempt + 1, 4);
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      if (!disposed) void attach();
+    }, delayMs);
   };
 
   const attach = async () => {
@@ -644,16 +904,19 @@ export function subscribeAllPeerPresence(
         q,
         (snaps) => {
           if (disposed) return;
+          retryAttempt = 0;
           clearCloudError('peer_presence');
           const now = Date.now();
           const list: CloudPeerPresence[] = [];
           snaps.forEach((docSnap) => {
             const d = docSnap.data();
+            const updatedMs = Math.max(
+              parseTimestampMs(d.updatedAt),
+              parseTimestampMs(d.lastActiveAtIso)
+            );
             const updatedIso =
-              toIsoFromTimestampOrString(d.updatedAt) || clampStr(d.lastActiveAtIso || '', 64);
-            const updatedMs = updatedIso ? Date.parse(updatedIso) : 0;
-            const isFresh =
-              Number.isFinite(updatedMs) && updatedMs > 0 && now - updatedMs <= PEER_ONLINE_TTL_MS;
+              updatedMs > 0 ? new Date(updatedMs).toISOString() : clampStr(d.lastActiveAtIso || '', 64);
+            const isFresh = updatedMs > 0 && now - updatedMs <= PEER_ONLINE_TTL_MS;
             const uid = clampStr(d.uid || docSnap.id, 128);
             if (!uid) return;
             list.push({
@@ -675,18 +938,25 @@ export function subscribeAllPeerPresence(
           onChange(list);
         },
         (err) => {
-          recordCloudError('peer_presence_live', err);
+          logStructuredFirestoreError('peer_presence_live', err, OperationType.LIST, 'peer_presence');
           onError?.(err);
+          if (!isPermissionDeniedError(err)) {
+            scheduleReconnect();
+          }
         }
       );
     } catch (err) {
-      recordCloudError('peer_presence_live', err);
+      logStructuredFirestoreError('peer_presence_live', err, OperationType.LIST, 'peer_presence');
       onError?.(err);
+      if (!isPermissionDeniedError(err)) {
+        scheduleReconnect();
+      }
     }
   };
 
   void attach();
   const unsubAuth = onAuthStateChanged(auth, () => {
+    retryAttempt = 0;
     void attach();
   });
 
@@ -708,21 +978,29 @@ export interface CloudSyncStatsInput {
   bestScorePercent?: number;
   fairScore?: number;
   activityScore?: number;
+  state_version_v2?: number;
+  updated_at_ms?: number;
 }
 
 export async function syncCurrentUserToFirestore(
   appUser: User,
   stats?: CloudSyncStatsInput
-): Promise<void> {
+): Promise<{ ok: boolean; permissionDenied: boolean; error?: string }> {
   await auth.authStateReady().catch(() => {});
   const fbUser = auth.currentUser;
-  if (!isTrustedCloudAuthUser(fbUser) || !fbUser.email) return;
-  if (fbUser.email.trim().toLowerCase() !== appUser.email.trim().toLowerCase()) return;
-  if (!VALID_ID_REGEX.test(fbUser.uid)) return;
+  if (!isTrustedCloudAuthUser(fbUser) || !fbUser.email) {
+    return { ok: false, permissionDenied: false, error: 'Not signed in to verified cloud auth' };
+  }
+  if (fbUser.email.trim().toLowerCase() !== appUser.email.trim().toLowerCase()) {
+    return { ok: false, permissionDenied: false, error: 'Email mismatch' };
+  }
+  if (!VALID_ID_REGEX.test(fbUser.uid)) {
+    return { ok: false, permissionDenied: false, error: 'Invalid UID' };
+  }
 
   const isMainAdmin = fbUser.email.trim().toLowerCase() === MAIN_ADMIN_EMAIL;
   if (isMainAdmin) {
-    await ensureMainAdminRegistryDoc();
+    await ensureMainAdminRegistryDoc().catch(() => {});
   }
 
   const safeName = clampStr(appUser.name || fbUser.displayName || 'Grade 9 User', 120);
@@ -733,7 +1011,8 @@ export async function syncCurrentUserToFirestore(
   const safeAvatar = sanitizeAvatarForFirestore(appUser.avatar_url);
   const safeNotifEnabled = appUser.notifications_enabled !== false;
   const safeNotifPrompt = sanitizeNotifStatus(appUser.notif_prompt_status);
-  const nowIso = new Date().toISOString();
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
 
   const userPath = `users/${fbUser.uid}`;
   const userRef = doc(db, 'users', fbUser.uid);
@@ -746,30 +1025,64 @@ export async function syncCurrentUserToFirestore(
   let existingAnswered = 0;
   let existingAvg = 0;
   let existingBest = 0;
+  let existingStateVersion = 0;
+  let existingUpdatedAtMs = 0;
   let docExists = false;
 
   try {
-    const snap = await getDoc(userRef);
+    let snap;
+    try {
+      snap = await getDocFromServer(userRef);
+    } catch (serverErr) {
+      if (isPermissionDeniedError(serverErr)) throw serverErr;
+      snap = await getDoc(userRef);
+    }
     if (snap.exists()) {
       docExists = true;
       const d = snap.data();
-      existingPoints = clampNonNegInt(d.totalPoints, 1000000);
-      existingQuizPoints = clampNonNegInt(d.quizPoints, 1000000);
-      existingActivityPoints = clampNonNegInt(d.activityPoints, 1000000);
-      existingQuizzes = clampNonNegInt(d.quizzesCompleted, 100000);
-      existingCorrect = clampNonNegInt(d.correctAnswers, 1000000);
-      existingAnswered = Math.max(clampNonNegInt(d.questionsAnswered, 1000000), existingCorrect);
-      existingAvg = clampPercent(d.avgScorePercent);
-      existingBest = clampPercent(d.bestScorePercent);
+      existingPoints = Math.max(
+        clampNonNegInt(d.totalPoints, 1000000),
+        clampNonNegInt(d.total_points_v2, 1000000)
+      );
+      existingQuizPoints = Math.max(
+        clampNonNegInt(d.quizPoints, 1000000),
+        clampNonNegInt(d.quiz_points_v2, 1000000)
+      );
+      existingActivityPoints = Math.max(
+        clampNonNegInt(d.activityPoints, 1000000),
+        clampNonNegInt(d.activity_points_v2, 1000000)
+      );
+      existingQuizzes = Math.max(
+        clampNonNegInt(d.quizzesCompleted, 100000),
+        clampNonNegInt(d.quiz_attempt_count_v2, 100000)
+      );
+      existingCorrect = Math.max(
+        clampNonNegInt(d.correctAnswers, 1000000),
+        clampNonNegInt(d.correct_answers_v2, 1000000)
+      );
+      existingAnswered = Math.max(
+        clampNonNegInt(d.questionsAnswered, 1000000),
+        clampNonNegInt(d.questions_answered_v2, 1000000),
+        existingCorrect
+      );
+      existingAvg = clampPercent(d.avg_score_percent_v2 ?? d.avgScorePercent);
+      existingBest = Math.max(clampPercent(d.best_score_percent_v2), clampPercent(d.bestScorePercent));
+      existingStateVersion = clampNonNegInt(d.state_version_v2, 100000000);
+      existingUpdatedAtMs = Math.max(Number(d.updated_at_ms || 0), parseTimestampMs(d.updatedAt));
     } else if (!isMainAdmin) {
       const revoked = await isCurrentUserCloudRevoked(fbUser.email, fbUser.uid).catch(() => false);
       if (revoked) {
-        return;
+        return { ok: false, permissionDenied: false, error: 'Account revoked' };
       }
     }
   } catch (err) {
-    recordCloudError('sync_user_read', err);
-    handleFirestoreError(err, OperationType.GET, userPath);
+    const denied = isPermissionDeniedError(err);
+    logStructuredFirestoreError('sync_user_read', err, OperationType.GET, userPath);
+    return {
+      ok: false,
+      permissionDenied: denied,
+      error: err instanceof Error ? err.message : String(err),
+    };
   }
 
   const incomingPoints = clampNonNegInt(stats?.totalPoints, 1000000);
@@ -778,6 +1091,8 @@ export async function syncCurrentUserToFirestore(
   const incomingQuizzes = clampNonNegInt(stats?.quizzesCompleted, 100000);
   const incomingCorrect = clampNonNegInt(stats?.correctAnswers, 1000000);
   const incomingAnswered = Math.max(clampNonNegInt(stats?.questionsAnswered, 1000000), incomingCorrect);
+  const incomingVersion = clampNonNegInt(stats?.state_version_v2, 100000000);
+  const incomingUpdatedAtMs = Number(stats?.updated_at_ms || 0);
 
   const nextActPts = Math.max(existingActivityPoints, incomingActPts);
   let nextQuizPts = Math.max(existingQuizPoints, incomingQuizPts);
@@ -792,7 +1107,11 @@ export async function syncCurrentUserToFirestore(
   const hasFresherLocalStats =
     incomingQuizzes > existingQuizzes ||
     incomingAnswered > existingAnswered ||
-    (incomingQuizzes === existingQuizzes && incomingAnswered === existingAnswered && stats?.avgScorePercent !== undefined);
+    incomingVersion > existingStateVersion ||
+    (incomingQuizzes === existingQuizzes &&
+      incomingAnswered === existingAnswered &&
+      incomingUpdatedAtMs >= existingUpdatedAtMs &&
+      stats?.avgScorePercent !== undefined);
   const resolvedAvg =
     hasFresherLocalStats && stats?.avgScorePercent !== undefined
       ? clampPercent(stats.avgScorePercent)
@@ -807,6 +1126,14 @@ export async function syncCurrentUserToFirestore(
     bestScorePercent: resolvedBest,
     activityPoints: nextActPts,
   });
+
+  const nextStateVersion = Math.max(
+    existingStateVersion,
+    incomingVersion,
+    nextPoints + fairMetrics.quizzesCompleted + fairMetrics.questionsAnswered,
+    1
+  );
+  const nextUpdatedAtMs = Math.max(nowMs, existingUpdatedAtMs, incomingUpdatedAtMs);
 
   try {
     const sharedUserMetrics = {
@@ -827,6 +1154,18 @@ export async function syncCurrentUserToFirestore(
       bestScorePercent: fairMetrics.bestScorePercent,
       fairScore: fairMetrics.fairScore,
       activityScore: fairMetrics.activityScore,
+      total_points_v2: nextPoints,
+      quiz_points_v2: nextQuizPts,
+      activity_points_v2: nextActPts,
+      quiz_attempt_count_v2: fairMetrics.quizzesCompleted,
+      questions_answered_v2: fairMetrics.questionsAnswered,
+      correct_answers_v2: fairMetrics.correctAnswers,
+      avg_score_percent_v2: fairMetrics.avgScorePercent,
+      best_score_percent_v2: fairMetrics.bestScorePercent,
+      fair_score_v2: fairMetrics.fairScore,
+      activity_score_v2: fairMetrics.activityScore,
+      state_version_v2: nextStateVersion,
+      updated_at_ms: nextUpdatedAtMs,
       lastLoginAt: clampStr(appUser.lastLoginAt || nowIso, 64),
       lastActiveAt: nowIso,
       updatedAt: serverTimestamp(),
@@ -848,8 +1187,18 @@ export async function syncCurrentUserToFirestore(
     }
     clearCloudError('sync_user_write');
   } catch (err) {
-    recordCloudError('sync_user_write', err);
-    handleFirestoreError(err, docExists ? OperationType.UPDATE : OperationType.CREATE, userPath);
+    const denied = isPermissionDeniedError(err);
+    logStructuredFirestoreError(
+      'sync_user_write',
+      err,
+      docExists ? OperationType.UPDATE : OperationType.CREATE,
+      userPath
+    );
+    return {
+      ok: false,
+      permissionDenied: denied,
+      error: err instanceof Error ? err.message : String(err),
+    };
   }
 
   const isStudentAccount =
@@ -876,6 +1225,18 @@ export async function syncCurrentUserToFirestore(
         bestScorePercent: fairMetrics.bestScorePercent,
         fairScore: fairMetrics.fairScore,
         activityScore: fairMetrics.activityScore,
+        total_points_v2: nextPoints,
+        quiz_points_v2: nextQuizPts,
+        activity_points_v2: nextActPts,
+        quiz_attempt_count_v2: fairMetrics.quizzesCompleted,
+        questions_answered_v2: fairMetrics.questionsAnswered,
+        correct_answers_v2: fairMetrics.correctAnswers,
+        avg_score_percent_v2: fairMetrics.avgScorePercent,
+        best_score_percent_v2: fairMetrics.bestScorePercent,
+        fair_score_v2: fairMetrics.fairScore,
+        activity_score_v2: fairMetrics.activityScore,
+        state_version_v2: nextStateVersion,
+        updated_at_ms: nextUpdatedAtMs,
         lastActiveAt: nowIso,
         updatedAt: serverTimestamp(),
       };
@@ -890,26 +1251,35 @@ export async function syncCurrentUserToFirestore(
       }
       clearCloudError('sync_leaderboard_write');
     } catch (err) {
-      recordCloudError('sync_leaderboard_write', err);
-      handleFirestoreError(err, OperationType.WRITE, lbPath);
+      const denied = isPermissionDeniedError(err);
+      logStructuredFirestoreError('sync_leaderboard_write', err, OperationType.WRITE, lbPath);
+      return {
+        ok: false,
+        permissionDenied: denied,
+        error: err instanceof Error ? err.message : String(err),
+      };
     }
   }
 
   await syncCloudPeerPresence(appUser, true, 'home').catch((err) => {
     recordCloudError('peer_presence_write', err);
   });
+  return { ok: true, permissionDenied: false };
 }
 
 export async function recordQuizAttemptToCloud(
   attempt: CloudQuizAttemptInput,
   updatedStats?: CloudSyncStatsInput,
   appUser?: User | null
-): Promise<void> {
+): Promise<{ ok: boolean; permissionDenied: boolean }> {
   const fbUser = auth.currentUser;
-  if (!isTrustedCloudAuthUser(fbUser) || !fbUser.email || !VALID_ID_REGEX.test(fbUser.uid)) return;
+  if (!isTrustedCloudAuthUser(fbUser) || !fbUser.email || !VALID_ID_REGEX.test(fbUser.uid)) {
+    return { ok: false, permissionDenied: false };
+  }
 
   const attemptId = `qa_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
   const path = `users/${fbUser.uid}/quiz_attempts/${attemptId}`;
+  let denied = false;
   try {
     await setDoc(doc(db, 'users', fbUser.uid, 'quiz_attempts', attemptId), {
       userId: fbUser.uid,
@@ -925,13 +1295,15 @@ export async function recordQuizAttemptToCloud(
       createdAt: serverTimestamp(),
     });
   } catch (err) {
-    recordCloudError('quiz_attempt_write', err);
-    handleFirestoreError(err, OperationType.CREATE, path);
+    denied = isPermissionDeniedError(err);
+    logStructuredFirestoreError('quiz_attempt_write', err, OperationType.CREATE, path);
   }
 
   if (appUser) {
-    await syncCurrentUserToFirestore(appUser, updatedStats);
+    const syncRes = await syncCurrentUserToFirestore(appUser, updatedStats);
+    return { ok: syncRes.ok, permissionDenied: denied || syncRes.permissionDenied };
   }
+  return { ok: !denied, permissionDenied: denied };
 }
 
 export async function pullAllSchoolAccountsAsAdmin(): Promise<SchoolAccountMirrorRow[]> {
@@ -981,21 +1353,67 @@ function mapUserDocToCloudRegisteredAccount(
   const email = clampStr(d.email, 180).toLowerCase();
   if (!email) return null;
   const isMain = email === MAIN_ADMIN_EMAIL;
-  const totalPoints = clampNonNegInt(d.totalPoints, 1000000);
-  const quizPoints =
-    d.quizPoints !== undefined ? clampNonNegInt(d.quizPoints, 1000000) : totalPoints;
-  const activityPoints = clampNonNegInt(d.activityPoints, 1000000);
-  const quizzesCompleted = clampNonNegInt(d.quizzesCompleted, 100000);
-  const correctAnswers = clampNonNegInt(d.correctAnswers, 1000000);
-  const questionsAnswered = Math.max(clampNonNegInt(d.questionsAnswered, 1000000), correctAnswers);
+  const totalPoints = Math.max(
+    clampNonNegInt(d.totalPoints, 1000000),
+    clampNonNegInt(d.total_points_v2, 1000000)
+  );
+  const activityPoints = Math.max(
+    clampNonNegInt(d.activityPoints, 1000000),
+    clampNonNegInt(d.activity_points_v2, 1000000)
+  );
+  const quizPoints = Math.max(
+    d.quizPoints !== undefined ? clampNonNegInt(d.quizPoints, 1000000) : totalPoints,
+    clampNonNegInt(d.quiz_points_v2, 1000000)
+  );
+  const quizzesCompleted = Math.max(
+    clampNonNegInt(d.quizzesCompleted, 100000),
+    clampNonNegInt(d.quiz_attempt_count_v2, 100000)
+  );
+  const correctAnswers = Math.max(
+    clampNonNegInt(d.correctAnswers, 1000000),
+    clampNonNegInt(d.correct_answers_v2, 1000000)
+  );
+  const questionsAnswered = Math.max(
+    clampNonNegInt(d.questionsAnswered, 1000000),
+    clampNonNegInt(d.questions_answered_v2, 1000000),
+    correctAnswers
+  );
   const computed = computeStudentFairMetrics({
     correctAnswers,
     questionsAnswered,
     quizzesCompleted,
-    avgScorePercent: clampPercent(d.avgScorePercent),
-    bestScorePercent: clampPercent(d.bestScorePercent),
+    avgScorePercent: clampPercent(d.avg_score_percent_v2 ?? d.avgScorePercent),
+    bestScorePercent: Math.max(
+      clampPercent(d.best_score_percent_v2),
+      clampPercent(d.bestScorePercent)
+    ),
     activityPoints,
   });
+
+  const resolvedTotal = Math.max(totalPoints, quizPoints + activityPoints);
+  const resolvedFair =
+    d.fair_score_v2 !== undefined || d.fairScore !== undefined
+      ? Math.max(clampPercent(d.fair_score_v2), clampPercent(d.fairScore), computed.fairScore)
+      : computed.fairScore;
+  const resolvedActScore =
+    d.activity_score_v2 !== undefined || d.activityScore !== undefined
+      ? Math.max(
+          clampNonNegInt(d.activity_score_v2, 10000000),
+          clampNonNegInt(d.activityScore, 10000000),
+          computed.activityScore
+        )
+      : computed.activityScore;
+  const updatedAtMs = Math.max(
+    Number(d.updated_at_ms || 0),
+    parseTimestampMs(d.updatedAt),
+    parseTimestampMs(d.lastActiveAt),
+    Date.now()
+  );
+  const stateVersionV2 = Math.max(
+    clampNonNegInt(d.state_version_v2, 100000000),
+    resolvedTotal + computed.quizzesCompleted + computed.questionsAnswered,
+    1
+  );
 
   return {
     uid: clampStr(d.uid || docId, 128),
@@ -1009,7 +1427,7 @@ function mapUserDocToCloudRegisteredAccount(
     avatarUrl: sanitizeAvatarForFirestore(d.avatarUrl),
     isRestricted: !isMain && Boolean(d.isRestricted),
     restrictionReason: clampStr(d.restrictionReason || '', 300),
-    totalPoints: Math.max(totalPoints, quizPoints + activityPoints),
+    totalPoints: resolvedTotal,
     quizPoints,
     activityPoints,
     quizzesCompleted: computed.quizzesCompleted,
@@ -1017,11 +1435,20 @@ function mapUserDocToCloudRegisteredAccount(
     questionsAnswered: computed.questionsAnswered,
     avgScorePercent: computed.avgScorePercent,
     bestScorePercent: computed.bestScorePercent,
-    fairScore: d.fairScore !== undefined ? clampPercent(d.fairScore) : computed.fairScore,
-    activityScore:
-      d.activityScore !== undefined
-        ? clampNonNegInt(d.activityScore, 10000000)
-        : computed.activityScore,
+    fairScore: resolvedFair,
+    activityScore: resolvedActScore,
+    total_points_v2: resolvedTotal,
+    quiz_points_v2: quizPoints,
+    activity_points_v2: activityPoints,
+    quiz_attempt_count_v2: computed.quizzesCompleted,
+    questions_answered_v2: computed.questionsAnswered,
+    correct_answers_v2: computed.correctAnswers,
+    avg_score_percent_v2: computed.avgScorePercent,
+    best_score_percent_v2: computed.bestScorePercent,
+    fair_score_v2: resolvedFair,
+    activity_score_v2: resolvedActScore,
+    state_version_v2: stateVersionV2,
+    updated_at_ms: updatedAtMs,
     lastLoginAt: clampStr(d.lastLoginAt || '', 64),
     lastActiveAt:
       clampStr(d.lastActiveAt || '', 64) || toIsoFromTimestampOrString(d.updatedAt),
@@ -1153,11 +1580,24 @@ export async function backfillMissingLeaderboardEntriesAsAdmin(
         (existing?.questionsAnswered === undefined && nextAnswered > 0);
 
       if (needsSync) {
+        const totalResolved = Math.max(nextPoints, nextQuizPts + nextActPts);
+        const stateVersionV2 = Math.max(
+          clampNonNegInt(existing?.state_version_v2, 100000000),
+          clampNonNegInt(acct.state_version_v2, 100000000),
+          totalResolved + nextQuizzes + nextAnswered,
+          1
+        );
+        const updatedAtMs = Math.max(
+          Number(existing?.updated_at_ms || 0),
+          Number(acct.updated_at_ms || 0),
+          parseTimestampMs(resolvedLastActive),
+          Date.now()
+        );
         const metrics = {
           name: validName,
           grade: safeGrade,
           avatarUrl: safeAvatar || sanitizeAvatarForFirestore(existing?.avatarUrl),
-          totalPoints: Math.max(nextPoints, nextQuizPts + nextActPts),
+          totalPoints: totalResolved,
           quizPoints: nextQuizPts,
           activityPoints: nextActPts,
           quizzesCompleted: nextQuizzes,
@@ -1167,6 +1607,18 @@ export async function backfillMissingLeaderboardEntriesAsAdmin(
           bestScorePercent: computed.bestScorePercent,
           fairScore: nextFair,
           activityScore: nextActScore,
+          total_points_v2: totalResolved,
+          quiz_points_v2: nextQuizPts,
+          activity_points_v2: nextActPts,
+          quiz_attempt_count_v2: nextQuizzes,
+          questions_answered_v2: nextAnswered,
+          correct_answers_v2: nextCorrect,
+          avg_score_percent_v2: computed.avgScorePercent,
+          best_score_percent_v2: computed.bestScorePercent,
+          fair_score_v2: nextFair,
+          activity_score_v2: nextActScore,
+          state_version_v2: stateVersionV2,
+          updated_at_ms: updatedAtMs,
           lastActiveAt: resolvedLastActive,
           updatedAt: serverTimestamp(),
         };
@@ -1251,19 +1703,24 @@ export async function backfillMissingLeaderboardEntriesAsAdmin(
   return updated;
 }
 
-export async function fetchCloudRegisteredUsersAsAdmin(): Promise<CloudRegisteredAccount[]> {
+export async function fetchCloudRegisteredUsersAsAdminFromServer(): Promise<
+  CloudFetchResult<CloudRegisteredAccount[]>
+> {
   if (!(await isCurrentUserCloudAdmin())) {
-    return [];
+    return { ok: false, data: [], fromServer: false, permissionDenied: false };
   }
 
   const byEmail = new Map<string, CloudRegisteredAccount>();
+  let fromServer = true;
+  let permissionDenied = false;
+  let lastError: string | undefined;
 
   try {
     const q = query(
       collection(db, 'users'),
       where('role', 'in', ['student', 'teacher'])
     );
-    const snaps = await getDocs(q);
+    const snaps = await getDocsFromServer(q);
     snaps.forEach((docSnap) => {
       const mapped = mapUserDocToCloudRegisteredAccount(
         docSnap.id,
@@ -1274,7 +1731,10 @@ export async function fetchCloudRegisteredUsersAsAdmin(): Promise<CloudRegistere
     });
     clearCloudError('admin_users');
   } catch (err) {
-    recordCloudError('admin_users', err);
+    fromServer = false;
+    permissionDenied = isPermissionDeniedError(err);
+    lastError = err instanceof Error ? err.message : String(err);
+    logStructuredFirestoreError('admin_users', err, OperationType.LIST, 'users');
   }
 
   try {
@@ -1282,7 +1742,7 @@ export async function fetchCloudRegisteredUsersAsAdmin(): Promise<CloudRegistere
       collection(db, 'school_accounts'),
       where('role', 'in', ['student', 'teacher'])
     );
-    const snaps = await getDocs(q);
+    const snaps = fromServer ? await getDocsFromServer(q) : await getDocs(q);
     snaps.forEach((docSnap) => {
       const d = docSnap.data();
       const email = clampStr(d.email, 180).toLowerCase();
@@ -1321,6 +1781,18 @@ export async function fetchCloudRegisteredUsersAsAdmin(): Promise<CloudRegistere
         bestScorePercent: 0,
         fairScore: 0,
         activityScore: 0,
+        total_points_v2: 0,
+        quiz_points_v2: 0,
+        activity_points_v2: 0,
+        quiz_attempt_count_v2: 0,
+        questions_answered_v2: 0,
+        correct_answers_v2: 0,
+        avg_score_percent_v2: 0,
+        best_score_percent_v2: 0,
+        fair_score_v2: 0,
+        activity_score_v2: 0,
+        state_version_v2: 1,
+        updated_at_ms: parseTimestampMs(d.updatedAt) || Date.now(),
         lastLoginAt: '',
         lastActiveAt: toIsoFromTimestampOrString(d.updatedAt),
         createdAtIso: clampStr(d.createdAtIso || '', 64) || new Date().toISOString(),
@@ -1328,14 +1800,26 @@ export async function fetchCloudRegisteredUsersAsAdmin(): Promise<CloudRegistere
     });
     clearCloudError('admin_school_accounts');
   } catch (err) {
-    recordCloudError('admin_school_accounts', err);
+    if (isPermissionDeniedError(err)) permissionDenied = true;
+    logStructuredFirestoreError('admin_school_accounts', err, OperationType.LIST, 'school_accounts');
   }
 
   const accountsList = Array.from(byEmail.values());
   void backfillMissingLeaderboardEntriesAsAdmin(accountsList).catch((err) =>
     recordCloudError('admin_leaderboard_backfill', err)
   );
-  return accountsList;
+  return {
+    ok: !permissionDenied && (fromServer || accountsList.length > 0),
+    data: accountsList,
+    fromServer,
+    permissionDenied,
+    error: lastError,
+  };
+}
+
+export async function fetchCloudRegisteredUsersAsAdmin(): Promise<CloudRegisteredAccount[]> {
+  const res = await fetchCloudRegisteredUsersAsAdminFromServer();
+  return res.data;
 }
 
 export function subscribeCloudRegisteredUsersAsAdmin(
@@ -1798,6 +2282,18 @@ export interface CloudLeaderboardRow {
   bestScorePercent: number;
   fairScore: number;
   activityScore: number;
+  total_points_v2?: number;
+  quiz_points_v2?: number;
+  activity_points_v2?: number;
+  quiz_attempt_count_v2?: number;
+  questions_answered_v2?: number;
+  correct_answers_v2?: number;
+  avg_score_percent_v2?: number;
+  best_score_percent_v2?: number;
+  fair_score_v2?: number;
+  activity_score_v2?: number;
+  state_version_v2?: number;
+  updated_at_ms?: number;
   lastActiveAt: string;
 }
 
@@ -1805,28 +2301,74 @@ function mapDocToCloudLeaderboardRow(
   docId: string,
   d: Record<string, unknown>
 ): CloudLeaderboardRow {
-  const totalPoints = clampNonNegInt(d.totalPoints, 1000000);
-  const quizPoints =
-    d.quizPoints !== undefined ? clampNonNegInt(d.quizPoints, 1000000) : totalPoints;
-  const activityPoints = clampNonNegInt(d.activityPoints, 1000000);
-  const quizzesCompleted = clampNonNegInt(d.quizzesCompleted, 100000);
-  const correctAnswers = clampNonNegInt(d.correctAnswers, 1000000);
-  const questionsAnswered = Math.max(clampNonNegInt(d.questionsAnswered, 1000000), correctAnswers);
+  const totalPoints = Math.max(
+    clampNonNegInt(d.totalPoints, 1000000),
+    clampNonNegInt(d.total_points_v2, 1000000)
+  );
+  const activityPoints = Math.max(
+    clampNonNegInt(d.activityPoints, 1000000),
+    clampNonNegInt(d.activity_points_v2, 1000000)
+  );
+  const quizPoints = Math.max(
+    d.quizPoints !== undefined ? clampNonNegInt(d.quizPoints, 1000000) : totalPoints,
+    clampNonNegInt(d.quiz_points_v2, 1000000)
+  );
+  const quizzesCompleted = Math.max(
+    clampNonNegInt(d.quizzesCompleted, 100000),
+    clampNonNegInt(d.quiz_attempt_count_v2, 100000)
+  );
+  const correctAnswers = Math.max(
+    clampNonNegInt(d.correctAnswers, 1000000),
+    clampNonNegInt(d.correct_answers_v2, 1000000)
+  );
+  const questionsAnswered = Math.max(
+    clampNonNegInt(d.questionsAnswered, 1000000),
+    clampNonNegInt(d.questions_answered_v2, 1000000),
+    correctAnswers
+  );
   const computed = computeStudentFairMetrics({
     correctAnswers,
     questionsAnswered,
     quizzesCompleted,
-    avgScorePercent: clampPercent(d.avgScorePercent),
-    bestScorePercent: clampPercent(d.bestScorePercent),
+    avgScorePercent: clampPercent(d.avg_score_percent_v2 ?? d.avgScorePercent),
+    bestScorePercent: Math.max(
+      clampPercent(d.best_score_percent_v2),
+      clampPercent(d.bestScorePercent)
+    ),
     activityPoints,
   });
+
+  const resolvedTotal = Math.max(totalPoints, quizPoints + activityPoints);
+  const resolvedFair =
+    d.fair_score_v2 !== undefined || d.fairScore !== undefined
+      ? Math.max(clampPercent(d.fair_score_v2), clampPercent(d.fairScore), computed.fairScore)
+      : computed.fairScore;
+  const resolvedActScore =
+    d.activity_score_v2 !== undefined || d.activityScore !== undefined
+      ? Math.max(
+          clampNonNegInt(d.activity_score_v2, 10000000),
+          clampNonNegInt(d.activityScore, 10000000),
+          computed.activityScore
+        )
+      : computed.activityScore;
+  const updatedAtMs = Math.max(
+    Number(d.updated_at_ms || 0),
+    parseTimestampMs(d.updatedAt),
+    parseTimestampMs(d.lastActiveAt),
+    Date.now()
+  );
+  const stateVersionV2 = Math.max(
+    clampNonNegInt(d.state_version_v2, 100000000),
+    resolvedTotal + computed.quizzesCompleted + computed.questionsAnswered,
+    1
+  );
 
   return {
     uid: String(d.uid || docId),
     name: clampStr(d.name || 'Grade 9 Student', 120) || 'Grade 9 Student',
     grade: clampStr(d.grade || '', 40),
     avatarUrl: sanitizeAvatarForFirestore(d.avatarUrl),
-    totalPoints: Math.max(totalPoints, quizPoints + activityPoints),
+    totalPoints: resolvedTotal,
     quizPoints,
     activityPoints,
     quizzesCompleted: computed.quizzesCompleted,
@@ -1834,28 +2376,39 @@ function mapDocToCloudLeaderboardRow(
     questionsAnswered: computed.questionsAnswered,
     avgScorePercent: computed.avgScorePercent,
     bestScorePercent: computed.bestScorePercent,
-    fairScore: d.fairScore !== undefined ? clampPercent(d.fairScore) : computed.fairScore,
-    activityScore:
-      d.activityScore !== undefined
-        ? clampNonNegInt(d.activityScore, 10000000)
-        : computed.activityScore,
+    fairScore: resolvedFair,
+    activityScore: resolvedActScore,
+    total_points_v2: resolvedTotal,
+    quiz_points_v2: quizPoints,
+    activity_points_v2: activityPoints,
+    quiz_attempt_count_v2: computed.quizzesCompleted,
+    questions_answered_v2: computed.questionsAnswered,
+    correct_answers_v2: computed.correctAnswers,
+    avg_score_percent_v2: computed.avgScorePercent,
+    best_score_percent_v2: computed.bestScorePercent,
+    fair_score_v2: resolvedFair,
+    activity_score_v2: resolvedActScore,
+    state_version_v2: stateVersionV2,
+    updated_at_ms: updatedAtMs,
     lastActiveAt:
       clampStr(d.lastActiveAt || '', 64) || toIsoFromTimestampOrString(d.updatedAt),
   };
 }
 
-export async function fetchFirestoreLeaderboard(): Promise<CloudLeaderboardRow[]> {
+export async function fetchFirestoreLeaderboardFromServer(): Promise<
+  CloudFetchResult<CloudLeaderboardRow[]>
+> {
   await auth.authStateReady().catch(() => {});
   const fbUser = auth.currentUser;
   if (!isTrustedCloudAuthUser(fbUser)) {
-    return [];
+    return { ok: false, data: [], fromServer: false, permissionDenied: false };
   }
   try {
     const q = query(
       collection(db, 'leaderboard_entries'),
       where('role', '==', 'student')
     );
-    const snaps = await getDocs(q);
+    const snaps = await getDocsFromServer(q);
     clearCloudError('leaderboard_entries');
     const rows: CloudLeaderboardRow[] = [];
     snaps.forEach((docSnap) => {
@@ -1863,11 +2416,28 @@ export async function fetchFirestoreLeaderboard(): Promise<CloudLeaderboardRow[]
         mapDocToCloudLeaderboardRow(docSnap.id, docSnap.data() as Record<string, unknown>)
       );
     });
-    return rows;
+    return { ok: true, data: rows, fromServer: true, permissionDenied: false };
   } catch (err) {
-    recordCloudError('leaderboard_entries', err);
-    return [];
+    const denied = isPermissionDeniedError(err);
+    logStructuredFirestoreError(
+      'leaderboard_entries',
+      err,
+      OperationType.LIST,
+      'leaderboard_entries'
+    );
+    return {
+      ok: false,
+      data: [],
+      fromServer: false,
+      permissionDenied: denied,
+      error: err instanceof Error ? err.message : String(err),
+    };
   }
+}
+
+export async function fetchFirestoreLeaderboard(): Promise<CloudLeaderboardRow[]> {
+  const res = await fetchFirestoreLeaderboardFromServer();
+  return res.data;
 }
 
 export function subscribeFirestoreLeaderboard(
@@ -1876,8 +2446,14 @@ export function subscribeFirestoreLeaderboard(
 ): () => void {
   let disposed = false;
   let unsubSnap: (() => void) | null = null;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let retryAttempt = 0;
 
   const stopSnap = () => {
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
     if (unsubSnap) {
       try {
         unsubSnap();
@@ -1886,6 +2462,16 @@ export function subscribeFirestoreLeaderboard(
       }
       unsubSnap = null;
     }
+  };
+
+  const scheduleReconnect = () => {
+    if (disposed || retryTimer) return;
+    const delayMs = Math.min(30_000, 2_000 * Math.pow(2, retryAttempt));
+    retryAttempt = Math.min(retryAttempt + 1, 4);
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      if (!disposed) void attach();
+    }, delayMs);
   };
 
   const attach = async () => {
@@ -1903,6 +2489,7 @@ export function subscribeFirestoreLeaderboard(
         q,
         (snaps) => {
           if (disposed) return;
+          retryAttempt = 0;
           clearCloudError('leaderboard_entries_live');
           const rows: CloudLeaderboardRow[] = [];
           snaps.forEach((docSnap) => {
@@ -1913,18 +2500,35 @@ export function subscribeFirestoreLeaderboard(
           onChange(rows);
         },
         (err) => {
-          recordCloudError('leaderboard_entries_live', err);
+          logStructuredFirestoreError(
+            'leaderboard_entries_live',
+            err,
+            OperationType.LIST,
+            'leaderboard_entries'
+          );
           onError?.(err);
+          if (!isPermissionDeniedError(err)) {
+            scheduleReconnect();
+          }
         }
       );
     } catch (err) {
-      recordCloudError('leaderboard_entries_live', err);
+      logStructuredFirestoreError(
+        'leaderboard_entries_live',
+        err,
+        OperationType.LIST,
+        'leaderboard_entries'
+      );
       onError?.(err);
+      if (!isPermissionDeniedError(err)) {
+        scheduleReconnect();
+      }
     }
   };
 
   void attach();
   const unsubAuth = onAuthStateChanged(auth, () => {
+    retryAttempt = 0;
     void attach();
   });
 

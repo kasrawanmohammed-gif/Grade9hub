@@ -15,14 +15,8 @@ import {
   Trophy,
 } from 'lucide-react';
 import { ApiError, apiFetch, isStaticBackendActive } from '../lib/api';
-import { mergeCloudStudentsIntoLeaderboard } from '../lib/competitionCloudMerge';
 import { formatFairScore } from '../lib/competitionScoring';
-import {
-  COMPETITION_UPDATED_EVENT,
-  getCachedLeaderboard,
-  getQueuedPointsSummary,
-  saveCachedLeaderboard,
-} from '../lib/competitionQueue';
+import { useStats } from '../hooks/useStats';
 import {
   createCloudAnnouncement,
   deleteCloudAnnouncement,
@@ -33,7 +27,6 @@ import { useLanguage } from '../contexts/LanguageContext';
 import {
   Announcement,
   Chapter,
-  CompetitionLeaderboardResponse,
   TabId,
   User,
 } from '../types';
@@ -109,8 +102,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [announcementNotice, setAnnouncementNotice] = useState<string | null>(null);
-  const [leaderboard, setLeaderboard] = useState<CompetitionLeaderboardResponse | null>(null);
-  const [pendingPoints, setPendingPoints] = useState(0);
+  const { data: leaderboard, pending } = useStats(user, { leaderboardVersion });
+  const pendingPoints = pending.totalPendingPoints;
   const [showTextbookPreview, setShowTextbookPreview] = useState(false);
   const [highlightedAnnouncementId, setHighlightedAnnouncementId] = useState<number | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -292,39 +285,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
     return false;
   };
 
-  useEffect(() => {
-    let cancelled = false;
-    const loadTopScorers = async () => {
-      const queued = await getQueuedPointsSummary(user.id);
-      if (!cancelled) setPendingPoints(queued.totalPendingPoints);
-
-      if (typeof navigator !== 'undefined' && !navigator.onLine) {
-        const cached = await getCachedLeaderboard(user.id);
-        if (!cancelled && cached) setLeaderboard(cached);
-        return;
-      }
-
-      try {
-        const raw = await apiFetch<CompetitionLeaderboardResponse>('/api/competition/leaderboard');
-        const data = await mergeCloudStudentsIntoLeaderboard(raw, user).catch(() => raw);
-        if (!cancelled) {
-          setLeaderboard(data);
-          void saveCachedLeaderboard(user.id, data);
-        }
-      } catch {
-        const cached = await getCachedLeaderboard(user.id);
-        if (!cancelled && cached) setLeaderboard(cached);
-      }
-    };
-
-    void loadTopScorers();
-    const handleCompEvent = () => void loadTopScorers();
-    window.addEventListener(COMPETITION_UPDATED_EVENT, handleCompEvent);
-    return () => {
-      cancelled = true;
-      window.removeEventListener(COMPETITION_UPDATED_EVENT, handleCompEvent);
-    };
-  }, [user, leaderboardVersion]);
+  // Leaderboard state & offline pending points are provided reactively by local-first useStats(user) above.
 
   const handlePublish = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -548,11 +509,11 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 <strong>
                   {formatFairScore(leaderboard.myStats.fairScore)} {t.competition.fairScoreLabel}
                 </strong>{' '}
-                · {leaderboard.myStats.accuracyPercent}% ({leaderboard.myStats.totalPoints + pendingPoints} {t.home.ptsUnit})
+                · {leaderboard.myStats.accuracyPercent}% ({leaderboard.myStats.totalPoints} {t.home.ptsUnit})
                 {pendingPoints > 0 && (
                   <span className="text-[#D9A62E] font-semibold">
                     {' '}
-                    (+{pendingPoints} {t.home.pendingSyncShort})
+                    ({pending.count} {t.home.pendingSyncShort})
                   </span>
                 )}
               </div>

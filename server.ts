@@ -917,7 +917,24 @@ interface StudentStatsRow {
   latest_quiz_at: string | null;
   latest_message_at: string | null;
   total_points: number;
+  quiz_points: number;
   activity_points: number;
+}
+
+function parseServerTimestampMs(raw: unknown): number {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return raw > 0 ? (raw < 1e12 ? Math.round(raw * 1000) : Math.round(raw)) : 0;
+  }
+  if (typeof raw !== 'string') return 0;
+  const trimmed = raw.trim();
+  if (!trimmed) return 0;
+  // Normalize SQLite "YYYY-MM-DD HH:MM:SS" into ISO UTC for iOS Safari compatibility
+  const normalized =
+    /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.test(trimmed) && !trimmed.includes('T')
+      ? `${trimmed.replace(' ', 'T')}Z`
+      : trimmed;
+  const ms = Date.parse(normalized);
+  return Number.isFinite(ms) ? ms : 0;
 }
 
 function buildStudentPerformanceList() {
@@ -936,6 +953,7 @@ function buildStudentPerformanceList() {
               COALESCE(tm.teacher_messages_count, 0) AS teacher_messages_count,
               tm.latest_message_at AS latest_message_at,
               COALESCE(cp.total_points, 0) AS total_points,
+              COALESCE(cp.quiz_points, 0) AS quiz_points,
               COALESCE(cp.activity_points, 0) AS activity_points
        FROM users u
        LEFT JOIN (
@@ -967,6 +985,7 @@ function buildStudentPerformanceList() {
        LEFT JOIN (
          SELECT user_id,
                 COALESCE(SUM(points), 0) AS total_points,
+                COALESCE(SUM(CASE WHEN event_type IN ('correct_answer', 'quiz_completed') THEN points ELSE 0 END), 0) AS quiz_points,
                 COALESCE(SUM(CASE WHEN event_type = 'curriculum_activity' THEN points ELSE 0 END), 0) AS activity_points
          FROM competition_point_events
          GROUP BY user_id
@@ -998,6 +1017,13 @@ function buildStudentPerformanceList() {
         .sort()
         .pop() || '';
 
+    const totalPoints = Number(r.total_points || 0);
+    const quizPoints = Number(r.quiz_points || 0);
+    const activityPoints = Number(r.activity_points || 0);
+    const updatedAtMs =
+      parseServerTimestampMs(lastActiveAt) || parseServerTimestampMs(r.last_login_at) || Date.now();
+    const stateVersionV2 = Math.max(1, totalPoints + fair.quizzesCompleted + fair.questionsAnswered);
+
     return {
       id: r.id,
       name: r.name,
@@ -1021,7 +1047,21 @@ function buildStudentPerformanceList() {
       performanceScore: fair.fairScore,
       fairScore: fair.fairScore,
       activityScore: fair.activityScore,
-      totalPoints: Number(r.total_points || 0),
+      totalPoints,
+      quizPoints,
+      activityPoints,
+      total_points_v2: totalPoints,
+      quiz_points_v2: quizPoints,
+      activity_points_v2: activityPoints,
+      quiz_attempt_count_v2: fair.quizzesCompleted,
+      questions_answered_v2: fair.questionsAnswered,
+      correct_answers_v2: fair.correctAnswers,
+      avg_score_percent_v2: fair.avgScorePercent,
+      best_score_percent_v2: fair.bestScorePercent,
+      fair_score_v2: fair.fairScore,
+      activity_score_v2: fair.activityScore,
+      state_version_v2: stateVersionV2,
+      updated_at_ms: updatedAtMs,
     };
   });
 }
@@ -1285,6 +1325,9 @@ function buildCompetitionLeaderboard(viewerUserId: number) {
         .sort()
         .pop() || '';
 
+    const updatedAtMs = parseServerTimestampMs(lastActiveAt) || Date.now();
+    const stateVersionV2 = Math.max(1, totalPoints + fair.quizzesCompleted + fair.questionsAnswered);
+
     return {
       userId: r.id,
       name: r.name,
@@ -1302,6 +1345,18 @@ function buildCompetitionLeaderboard(viewerUserId: number) {
       bestScorePercent: fair.bestScorePercent,
       fairScore: fair.fairScore,
       activityScore: fair.activityScore,
+      total_points_v2: totalPoints,
+      quiz_points_v2: quizPoints,
+      activity_points_v2: activityPoints,
+      quiz_attempt_count_v2: fair.quizzesCompleted,
+      questions_answered_v2: fair.questionsAnswered,
+      correct_answers_v2: fair.correctAnswers,
+      avg_score_percent_v2: fair.avgScorePercent,
+      best_score_percent_v2: fair.bestScorePercent,
+      fair_score_v2: fair.fairScore,
+      activity_score_v2: fair.activityScore,
+      state_version_v2: stateVersionV2,
+      updated_at_ms: updatedAtMs,
       lastActiveAt,
       isCurrentUser: r.id === viewerUserId,
     };
@@ -1365,6 +1420,18 @@ function buildCompetitionLeaderboard(viewerUserId: number) {
       bestScorePercent: meEntry?.bestScorePercent ?? 0,
       fairScore: meEntry?.fairScore ?? 0,
       activityScore: meEntry?.activityScore ?? 0,
+      total_points_v2: meEntry?.total_points_v2 ?? (meEntry ? meEntry.totalPoints : getUserCompetitionTotal(viewerUserId)),
+      quiz_points_v2: meEntry?.quiz_points_v2 ?? (meEntry?.quizPoints ?? 0),
+      activity_points_v2: meEntry?.activity_points_v2 ?? (meEntry?.activityPoints ?? 0),
+      quiz_attempt_count_v2: meEntry?.quiz_attempt_count_v2 ?? (meEntry?.quizzesCompleted ?? 0),
+      questions_answered_v2: meEntry?.questions_answered_v2 ?? (meEntry?.questionsAnswered ?? 0),
+      correct_answers_v2: meEntry?.correct_answers_v2 ?? (meEntry?.correctAnswers ?? 0),
+      avg_score_percent_v2: meEntry?.avg_score_percent_v2 ?? (meEntry?.avgScorePercent ?? 0),
+      best_score_percent_v2: meEntry?.best_score_percent_v2 ?? (meEntry?.bestScorePercent ?? 0),
+      fair_score_v2: meEntry?.fair_score_v2 ?? (meEntry?.fairScore ?? 0),
+      activity_score_v2: meEntry?.activity_score_v2 ?? (meEntry?.activityScore ?? 0),
+      state_version_v2: meEntry?.state_version_v2 ?? 1,
+      updated_at_ms: meEntry?.updated_at_ms ?? Date.now(),
       badge: meEntry?.badge ?? null,
       totalStudents: leaderboard.length,
     },

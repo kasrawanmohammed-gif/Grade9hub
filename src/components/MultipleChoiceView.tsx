@@ -20,10 +20,13 @@ import {
 import { ApiError, apiFetch } from '../lib/api';
 import {
   COMPETITION_UPDATED_EVENT,
-  enqueuePointEvent,
   getOfflineQuestionsCache,
   saveOfflineQuestionsCache,
 } from '../lib/competitionQueue';
+import {
+  recordLocalAnswerOutcome,
+  recordLocalQuizOutcome,
+} from '../lib/dataSync';
 import { useLanguage } from '../contexts/LanguageContext';
 import { playAnswerSound, useSettings } from '../contexts/SettingsContext';
 import { formatMsg } from '../i18n/translations';
@@ -253,15 +256,14 @@ export const MultipleChoiceView: React.FC<MultipleChoiceViewProps> = ({
     const qObj = questions.find((q) => q.id === questionId);
 
     const queueAnswerOffline = async () => {
-      await enqueuePointEvent(user.id, {
-        eventKey: `offline-ans-${user.id}-${questionId}-${optionKey}-${Math.floor(Date.now() / 60000)}`,
-        eventType: 'correct_answer',
-        points: 10,
-        chapterNumber: qObj?.chapter_number ?? (typeof selectedTarget === 'number' ? selectedTarget : null),
+      await recordLocalAnswerOutcome(user, {
         questionId,
         selectedOption: optionKey,
+        isCorrect: true,
+        pointsAwarded: 10,
+        chapterNumber: qObj?.chapter_number ?? (typeof selectedTarget === 'number' ? selectedTarget : null),
         details: `Offline question #${questionId}`,
-        createdAt: new Date().toISOString(),
+        isOffline: true,
       });
       setCheckedResults((prev) => ({
         ...prev,
@@ -301,6 +303,16 @@ export const MultipleChoiceView: React.FC<MultipleChoiceViewProps> = ({
         }),
       });
       setCheckedResults((prev) => ({ ...prev, [questionId]: result }));
+      void recordLocalAnswerOutcome(user, {
+        questionId,
+        selectedOption: optionKey,
+        isCorrect: result.isCorrect,
+        pointsAwarded: result.pointsAwarded ?? (result.isCorrect ? 10 : 0),
+        chapterNumber: qObj?.chapter_number ?? (typeof selectedTarget === 'number' ? selectedTarget : null),
+        details: `Question #${questionId}`,
+        isOffline: false,
+        serverTotalPoints: result.totalPoints,
+      });
       window.dispatchEvent(new CustomEvent(COMPETITION_UPDATED_EVENT));
       if (settings.soundFeedback) {
         playAnswerSound(result.isCorrect);
@@ -355,21 +367,23 @@ export const MultipleChoiceView: React.FC<MultipleChoiceViewProps> = ({
       for (const [k, v] of Object.entries(answers)) {
         normalizedAnswers[String(k)] = v;
       }
-      await enqueuePointEvent(user.id, {
-        eventKey: `offline-quiz-${user.id}-${quizMode}-${quizChapter ?? 'all'}-${Date.now()}-${Math.random()
-          .toString(36)
-          .slice(2, 6)}`,
-        eventType: 'quiz_completed',
-        points: 25,
+      const knownCorrect = Object.values(checkedResults).filter(
+        (r) => !r.offlineQueued && r.isCorrect
+      ).length;
+      await recordLocalQuizOutcome(user, {
         mode: quizMode,
         chapterNumber: quizChapter,
+        totalQuestions: questions.length,
+        correctCount: knownCorrect,
+        scorePercent: 0,
+        pointsAwarded: 25,
         answers: normalizedAnswers,
         details: `Offline ${quizMode}${quizChapter ? ` Ch.${quizChapter}` : ''} (${questions.length} Qs)`,
-        createdAt: new Date().toISOString(),
+        isOffline: true,
       });
       setSubmission({
         totalQuestions: questions.length,
-        correctCount: Object.values(checkedResults).filter((r) => !r.offlineQueued && r.isCorrect).length,
+        correctCount: knownCorrect,
         scorePercent: 0,
         results: [],
         offlineQueued: true,
@@ -392,6 +406,17 @@ export const MultipleChoiceView: React.FC<MultipleChoiceViewProps> = ({
         }),
       });
       setSubmission(data);
+      void recordLocalQuizOutcome(user, {
+        mode: quizMode,
+        chapterNumber: quizChapter,
+        totalQuestions: data.totalQuestions,
+        correctCount: data.correctCount,
+        scorePercent: data.scorePercent,
+        pointsAwarded: data.pointsAwarded ?? 25,
+        details: `${quizMode}${quizChapter ? ` Ch.${quizChapter}` : ''} (${data.correctCount}/${data.totalQuestions})`,
+        isOffline: false,
+        serverTotalPoints: data.totalPoints,
+      });
       window.dispatchEvent(new CustomEvent(COMPETITION_UPDATED_EVENT));
     } catch (err) {
       const isNetworkOrOffline =
