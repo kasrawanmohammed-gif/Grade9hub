@@ -4,6 +4,7 @@ import {
   jsonResponse,
   listAllPushSubscriptions,
   matchesCaller,
+  parseTimestampMs,
   PushLang,
   sanitizePushIconUrl,
   StoredVercelPushSub,
@@ -26,6 +27,9 @@ export async function POST(request: Request): Promise<Response> {
     preview?: unknown;
     announcementType?: unknown;
     announcementId?: unknown;
+    notificationId?: unknown;
+    category?: unknown;
+    createdAtMs?: unknown;
     recipientUid?: unknown;
     recipientUserId?: unknown;
     recipientEmail?: unknown;
@@ -34,6 +38,7 @@ export async function POST(request: Request): Promise<Response> {
     senderIcon?: unknown;
     groupId?: unknown;
     groupName?: unknown;
+    fcmToken?: unknown;
   };
   try {
     body = (await request.json()) as typeof body;
@@ -43,8 +48,13 @@ export async function POST(request: Request): Promise<Response> {
 
   const kind = String(body.kind || '').trim();
   const title = String(body.title || '').trim().slice(0, 120);
-  const preview = String(body.preview || '').trim().slice(0, 200);
+  const preview = String(body.preview || '').trim().slice(0, 220);
   const senderIcon = sanitizePushIconUrl(typeof body.senderIcon === 'string' ? body.senderIcon : '');
+  const createdAtMs = parseTimestampMs(body.createdAtMs) || Date.now();
+  const notificationId =
+    typeof body.notificationId === 'number' && Number.isFinite(body.notificationId)
+      ? body.notificationId
+      : null;
 
   const allSubs = await listAllPushSubscriptions();
   const callerHasTeacherSub = allSubs.some(
@@ -70,26 +80,35 @@ export async function POST(request: Request): Promise<Response> {
     const tag = annId ? `grade9hub-announcement-${annId}` : 'grade9hub-announcement';
 
     const targets = allSubs.filter((s) => !matchesCaller(s, caller));
-    const result = await dispatchPushToSubscriptions(targets, (lang: PushLang) => ({
-      title:
-        lang === 'ku'
-          ? annType === 'material'
-            ? `مەلزەمەی نوێ: ${title}`
-            : `ڕاگەیاندن: ${title}`
-          : lang === 'ar'
-          ? annType === 'material'
-            ? `مادة دراسية جديدة: ${title}`
-            : `إعلان: ${title}`
-          : annType === 'material'
-          ? `New Study Material: ${title}`
-          : `Announcement: ${title}`,
-      body: preview || title,
-      url,
-      tab: 'home',
-      tag,
-      icon: senderIcon,
-      data: annId ? { announcementId: annId } : undefined,
-    }));
+    const result = await dispatchPushToSubscriptions(
+      targets,
+      (lang: PushLang) => ({
+        title:
+          lang === 'ku'
+            ? annType === 'material'
+              ? `مەلزەمەی نوێ: ${title}`
+              : `ڕاگەیاندن: ${title}`
+            : lang === 'ar'
+            ? annType === 'material'
+              ? `مادة دراسية جديدة: ${title}`
+              : `إعلان: ${title}`
+            : annType === 'material'
+            ? `New Study Material: ${title}`
+            : `Announcement: ${title}`,
+        body: preview || title,
+        url,
+        tab: 'home',
+        tag,
+        icon: senderIcon,
+        createdAtMs,
+        data: {
+          category: annType,
+          ...(annId ? { announcementId: annId } : {}),
+          ...(notificationId ? { notificationId } : {}),
+        },
+      }),
+      { createdAtMs }
+    );
 
     return jsonResponse({ ok: true, targets: targets.length, ...result });
   }
@@ -127,23 +146,30 @@ export async function POST(request: Request): Promise<Response> {
       return false;
     });
 
-    const result = await dispatchPushToSubscriptions(targets, (lang: PushLang) => ({
-      title:
-        lang === 'ku'
-          ? `نامەیەکی نوێ لە ${senderDisplay}`
-          : lang === 'ar'
-          ? `رسالة جديدة من ${senderDisplay}`
-          : `New message from ${senderDisplay}`,
-      body: preview || 'Sent a message',
-      url,
-      tab: 'community',
-      tag,
-      icon: senderIcon,
-      data: {
-        communityTab: 'dm',
-        ...(senderNumericId ? { peerId: senderNumericId } : {}),
-      },
-    }));
+    const result = await dispatchPushToSubscriptions(
+      targets,
+      (lang: PushLang) => ({
+        title:
+          lang === 'ku'
+            ? `نامەیەکی نوێ لە ${senderDisplay}`
+            : lang === 'ar'
+            ? `رسالة جديدة من ${senderDisplay}`
+            : `New message from ${senderDisplay}`,
+        body: preview || 'Sent a message',
+        url,
+        tab: 'community',
+        tag,
+        icon: senderIcon,
+        createdAtMs,
+        data: {
+          category: 'reply',
+          communityTab: 'dm',
+          ...(senderNumericId ? { peerId: senderNumericId } : {}),
+          ...(notificationId ? { notificationId } : {}),
+        },
+      }),
+      { createdAtMs }
+    );
 
     return jsonResponse({ ok: true, targets: targets.length, ...result });
   }

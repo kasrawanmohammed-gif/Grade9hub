@@ -132,6 +132,13 @@ export const DIRTY_DOZEN_PAYLOAD_TESTS: DirtyDozenCase[] = [
     attackVector: 'Student role attempting to publish or overwrite homepage hero banner',
     expectedOutcome: 'PERMISSION_DENIED',
   },
+  {
+    id: 'DD-18',
+    collection: '/fcm_tokens/{tokenHash}',
+    operation: 'create',
+    attackVector: 'Writing FCM token under another UID, injecting PII email, or spoofing role: "teacher"',
+    expectedOutcome: 'PERMISSION_DENIED',
+  },
 ];
 
 export const VALID_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;

@@ -15,18 +15,14 @@ import {
   UserCog,
   X,
 } from 'lucide-react';
-import { onAuthStateChanged } from 'firebase/auth';
 import { ApiError, apiFetch, getStoredSessionToken, isStaticBackendActive, setStoredCachedUser } from '../lib/api';
-import { auth } from '../lib/firebase';
 import {
-  CloudRegisteredAccount,
   deleteCloudUserAsAdmin,
   deleteOwnCloudAccountData,
-  fetchCloudRegisteredUsersAsAdmin,
   MAIN_ADMIN_EMAIL,
-  subscribeCloudRegisteredUsersAsAdmin,
   updateCloudUserAsAdmin,
 } from '../lib/cloudAccounts';
+import { useAdminStats } from '../hooks/useStats';
 import {
   initializeAdminVaultWithPassword,
   syncAdminVaultWithStoredKey,
@@ -97,9 +93,12 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const [deletingAccount, setDeletingAccount] = useState(false);
   const [deleteAccountError, setDeleteAccountError] = useState<string | null>(null);
 
-  // Admin User Management state
-  const [allUsers, setAllUsers] = useState<AdminUserRecord[]>([]);
-  const [loadingUsers, setLoadingUsers] = useState(false);
+  // Admin User Management state backed by local-first IndexedDB useAdminStats
+  const {
+    allUsers,
+    isLoading: loadingUsers,
+    refreshAdminNow,
+  } = useAdminStats(user);
   const [adminMsg, setAdminMsg] = useState<string | null>(null);
   const [adminError, setAdminError] = useState<string | null>(null);
   const [confirmDeleteUserId, setConfirmDeleteUserId] = useState<number | null>(null);
@@ -116,74 +115,13 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const [inspectSaving, setInspectSaving] = useState(false);
   const [inspectError, setInspectError] = useState<string | null>(null);
 
-  const mergeCloudAccounts = (
-    baseUsers: AdminUserRecord[],
-    cloudUsers: CloudRegisteredAccount[]
-  ): AdminUserRecord[] => {
-    const merged = [...baseUsers];
-    const seenEmails = new Set(merged.map((u) => u.email.trim().toLowerCase()).filter(Boolean));
-    const usedIds = new Set(merged.map((u) => u.id));
-
-    for (const c of cloudUsers) {
-      const normEmail = c.email.trim().toLowerCase();
-      if (!normEmail || seenEmails.has(normEmail)) continue;
-      seenEmails.add(normEmail);
-      const seed = c.uid || normEmail;
-      let hash = 2166136261;
-      for (let i = 0; i < seed.length; i += 1) {
-        hash ^= seed.charCodeAt(i);
-        hash = Math.imul(hash, 16777619);
-      }
-      let candidateId = (Math.abs(hash) % 900000000) + 100000;
-      while (usedIds.has(candidateId)) {
-        candidateId += 1;
-      }
-      usedIds.add(candidateId);
-      const isMain = normEmail === MAIN_ADMIN_EMAIL;
-      merged.push({
-        id: candidateId,
-        name: c.name || 'Grade 9 Student',
-        email: c.email,
-        role: isMain || c.role === 'teacher' ? 'teacher' : 'student',
-        isAdmin: isMain || Boolean(c.isAdmin),
-        grade: c.grade || '',
-        bio: c.bio || '',
-        birthday: c.birthday || '',
-        avatar_url: c.avatarUrl || '',
-        online: false,
-        currentSection: '',
-        lastActiveAt: c.lastActiveAt || '',
-        lastLoginAt: c.lastLoginAt || '',
-        isRestricted: !isMain && Boolean(c.isRestricted),
-        restrictionReason: c.restrictionReason || '',
-        created_at: c.createdAtIso || '',
-        quizzesCompleted: c.quizzesCompleted || 0,
-        questionsAnswered: c.quizzesCompleted ? c.correctAnswers : 0,
-        correctAnswers: c.correctAnswers || 0,
-        avgScorePercent: 0,
-        aiTutorTurns: 0,
-      });
-    }
-    return merged;
-  };
-
   const loadAdminUsers = async () => {
     if (!isPrivileged) return;
-    setLoadingUsers(true);
     setAdminError(null);
     try {
-      const [data, cloudUsers] = await Promise.all([
-        apiFetch<{ users: AdminUserRecord[] }>('/api/admin/users'),
-        isStaticBackendActive()
-          ? Promise.resolve([] as CloudRegisteredAccount[])
-          : fetchCloudRegisteredUsersAsAdmin().catch(() => [] as CloudRegisteredAccount[]),
-      ]);
-      const baseList = Array.isArray(data.users) ? data.users : [];
-      setAllUsers(mergeCloudAccounts(baseList, cloudUsers));
+      await refreshAdminNow();
     } catch (err) {
       setAdminError(err instanceof Error ? err.message : t.profile.loadAccountsError);
-    } finally {
-      setLoadingUsers(false);
     }
   };
 
@@ -198,20 +136,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     apiFetch<{ attempts: QuizAttempt[] }>(`/api/quizzes/history?lang=${language}`)
       .then((d) => setAttempts(d.attempts))
       .catch(() => {});
-    if (!isPrivileged) return;
-
-    void loadAdminUsers();
-    const unsubAuth = onAuthStateChanged(auth, () => {
-      void loadAdminUsers();
-    });
-    const unsubCloud = subscribeCloudRegisteredUsersAsAdmin(() => {
-      void loadAdminUsers();
-    });
-    return () => {
-      unsubAuth();
-      unsubCloud();
-    };
-  }, [isPrivileged, language, user.id]);
+  }, [language, user.id]);
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -471,7 +396,6 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         }).catch(() => {});
       }
       setInspectUser(updated);
-      setAllUsers((prev) => prev.map((item) => (item.id === updated.id ? { ...item, ...updated } : item)));
       if (isSelf) {
         const mergedSelf: User = {
           ...user,

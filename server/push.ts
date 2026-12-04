@@ -145,6 +145,36 @@ export function sanitizePushIconUrl(raw?: string | null): string {
   return '/pwa-192x192.png';
 }
 
+export function parseTimestampMs(raw: unknown): number {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return raw < 1e12 ? Math.round(raw * 1000) : Math.round(raw);
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    const asNum = Number(raw);
+    if (Number.isFinite(asNum) && asNum > 0) {
+      return asNum < 1e12 ? Math.round(asNum * 1000) : Math.round(asNum);
+    }
+    const parsed = Date.parse(raw);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  if (raw && typeof raw === 'object') {
+    const obj = raw as { seconds?: unknown; _seconds?: unknown; toMillis?: () => number };
+    if (typeof obj.toMillis === 'function') {
+      try {
+        const ms = obj.toMillis();
+        if (Number.isFinite(ms) && ms > 0) return Math.round(ms);
+      } catch {
+        // ignore invalid Timestamp object
+      }
+    }
+    const sec = Number(obj.seconds ?? obj._seconds);
+    if (Number.isFinite(sec) && sec > 0) {
+      return Math.round(sec * 1000);
+    }
+  }
+  return 0;
+}
+
 export interface PushPayload {
   title: string;
   body: string;
@@ -156,6 +186,8 @@ export interface PushPayload {
   lang?: PushLang;
   dir?: 'ltr' | 'rtl';
   timestamp?: number;
+  createdAtMs?: number;
+  dispatchedAtMs?: number;
   renotify?: boolean;
   data?: Record<string, unknown>;
 }
@@ -172,7 +204,12 @@ interface StoredPushSubRow {
 
 export type LocalizedPushFactory = (lang: PushLang) => PushPayload;
 
-function buildWirePayload(payload: PushPayload, subLang: PushLang): string {
+function buildWirePayload(
+  payload: PushPayload,
+  subLang: PushLang,
+  fallbackCreatedAtMs: number,
+  dispatchedAtMs: number
+): string {
   const lang = payload.lang || subLang || 'en';
   const dir: 'ltr' | 'rtl' = payload.dir || (lang === 'en' ? 'ltr' : 'rtl');
   const safeTab = payload.tab || 'notifications';
@@ -180,6 +217,7 @@ function buildWirePayload(payload: PushPayload, subLang: PushLang): string {
     payload.url && payload.url.startsWith('/')
       ? payload.url
       : `/?tab=${encodeURIComponent(safeTab)}`;
+  const createdAtMs = parseTimestampMs(payload.createdAtMs) || fallbackCreatedAtMs;
 
   const normalized: PushPayload = {
     title: String(payload.title || 'Grade 9 Hub').trim().slice(0, 120) || 'Grade 9 Hub',
@@ -191,32 +229,91 @@ function buildWirePayload(payload: PushPayload, subLang: PushLang): string {
     badge: '/pwa-192x192.png',
     lang,
     dir,
-    timestamp: payload.timestamp || Date.now(),
+    timestamp: payload.timestamp || dispatchedAtMs,
+    createdAtMs,
+    dispatchedAtMs,
     renotify: payload.renotify !== false,
     data: {
       ...(payload.data || {}),
       url: safeUrl,
       tab: safeTab,
+      createdAtMs,
+      dispatchedAtMs,
     },
   };
 
   return JSON.stringify(normalized);
 }
 
+function isUnregisteredPushError(err: unknown): boolean {
+  const pushErr = err as { statusCode?: number; body?: unknown; message?: string };
+  if (pushErr?.statusCode === 404 || pushErr?.statusCode === 410) {
+    return true;
+  }
+  const errText = `${String(pushErr?.body || '')} ${String(pushErr?.message || '')}`.toLowerCase();
+  return (
+    errText.includes('notregistered') ||
+    errText.includes('unregistered') ||
+    errText.includes('invalidregistration') ||
+    errText.includes('registration-token-not-registered') ||
+    errText.includes('invalid-registration-token') ||
+    errText.includes('expired')
+  );
+}
+
+export interface PushDeliveryResult {
+  sent: number;
+  failed: number;
+  removed: number;
+  createdAtMs: number;
+  dispatchedAtMs: number;
+  dispatchLatencyMs: number;
+}
+
+function emptyDeliveryResult(payloadOrFactory?: PushPayload | LocalizedPushFactory): PushDeliveryResult {
+  const now = Date.now();
+  const createdAtMs =
+    payloadOrFactory && typeof payloadOrFactory !== 'function'
+      ? parseTimestampMs(payloadOrFactory.createdAtMs) || now
+      : now;
+  return {
+    sent: 0,
+    failed: 0,
+    removed: 0,
+    createdAtMs,
+    dispatchedAtMs: now,
+    dispatchLatencyMs: Math.max(0, now - createdAtMs),
+  };
+}
+
 async function deliverToRows(
   subs: StoredPushSubRow[],
   payloadOrFactory: PushPayload | LocalizedPushFactory
-): Promise<{ sent: number; failed: number; removed: number }> {
+): Promise<PushDeliveryResult> {
+  const startedAtMs = Date.now();
+  const baseCreatedAtMs =
+    typeof payloadOrFactory !== 'function'
+      ? parseTimestampMs(payloadOrFactory.createdAtMs) || startedAtMs
+      : startedAtMs;
+
   let sent = 0;
   let failed = 0;
-  let removed = 0;
+  const staleIds: number[] = [];
 
-  await Promise.all(
+  // Pre-serialize once per language for sub-millisecond O(L) payload construction
+  const wireByLang = new Map<PushLang, string>();
+  const dispatchedAtMs = Date.now();
+
+  const results = await Promise.allSettled(
     subs.map(async (sub) => {
       const subLang = normalizePushLang(sub.lang);
-      const resolvedPayload =
-        typeof payloadOrFactory === 'function' ? payloadOrFactory(subLang) : payloadOrFactory;
-      const wireBody = buildWirePayload(resolvedPayload, subLang);
+      let wireBody = wireByLang.get(subLang);
+      if (!wireBody) {
+        const resolvedPayload =
+          typeof payloadOrFactory === 'function' ? payloadOrFactory(subLang) : payloadOrFactory;
+        wireBody = buildWirePayload(resolvedPayload, subLang, baseCreatedAtMs, dispatchedAtMs);
+        wireByLang.set(subLang, wireBody);
+      }
 
       try {
         await webpush.sendNotification(
@@ -231,27 +328,69 @@ async function deliverToRows(
           {
             TTL: 86400,
             urgency: 'high',
+            timeout: 3500,
           }
         );
-        sent += 1;
+        return { ok: true as const, id: sub.id };
       } catch (err: unknown) {
-        failed += 1;
-        const statusCode = (err as { statusCode?: number })?.statusCode;
-        if (statusCode === 404 || statusCode === 410) {
-          db.prepare('DELETE FROM push_subscriptions WHERE id = ?').run(sub.id);
-          removed += 1;
-        }
+        return {
+          ok: false as const,
+          id: sub.id,
+          unregistered: isUnregisteredPushError(err),
+        };
       }
     })
   );
 
-  return { sent, failed, removed };
+  for (const r of results) {
+    if (r.status === 'fulfilled') {
+      if (r.value.ok) {
+        sent += 1;
+      } else {
+        failed += 1;
+        if (r.value.unregistered) {
+          staleIds.push(r.value.id);
+        }
+      }
+    } else {
+      failed += 1;
+    }
+  }
+
+  let removed = 0;
+  if (staleIds.length > 0) {
+    const deleteStmt = db.prepare('DELETE FROM push_subscriptions WHERE id = ?');
+    const tx = db.transaction((ids: number[]) => {
+      for (const id of ids) {
+        deleteStmt.run(id);
+      }
+    });
+    tx(Array.from(new Set(staleIds)));
+    removed = staleIds.length;
+  }
+
+  const finishedAtMs = Date.now();
+  const dispatchLatencyMs = Math.max(0, finishedAtMs - baseCreatedAtMs);
+  console.log(
+    `[server/push] fanout targets=${subs.length} sent=${sent} failed=${failed} removed=${removed} execMs=${
+      finishedAtMs - startedAtMs
+    } e2eLatencyMs=${dispatchLatencyMs}`
+  );
+
+  return {
+    sent,
+    failed,
+    removed,
+    createdAtMs: baseCreatedAtMs,
+    dispatchedAtMs: finishedAtMs,
+    dispatchLatencyMs,
+  };
 }
 
 export async function sendPushToUser(
   userId: number,
   payloadOrFactory: PushPayload | LocalizedPushFactory
-): Promise<{ sent: number; failed: number; removed: number }> {
+): Promise<PushDeliveryResult> {
   const subs = db
     .prepare(
       `SELECT ps.id, ps.user_id, ps.endpoint, ps.keys_p256dh, ps.keys_auth, ps.role, ps.lang
@@ -261,16 +400,16 @@ export async function sendPushToUser(
     )
     .all(userId) as StoredPushSubRow[];
 
-  if (subs.length === 0) return { sent: 0, failed: 0, removed: 0 };
+  if (subs.length === 0) return emptyDeliveryResult(payloadOrFactory);
   return deliverToRows(subs, payloadOrFactory);
 }
 
 export async function sendPushToUsers(
   userIds: number[],
   payloadOrFactory: PushPayload | LocalizedPushFactory
-): Promise<{ sent: number; failed: number; removed: number }> {
+): Promise<PushDeliveryResult> {
   const uniqueIds = Array.from(new Set(userIds.filter((id) => Number.isInteger(id) && id > 0)));
-  if (uniqueIds.length === 0) return { sent: 0, failed: 0, removed: 0 };
+  if (uniqueIds.length === 0) return emptyDeliveryResult(payloadOrFactory);
 
   const placeholders = uniqueIds.map(() => '?').join(',');
   const subs = db
@@ -282,14 +421,14 @@ export async function sendPushToUsers(
     )
     .all(...uniqueIds) as StoredPushSubRow[];
 
-  if (subs.length === 0) return { sent: 0, failed: 0, removed: 0 };
+  if (subs.length === 0) return emptyDeliveryResult(payloadOrFactory);
   return deliverToRows(subs, payloadOrFactory);
 }
 
 export async function sendPushToAllStudents(
   payloadOrFactory: PushPayload | LocalizedPushFactory,
   options: { excludeUserId?: number; includeTeachers?: boolean } = {}
-): Promise<{ sent: number; failed: number; removed: number }> {
+): Promise<PushDeliveryResult> {
   const excludeId = options.excludeUserId ?? -1;
   const subs = (
     options.includeTeachers
@@ -311,7 +450,7 @@ export async function sendPushToAllStudents(
           .all(excludeId)
   ) as StoredPushSubRow[];
 
-  if (subs.length === 0) return { sent: 0, failed: 0, removed: 0 };
+  if (subs.length === 0) return emptyDeliveryResult(payloadOrFactory);
   return deliverToRows(subs, payloadOrFactory);
 }
 

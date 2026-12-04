@@ -1491,11 +1491,13 @@ function notifyAllStudents(params: {
   linkUrl?: string;
   tag?: string;
   icon?: string;
+  createdAtMs?: number;
   data?: Record<string, unknown>;
   excludeUserId?: number;
   includeTeachers?: boolean;
   localizedFactory?: LocalizedPushFactory;
 }): void {
+  const createdAtMs = params.createdAtMs || Date.now();
   const recipients = (
     params.includeTeachers
       ? db
@@ -1524,17 +1526,35 @@ function notifyAllStudents(params: {
   const tag = params.tag || `grade9hub-${params.category}`;
   const icon = sanitizePushIconUrl(params.icon);
   const compactPushBody = params.pushBody ?? params.body.slice(0, 200);
+  const baseData = {
+    ...(params.data || {}),
+    category: params.category,
+    createdAtMs,
+  };
 
   void sendPushToAllStudents(
-    params.localizedFactory || {
-      title: params.title,
-      body: compactPushBody,
-      url,
-      tab: params.linkTab,
-      tag,
-      icon,
-      data: params.data,
-    },
+    params.localizedFactory
+      ? (lang) => {
+          const item = params.localizedFactory!(lang);
+          return {
+            ...item,
+            createdAtMs: item.createdAtMs || createdAtMs,
+            data: {
+              ...baseData,
+              ...(item.data || {}),
+            },
+          };
+        }
+      : {
+          title: params.title,
+          body: compactPushBody,
+          url,
+          tab: params.linkTab,
+          tag,
+          icon,
+          createdAtMs,
+          data: baseData,
+        },
     {
       excludeUserId: params.excludeUserId,
       includeTeachers: params.includeTeachers,
@@ -1552,30 +1572,54 @@ function notifySingleUser(params: {
   linkUrl?: string;
   tag?: string;
   icon?: string;
+  createdAtMs?: number;
   data?: Record<string, unknown>;
   localizedFactory?: LocalizedPushFactory;
 }): void {
-  db.prepare(
-    `INSERT INTO notifications (user_id, title, body, category, link_tab)
-     VALUES (?, ?, ?, ?, ?)`
-  ).run(params.userId, params.title, params.body, params.category, params.linkTab);
+  const createdAtMs = params.createdAtMs || Date.now();
+  const insertRes = db
+    .prepare(
+      `INSERT INTO notifications (user_id, title, body, category, link_tab)
+       VALUES (?, ?, ?, ?, ?)`
+    )
+    .run(params.userId, params.title, params.body, params.category, params.linkTab);
+  const notificationId = Number(insertRes.lastInsertRowid) || undefined;
 
   const url = params.linkUrl || `/?tab=${encodeURIComponent(params.linkTab)}`;
   const tag = params.tag || `grade9hub-${params.category}`;
   const icon = sanitizePushIconUrl(params.icon);
   const compactPushBody = params.pushBody ?? params.body.slice(0, 200);
+  const baseData = {
+    ...(params.data || {}),
+    category: params.category,
+    createdAtMs,
+    ...(notificationId ? { notificationId } : {}),
+  };
 
   void sendPushToUser(
     params.userId,
-    params.localizedFactory || {
-      title: params.title,
-      body: compactPushBody,
-      url,
-      tab: params.linkTab,
-      tag,
-      icon,
-      data: params.data,
-    }
+    params.localizedFactory
+      ? (lang) => {
+          const item = params.localizedFactory!(lang);
+          return {
+            ...item,
+            createdAtMs: item.createdAtMs || createdAtMs,
+            data: {
+              ...baseData,
+              ...(item.data || {}),
+            },
+          };
+        }
+      : {
+          title: params.title,
+          body: compactPushBody,
+          url,
+          tab: params.linkTab,
+          tag,
+          icon,
+          createdAtMs,
+          data: baseData,
+        }
   );
 }
 
@@ -4908,9 +4952,10 @@ async function startServer() {
            WHERE a.id = ?`
         )
         .get(announcementId);
+      const annCreatedAtMs = Date.now();
       broadcastToAllUsers({
         type: 'announcement:created',
-        payload: created,
+        payload: { ...(created as Record<string, unknown>), createdAtMs: annCreatedAtMs, tag: pushTag },
       });
       broadcastToAllUsers({
         type: 'notification:new',
@@ -4921,6 +4966,8 @@ async function startServer() {
           linkTab: 'home',
           linkUrl,
           announcementId,
+          tag: pushTag,
+          createdAtMs: annCreatedAtMs,
           createdBy: user.id,
         },
       });
@@ -5721,6 +5768,7 @@ async function startServer() {
   app.post('/api/push/test', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     const user = req.user!;
     const lang = normalizePushLang(req.body?.lang);
+    const createdAtMs = Date.now();
     const result = await sendPushToUser(user.id, {
       title:
         lang === 'ku'
@@ -5740,6 +5788,8 @@ async function startServer() {
       icon: '/pwa-192x192.png',
       lang,
       dir: lang === 'en' ? 'ltr' : 'rtl',
+      createdAtMs,
+      data: { category: 'announcement', createdAtMs },
     });
 
     if (result.sent === 0) {
@@ -5751,7 +5801,15 @@ async function startServer() {
       return;
     }
 
-    res.json({ ok: true, sent: result.sent, failed: result.failed, removed: result.removed });
+    res.json({
+      ok: true,
+      sent: result.sent,
+      failed: result.failed,
+      removed: result.removed,
+      createdAtMs: result.createdAtMs,
+      dispatchedAtMs: result.dispatchedAtMs,
+      dispatchLatencyMs: result.dispatchLatencyMs,
+    });
   });
 
   // ---------------- GEMINI AI TUTOR & IMAGE GENERATOR ----------------

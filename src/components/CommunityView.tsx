@@ -28,10 +28,8 @@ import {
   X,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api';
-import {
-  isTrustedCloudAuthUser,
-  subscribeCloudDirectMessages,
-} from '../lib/cloudAccounts';
+import { isTrustedCloudAuthUser } from '../lib/cloudAccounts';
+import { subscribeLocalDirectMessagesSync } from '../lib/dataSync';
 import { useStats } from '../hooks/useStats';
 import { auth } from '../lib/firebase';
 import { isStaticHostMode } from '../lib/staticFallback';
@@ -372,12 +370,12 @@ export const CommunityView: React.FC<CommunityViewProps> = ({
 
   // Peer presence & leaderboard classmates are synchronized into IndexedDB by dataSync and consumed via useStats(user).
 
-  // Live Firestore DM subscription so cross-device DMs update immediately
+  // Live DM sync routed via local-first dataSync wrapper so cross-device DMs update immediately
   useEffect(() => {
     if (tab !== 'dm' || (!isStaticHostMode() && !isTrustedCloudAuthUser(auth.currentUser))) {
       return;
     }
-    const unsubscribe = subscribeCloudDirectMessages(() => {
+    const unsubscribe = subscribeLocalDirectMessagesSync(() => {
       void fetchDmThreads();
       if (selectedPeerId !== null) {
         void fetchDmConversation(selectedPeerId);

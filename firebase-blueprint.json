@@ -923,6 +923,67 @@
         }
       },
       "required": ["bannerId", "sortOrder", "scope", "src", "alt", "updatedAt"]
+    },
+    "FcmTokenRecord": {
+      "title": "FcmTokenRecord",
+      "description": "PII-free registered Firebase Cloud Messaging device token scoped to its owner UID.",
+      "type": "object",
+      "properties": {
+        "tokenHash": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Deterministic SHA-256 prefix hash of the FCM registration token matching document ID."
+        },
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID."
+        },
+        "token": {
+          "type": "string",
+          "minLength": 16,
+          "maxLength": 512,
+          "description": "Firebase Cloud Messaging device registration token."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["student", "teacher"],
+          "description": "Member role for notification fan-out targeting."
+        },
+        "lang": {
+          "type": "string",
+          "enum": ["en", "ku", "ar"],
+          "description": "Preferred notification language."
+        },
+        "platform": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "Normalized client platform tag (ios-pwa, android, desktop, web)."
+        },
+        "notificationsEnabled": {
+          "type": "boolean",
+          "description": "Whether notifications are enabled on this device."
+        },
+        "updatedAtMs": {
+          "type": "number",
+          "description": "Epoch milliseconds timestamp of token registration/refresh."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when token record was first created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of latest token refresh."
+        }
+      },
+      "required": ["tokenHash", "uid", "token", "role", "lang", "notificationsEnabled", "updatedAtMs", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -991,6 +1052,12 @@
         "$ref": "#/entities/HeroBannerSlide"
       },
       "description": "Homepage hero banner slides managed by admins and teachers."
+    },
+    "/fcm_tokens/{tokenHash}": {
+      "schema": {
+        "$ref": "#/entities/FcmTokenRecord"
+      },
+      "description": "Owner-scoped PII-free Firebase Cloud Messaging device tokens."
     }
   }
 }

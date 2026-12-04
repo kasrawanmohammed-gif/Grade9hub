@@ -3,6 +3,7 @@ import type {
   AdminDashboardSnapshot,
   AdminStudentPerformance,
   AdminUserRecord,
+  Announcement,
   CanonicalStatsV2,
   CompetitionLeaderboardResponse,
   CompetitionMedal,
@@ -12,9 +13,11 @@ import type {
   QueuedPointEvent,
   User,
 } from '../types';
+import type { HeroSlide } from '../config/heroSlides';
 import { computeStudentFairMetrics, compareStudentsByActivity, compareStudentsByFairRank } from '../utils/studentScoring';
 import { apiFetch } from './api';
 import {
+  type CloudAnnouncementRecord,
   type CloudSyncStatsInput,
   fetchAllPeerPresenceFromServer,
   fetchCloudRegisteredUsersAsAdminFromServer,
@@ -28,9 +31,21 @@ import {
   sha256AccountKey,
   stableNumericId,
   subscribeAllPeerPresence,
+  subscribeCloudAnnouncements,
+  subscribeCloudDirectMessages,
+  subscribeCloudHeroBanners,
+  subscribeCloudRegisteredUsersAsAdmin,
+  subscribeCurrentUserAccountValidity,
   subscribeFirestoreLeaderboard,
   syncCurrentUserToFirestore,
 } from './cloudAccounts';
+import {
+  broadcastHeroBannersUpdated,
+  HERO_BANNERS_UPDATED_EVENT,
+  loadLocalHeroSlides,
+  sanitizeHeroSlidesList,
+  saveLocalHeroSlides,
+} from './heroSlidesStore';
 import {
   COMPETITION_UPDATED_EVENT,
   enqueuePointEvent,
@@ -2529,4 +2544,208 @@ export function startGlobalConsistencyChecker(user: User | null | undefined): ()
     clearInterval(intervalId);
     stopProducers();
   };
+}
+
+// ---------------- LOCAL-FIRST ADMIN USERS PRODUCER ----------------
+let adminUsersProducerCleanup: (() => void) | null = null;
+let adminUsersProducerUserId = 0;
+
+export function ensureAdminUsersDeltaProducer(currentUser: User | null | undefined): () => void {
+  if (!currentUser || (currentUser.role !== 'teacher' && !currentUser.isAdmin)) {
+    return () => {};
+  }
+  if (adminUsersProducerCleanup && adminUsersProducerUserId === currentUser.id) {
+    return adminUsersProducerCleanup;
+  }
+  if (adminUsersProducerCleanup) {
+    adminUsersProducerCleanup();
+  }
+  let disposed = false;
+  adminUsersProducerUserId = currentUser.id;
+  const unsub = subscribeCloudRegisteredUsersAsAdmin(() => {
+    if (disposed) return;
+    void syncAdminStatsHybrid(currentUser).catch(() => {});
+  });
+  const cleanup = () => {
+    disposed = true;
+    unsub();
+    if (adminUsersProducerCleanup === cleanup) {
+      adminUsersProducerCleanup = null;
+      adminUsersProducerUserId = 0;
+    }
+  };
+  adminUsersProducerCleanup = cleanup;
+  return cleanup;
+}
+
+// ---------------- LOCAL-FIRST HERO BANNERS BUS ----------------
+const heroBannerSubscribers = new Set<(slides: HeroSlide[]) => void>();
+let heroCloudProducerCleanup: (() => void) | null = null;
+
+function ensureHeroCloudProducer(): void {
+  if (heroCloudProducerCleanup) return;
+  const unsubCloud = subscribeCloudHeroBanners((cloudSlides) => {
+    const clean = sanitizeHeroSlidesList(cloudSlides);
+    if (clean.length === 0) return;
+    saveLocalHeroSlides(clean);
+    broadcastHeroBannersUpdated(clean);
+    heroBannerSubscribers.forEach((cb) => {
+      try {
+        cb(clean);
+      } catch {
+        // isolate subscriber errors
+      }
+    });
+  });
+
+  const handleLocalEvent = (e: Event) => {
+    const detailSlides = sanitizeHeroSlidesList(
+      (e as CustomEvent<{ slides?: HeroSlide[] }>)?.detail?.slides
+    );
+    if (detailSlides.length > 0) {
+      heroBannerSubscribers.forEach((cb) => {
+        try {
+          cb(detailSlides);
+        } catch {
+          // isolate subscriber errors
+        }
+      });
+    }
+  };
+  if (typeof window !== 'undefined') {
+    window.addEventListener(HERO_BANNERS_UPDATED_EVENT, handleLocalEvent);
+  }
+
+  heroCloudProducerCleanup = () => {
+    unsubCloud();
+    if (typeof window !== 'undefined') {
+      window.removeEventListener(HERO_BANNERS_UPDATED_EVENT, handleLocalEvent);
+    }
+    heroCloudProducerCleanup = null;
+  };
+}
+
+export function subscribeLocalHeroBanners(
+  onBannersChanged: (slides: HeroSlide[]) => void
+): () => void {
+  heroBannerSubscribers.add(onBannersChanged);
+  ensureHeroCloudProducer();
+
+  const initial = loadLocalHeroSlides();
+  if (initial.length > 0) {
+    try {
+      onBannersChanged(initial);
+    } catch {
+      // ignore initial callback error
+    }
+  }
+
+  return () => {
+    heroBannerSubscribers.delete(onBannersChanged);
+    if (heroBannerSubscribers.size === 0 && heroCloudProducerCleanup) {
+      heroCloudProducerCleanup();
+    }
+  };
+}
+
+// ---------------- LOCAL-FIRST ANNOUNCEMENTS PRODUCER ----------------
+const LS_LOCAL_ANNOUNCEMENTS_KEY = 'grade9hub_static_announcements_v1';
+
+export function subscribeLocalAnnouncements(
+  user: User | null | undefined,
+  onUpdate: (
+    localAnnouncements: Announcement[],
+    newFromOthers: Array<CloudAnnouncementRecord & { createdAtMs: number }>
+  ) => void
+): () => void {
+  if (!user?.id) return () => {};
+  const seenKey = `grade9hub_seen_cloud_ann_${user.id}`;
+  let hasSeeded = false;
+  const seenIds = new Set<string>();
+  const rawSeen = readLsJson<unknown>(seenKey, null);
+  if (Array.isArray(rawSeen)) {
+    hasSeeded = true;
+    for (const entry of rawSeen) {
+      if (typeof entry === 'string') seenIds.add(entry);
+    }
+  }
+
+  const persistSeen = () => {
+    writeLsJson(seenKey, Array.from(seenIds).slice(-200));
+  };
+
+  return subscribeCloudAnnouncements((cloudList) => {
+    let newlyFromOthers: Array<CloudAnnouncementRecord & { createdAtMs: number }> = [];
+    if (!hasSeeded) {
+      for (const item of cloudList) {
+        seenIds.add(item.announcementId);
+      }
+      hasSeeded = true;
+      persistSeen();
+    } else {
+      const myFbUid = auth.currentUser?.uid || '';
+      const newlyArrived = cloudList.filter((item) => !seenIds.has(item.announcementId));
+      if (newlyArrived.length > 0) {
+        for (const item of newlyArrived) {
+          seenIds.add(item.announcementId);
+        }
+        persistSeen();
+        newlyFromOthers = newlyArrived
+          .filter((item) => !myFbUid || item.authorUid !== myFbUid)
+          .map((item) => ({
+            ...item,
+            createdAtMs: parseTimestampMs(item.created_at) || Date.now(),
+          }));
+      }
+    }
+
+    // Commit to local storage first before notifying UI subscriber
+    const existingLocal = readLsJson<Announcement[]>(LS_LOCAL_ANNOUNCEMENTS_KEY, []);
+    const byKey = new Map<string, Announcement>();
+    for (const item of existingLocal) {
+      byKey.set(`${item.title.trim()}::${item.content.trim()}`, item);
+    }
+    for (const item of cloudList) {
+      const key = `${item.title.trim()}::${item.content.trim()}`;
+      if (!byKey.has(key)) {
+        byKey.set(key, {
+          id: item.id,
+          title: item.title,
+          content: item.content,
+          type: item.type,
+          attachment_name: item.attachment_name,
+          attachment_url: item.attachment_url,
+          attachment_mime: item.attachment_mime,
+          created_at: item.created_at,
+          author_name: item.author_name,
+        });
+      }
+    }
+    const mergedLocal = Array.from(byKey.values())
+      .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at) || b.id - a.id)
+      .slice(0, 60);
+    writeLsJson(LS_LOCAL_ANNOUNCEMENTS_KEY, mergedLocal);
+
+    onUpdate(mergedLocal, newlyFromOthers);
+  });
+}
+
+// ---------------- LOCAL-FIRST DIRECT MESSAGES & ACCOUNT VALIDITY ----------------
+const LS_DM_SYNC_MS_KEY = 'grade9hub_ds_dm_sync_ms_v1';
+
+export function subscribeLocalDirectMessagesSync(onSyncNeeded: () => void): () => void {
+  return subscribeCloudDirectMessages((cloudMsgs) => {
+    writeLsJson(LS_DM_SYNC_MS_KEY, {
+      count: cloudMsgs.length,
+      updatedAtMs: Date.now(),
+    });
+    onSyncNeeded();
+  });
+}
+
+export function subscribeAccountValidityLocal(
+  email: string,
+  onRevoked: (reason: 'account_deleted' | 'account_disabled') => void
+): () => void {
+  return subscribeCurrentUserAccountValidity(email, onRevoked);
 }

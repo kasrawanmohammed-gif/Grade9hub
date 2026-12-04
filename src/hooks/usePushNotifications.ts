@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AppLanguage } from '../i18n/translations';
 import { apiFetch } from '../lib/api';
+import {
+  type ForegroundFcmPayload,
+  registerFcmTokenForCurrentUser,
+  subscribeForegroundFcmMessages,
+  unregisterFcmToken,
+} from '../lib/fcmClient';
 import { ensureServiceWorkerActive } from '../utils/serviceWorker';
 
 export type PushUnsupportedReason = 'ios_home_screen' | 'unsupported' | 'vapid_missing' | null;
@@ -11,7 +17,21 @@ export interface UsePushNotificationsParams {
   language?: AppLanguage;
   userId?: number | null;
   userRole?: 'student' | 'teacher';
+  onForegroundPush?: (payload: ForegroundFcmPayload) => void;
 }
+
+const PUSH_SYNC_SIG_STORAGE_KEY = 'grade9hub_push_sync_sig_v1';
+const PUSH_SYNC_TTL_MS = 12 * 60 * 60 * 1000;
+
+interface ResolvedVapidResult {
+  publicKey: string;
+  serverExplicitlyMissing: boolean;
+  missingVars?: string[];
+  errorDetail?: string;
+}
+
+let cachedServerVapidResult: ResolvedVapidResult | null = null;
+let backgroundVapidWarmPromise: Promise<ResolvedVapidResult> | null = null;
 
 function cleanClientVapidKey(raw: unknown): string {
   if (typeof raw !== 'string') return '';
@@ -35,6 +55,42 @@ function getBuildTimeVapidPublicKey(): string {
     return cleanClientVapidKey(import.meta.env?.VITE_VAPID_PUBLIC_KEY);
   } catch {
     return '';
+  }
+}
+
+function readPersistedSyncSig(): { sig: string; syncedAt: number } | null {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return null;
+    const raw = window.localStorage.getItem(PUSH_SYNC_SIG_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { sig?: string; syncedAt?: number };
+    if (typeof parsed.sig === 'string' && typeof parsed.syncedAt === 'number') {
+      return { sig: parsed.sig, syncedAt: parsed.syncedAt };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function writePersistedSyncSig(sig: string): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    window.localStorage.setItem(
+      PUSH_SYNC_SIG_STORAGE_KEY,
+      JSON.stringify({ sig, syncedAt: Date.now() })
+    );
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function clearPersistedSyncSig(): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    window.localStorage.removeItem(PUSH_SYNC_SIG_STORAGE_KEY);
+  } catch {
+    // ignore storage errors
   }
 }
 
@@ -100,6 +156,7 @@ export function usePushNotifications({
   language = 'en',
   userId = null,
   userRole = 'student',
+  onForegroundPush,
 }: UsePushNotificationsParams) {
   const [supported, setSupported] = useState(false);
   const [permission, setPermission] = useState<NotificationPermission>('default');
@@ -115,6 +172,11 @@ export function usePushNotifications({
   const [testBusy, setTestBusy] = useState(false);
   const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
   const lastSyncSigRef = useRef('');
+  const onForegroundPushRef = useRef(onForegroundPush);
+
+  useEffect(() => {
+    onForegroundPushRef.current = onForegroundPush;
+  }, [onForegroundPush]);
 
   const syncSubscriptionRecord = useCallback(
     async (subscription: PushSubscription) => {
@@ -135,14 +197,9 @@ export function usePushNotifications({
     [language, userRole, userId]
   );
 
-  const resolveVapidKey = useCallback(async (): Promise<{
-    publicKey: string;
-    serverExplicitlyMissing: boolean;
-    missingVars?: string[];
-    errorDetail?: string;
-  }> => {
-    const buildTimeKey = getBuildTimeVapidPublicKey();
-    try {
+  const fetchServerVapidKey = useCallback(
+    async (fallbackKey: string): Promise<ResolvedVapidResult> => {
+      try {
         const res = await apiFetch<{
           publicKey?: string | null;
           configured?: boolean;
@@ -151,28 +208,64 @@ export function usePushNotifications({
         }>('/api/push/vapid-public-key', { cache: 'no-store' });
         const serverKey = cleanClientVapidKey(res?.publicKey);
         if (serverKey) {
-          return { publicKey: serverKey, serverExplicitlyMissing: false };
+          const result: ResolvedVapidResult = {
+            publicKey: serverKey,
+            serverExplicitlyMissing: false,
+          };
+          cachedServerVapidResult = result;
+          return result;
         }
         if (res && res.configured === false) {
-          return {
+          const result: ResolvedVapidResult = {
             publicKey: '',
             serverExplicitlyMissing: true,
             missingVars: Array.isArray(res.missing) ? res.missing : undefined,
             errorDetail: typeof res.configError === 'string' ? res.configError : undefined,
           };
+          cachedServerVapidResult = result;
+          return result;
         }
         return {
-          publicKey: buildTimeKey,
-          serverExplicitlyMissing: !buildTimeKey,
+          publicKey: fallbackKey,
+          serverExplicitlyMissing: !fallbackKey,
         };
       } catch (err) {
         return {
-          publicKey: buildTimeKey,
+          publicKey: fallbackKey,
           serverExplicitlyMissing: false,
           errorDetail: err instanceof Error ? err.message : undefined,
         };
       }
-    }, []);
+    },
+    []
+  );
+
+  const resolveVapidKey = useCallback(async (): Promise<ResolvedVapidResult> => {
+    if (cachedServerVapidResult?.publicKey) {
+      return cachedServerVapidResult;
+    }
+
+    const buildTimeKey = getBuildTimeVapidPublicKey();
+    if (buildTimeKey) {
+      // Zero-waterfall fast path: use build-time VAPID key immediately and warm server verification once in background
+      if (!backgroundVapidWarmPromise) {
+        backgroundVapidWarmPromise = fetchServerVapidKey(buildTimeKey).finally(() => {
+          backgroundVapidWarmPromise = null;
+        });
+      }
+      return {
+        publicKey: buildTimeKey,
+        serverExplicitlyMissing: false,
+      };
+    }
+
+    if (!backgroundVapidWarmPromise) {
+      backgroundVapidWarmPromise = fetchServerVapidKey('').finally(() => {
+        backgroundVapidWarmPromise = null;
+      });
+    }
+    return backgroundVapidWarmPromise;
+  }, [fetchServerVapidKey]);
 
   const refreshStatus = useCallback(() => {
     const iosDevice = detectIosDevice();
@@ -240,6 +333,7 @@ export function usePushNotifications({
           await sub.unsubscribe().catch(() => {});
           sub = null;
           lastSyncSigRef.current = '';
+          clearPersistedSyncSig();
           if (grantedNow && userNotificationsEnabled) {
             sub = await reg.pushManager
               .subscribe({
@@ -257,10 +351,28 @@ export function usePushNotifications({
 
         if (sub && keyPresent && grantedNow && userNotificationsEnabled) {
           const sig = `${sub.endpoint}|${language}|${userId || ''}|${userRole}`;
-          if (lastSyncSigRef.current !== sig) {
+          const persisted = readPersistedSyncSig();
+          const persistedFresh = Boolean(
+            persisted &&
+              persisted.sig === sig &&
+              Date.now() - persisted.syncedAt < PUSH_SYNC_TTL_MS
+          );
+          if (lastSyncSigRef.current !== sig && !persistedFresh) {
             lastSyncSigRef.current = sig;
-            await syncSubscriptionRecord(sub).catch(() => {});
+            await syncSubscriptionRecord(sub)
+              .then(() => writePersistedSyncSig(sig))
+              .catch(() => {});
+          } else {
+            lastSyncSigRef.current = sig;
           }
+
+          void registerFcmTokenForCurrentUser({
+            vapidKey: vapidInfo.publicKey,
+            serviceWorkerRegistration: reg,
+            role: userRole,
+            lang: language,
+            notificationsEnabled: userNotificationsEnabled,
+          });
         }
       })();
     } else if (!isAuthenticated) {
@@ -283,6 +395,13 @@ export function usePushNotifications({
   useEffect(() => {
     refreshStatus();
   }, [refreshStatus]);
+
+  useEffect(() => {
+    if (!isAuthenticated || !userNotificationsEnabled || permission !== 'granted') return;
+    return subscribeForegroundFcmMessages((payload) => {
+      onForegroundPushRef.current?.(payload);
+    });
+  }, [isAuthenticated, userNotificationsEnabled, permission]);
 
   useEffect(() => {
     const handleResume = () => {
@@ -361,7 +480,11 @@ export function usePushNotifications({
           return false;
         }
 
-        const registration = await ensureServiceWorkerActive({ timeoutMs: 12000 });
+        const [registration, vapidInfo] = await Promise.all([
+          ensureServiceWorkerActive({ timeoutMs: 12000 }),
+          resolveVapidKey(),
+        ]);
+
         if (!registration?.pushManager) {
           if (!options?.silentError) {
             setError('Service Worker is not active yet. Please reload the page and try again.');
@@ -369,7 +492,6 @@ export function usePushNotifications({
           return false;
         }
 
-        const vapidInfo = await resolveVapidKey();
         const publicKey = vapidInfo.publicKey;
 
         if (!publicKey) {
@@ -414,8 +536,19 @@ export function usePushNotifications({
           }));
 
         await syncSubscriptionRecord(subscription);
-        lastSyncSigRef.current = `${subscription.endpoint}|${language}|${userId || ''}|${userRole}`;
+        const sig = `${subscription.endpoint}|${language}|${userId || ''}|${userRole}`;
+        lastSyncSigRef.current = sig;
+        writePersistedSyncSig(sig);
         setHasPushSubscription(true);
+
+        void registerFcmTokenForCurrentUser({
+          vapidKey: publicKey,
+          serviceWorkerRegistration: registration,
+          role: userRole,
+          lang: language,
+          notificationsEnabled: true,
+        });
+
         return true;
       } catch (err) {
         if (!options?.silentError) {
@@ -451,7 +584,9 @@ export function usePushNotifications({
           body: JSON.stringify({ choice: 'denied' }),
         }).catch(() => {});
       }
+      await unregisterFcmToken().catch(() => {});
       lastSyncSigRef.current = '';
+      clearPersistedSyncSig();
       setHasPushSubscription(false);
       setSubscriptionCount(0);
     } catch (err) {
@@ -464,15 +599,21 @@ export function usePushNotifications({
   const sendTestPush = useCallback(async () => {
     setTestBusy(true);
     setTestResult(null);
+    const createdAtMs = Date.now();
     try {
-      const res = await apiFetch<{ ok?: boolean; sent?: number; error?: string }>(
-        '/api/push/test',
-        {
-          method: 'POST',
-          body: JSON.stringify({ lang: language }),
-        }
-      );
+      const res = await apiFetch<{
+        ok?: boolean;
+        sent?: number;
+        error?: string;
+        dispatchLatencyMs?: number;
+      }>('/api/push/test', {
+        method: 'POST',
+        body: JSON.stringify({ lang: language, createdAtMs }),
+      });
       if (res?.ok && (res.sent || 0) > 0) {
+        if (typeof res.dispatchLatencyMs === 'number') {
+          console.debug(`[Grade9Hub Push] test dispatched sent=${res.sent} latency=${res.dispatchLatencyMs}ms`);
+        }
         setTestResult({ ok: true, message: 'sent' });
         return true;
       }

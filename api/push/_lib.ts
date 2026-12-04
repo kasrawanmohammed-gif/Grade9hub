@@ -319,13 +319,50 @@ export function isPersistentStoreConfigured(): boolean {
 
 const globalStore = globalThis as unknown as {
   __g9hVercelPushSubs?: Map<string, StoredVercelPushSub>;
+  __g9hVercelPushCache?: { subs: StoredVercelPushSub[]; fetchedAtMs: number };
 };
+
+const SUBS_CACHE_TTL_MS = 8000;
 
 function getMemoryMap(): Map<string, StoredVercelPushSub> {
   if (!globalStore.__g9hVercelPushSubs) {
     globalStore.__g9hVercelPushSubs = new Map();
   }
   return globalStore.__g9hVercelPushSubs;
+}
+
+function invalidateSubsCache(): void {
+  globalStore.__g9hVercelPushCache = undefined;
+}
+
+export function parseTimestampMs(raw: unknown): number {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return raw < 1e12 ? Math.round(raw * 1000) : Math.round(raw);
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    const asNum = Number(raw);
+    if (Number.isFinite(asNum) && asNum > 0) {
+      return asNum < 1e12 ? Math.round(asNum * 1000) : Math.round(asNum);
+    }
+    const parsed = Date.parse(raw);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  if (raw && typeof raw === 'object') {
+    const obj = raw as { seconds?: unknown; _seconds?: unknown; toMillis?: () => number };
+    if (typeof obj.toMillis === 'function') {
+      try {
+        const ms = obj.toMillis();
+        if (Number.isFinite(ms) && ms > 0) return Math.round(ms);
+      } catch {
+        // ignore invalid Timestamp object
+      }
+    }
+    const sec = Number(obj.seconds ?? obj._seconds);
+    if (Number.isFinite(sec) && sec > 0) {
+      return Math.round(sec * 1000);
+    }
+  }
+  return 0;
 }
 
 async function runRedisCommand(args: string[]): Promise<unknown> {
@@ -353,21 +390,58 @@ async function runRedisCommand(args: string[]): Promise<unknown> {
 export async function savePushSubscription(sub: StoredVercelPushSub): Promise<void> {
   if (getRedisConfig()) {
     await runRedisCommand(['HSET', PUSH_HASH_KEY, sub.endpointHash, JSON.stringify(sub)]);
+    if (globalStore.__g9hVercelPushCache) {
+      const next = globalStore.__g9hVercelPushCache.subs.filter(
+        (s) => s.endpointHash !== sub.endpointHash
+      );
+      next.push(sub);
+      globalStore.__g9hVercelPushCache = { subs: next, fetchedAtMs: Date.now() };
+    }
     return;
   }
   getMemoryMap().set(sub.endpointHash, sub);
+  invalidateSubsCache();
 }
 
 export async function removePushSubscription(endpointHash: string): Promise<void> {
-  if (getRedisConfig()) {
-    await runRedisCommand(['HDEL', PUSH_HASH_KEY, endpointHash]);
-    return;
-  }
-  getMemoryMap().delete(endpointHash);
+  return removePushSubscriptionsBatch([endpointHash]);
 }
 
-export async function listAllPushSubscriptions(): Promise<StoredVercelPushSub[]> {
+export async function removePushSubscriptionsBatch(endpointHashes: string[]): Promise<void> {
+  const unique = Array.from(new Set(endpointHashes.filter(Boolean)));
+  if (unique.length === 0) return;
+
   if (getRedisConfig()) {
+    await runRedisCommand(['HDEL', PUSH_HASH_KEY, ...unique]);
+    if (globalStore.__g9hVercelPushCache) {
+      const deadSet = new Set(unique);
+      globalStore.__g9hVercelPushCache = {
+        subs: globalStore.__g9hVercelPushCache.subs.filter((s) => !deadSet.has(s.endpointHash)),
+        fetchedAtMs: Date.now(),
+      };
+    }
+    return;
+  }
+  const map = getMemoryMap();
+  for (const h of unique) {
+    map.delete(h);
+  }
+  invalidateSubsCache();
+}
+
+export async function listAllPushSubscriptions(
+  options: { bypassCache?: boolean } = {}
+): Promise<StoredVercelPushSub[]> {
+  if (getRedisConfig()) {
+    const now = Date.now();
+    if (
+      !options.bypassCache &&
+      globalStore.__g9hVercelPushCache &&
+      now - globalStore.__g9hVercelPushCache.fetchedAtMs < SUBS_CACHE_TTL_MS
+    ) {
+      return globalStore.__g9hVercelPushCache.subs;
+    }
+
     const raw = await runRedisCommand(['HGETALL', PUSH_HASH_KEY]);
     const subs: StoredVercelPushSub[] = [];
     if (Array.isArray(raw)) {
@@ -392,6 +466,7 @@ export async function listAllPushSubscriptions(): Promise<StoredVercelPushSub[]>
         }
       }
     }
+    globalStore.__g9hVercelPushCache = { subs, fetchedAtMs: now };
     return subs;
   }
   return Array.from(getMemoryMap().values());
@@ -417,44 +492,94 @@ export interface DispatchPushItem {
   tab: string;
   tag: string;
   icon?: string;
+  createdAtMs?: number;
   data?: Record<string, unknown>;
+}
+
+function isUnregisteredPushError(err: unknown): boolean {
+  const pushErr = err as { statusCode?: number; body?: unknown; message?: string };
+  if (pushErr?.statusCode === 404 || pushErr?.statusCode === 410) {
+    return true;
+  }
+  const errText = `${String(pushErr?.body || '')} ${String(pushErr?.message || '')}`.toLowerCase();
+  return (
+    errText.includes('notregistered') ||
+    errText.includes('unregistered') ||
+    errText.includes('invalidregistration') ||
+    errText.includes('registration-token-not-registered') ||
+    errText.includes('invalid-registration-token') ||
+    errText.includes('expired')
+  );
 }
 
 export async function dispatchPushToSubscriptions(
   targets: StoredVercelPushSub[],
-  buildForLang: (lang: PushLang) => DispatchPushItem
-): Promise<{ sent: number; failed: number; removed: number }> {
+  buildForLang: (lang: PushLang) => DispatchPushItem,
+  options: { createdAtMs?: unknown } = {}
+): Promise<{
+  sent: number;
+  failed: number;
+  removed: number;
+  createdAtMs: number;
+  dispatchedAtMs: number;
+  dispatchLatencyMs: number;
+}> {
+  const startedAtMs = Date.now();
+  const resolvedCreatedAtMs = parseTimestampMs(options.createdAtMs) || startedAtMs;
+
   if (!ensureWebPushConfigured() || targets.length === 0) {
-    return { sent: 0, failed: 0, removed: 0 };
+    const finishedAtMs = Date.now();
+    return {
+      sent: 0,
+      failed: 0,
+      removed: 0,
+      createdAtMs: resolvedCreatedAtMs,
+      dispatchedAtMs: finishedAtMs,
+      dispatchLatencyMs: Math.max(0, finishedAtMs - resolvedCreatedAtMs),
+    };
   }
 
   let sent = 0;
   let failed = 0;
-  let removed = 0;
+  const staleHashes: string[] = [];
 
-  await Promise.all(
+  // Pre-build localized JSON payloads once per active language (O(L) instead of O(N))
+  const serializedByLang = new Map<PushLang, string>();
+  const dispatchedAtMs = Date.now();
+
+  const results = await Promise.allSettled(
     targets.map(async (sub) => {
       const lang = normalizePushLang(sub.lang);
-      const item = buildForLang(lang);
-      const safeUrl = item.url && item.url.startsWith('/') ? item.url : `/?tab=${encodeURIComponent(item.tab)}`;
-      const payload = JSON.stringify({
-        title: String(item.title || 'Grade 9 Hub').trim().slice(0, 120),
-        body: String(item.body || '').trim().slice(0, 280),
-        url: safeUrl,
-        tab: item.tab || 'notifications',
-        tag: String(item.tag || 'grade9hub-notification').slice(0, 120),
-        icon: sanitizePushIconUrl(item.icon),
-        badge: '/pwa-192x192.png',
-        lang,
-        dir: lang === 'en' ? 'ltr' : 'rtl',
-        timestamp: Date.now(),
-        renotify: true,
-        data: {
-          ...(item.data || {}),
+      let payload = serializedByLang.get(lang);
+      if (!payload) {
+        const item = buildForLang(lang);
+        const safeUrl =
+          item.url && item.url.startsWith('/') ? item.url : `/?tab=${encodeURIComponent(item.tab)}`;
+        const itemCreatedAtMs = parseTimestampMs(item.createdAtMs) || resolvedCreatedAtMs;
+        payload = JSON.stringify({
+          title: String(item.title || 'Grade 9 Hub').trim().slice(0, 120),
+          body: String(item.body || '').trim().slice(0, 280),
           url: safeUrl,
           tab: item.tab || 'notifications',
-        },
-      });
+          tag: String(item.tag || 'grade9hub-notification').slice(0, 120),
+          icon: sanitizePushIconUrl(item.icon),
+          badge: '/pwa-192x192.png',
+          lang,
+          dir: lang === 'en' ? 'ltr' : 'rtl',
+          timestamp: dispatchedAtMs,
+          createdAtMs: itemCreatedAtMs,
+          dispatchedAtMs,
+          renotify: true,
+          data: {
+            ...(item.data || {}),
+            url: safeUrl,
+            tab: item.tab || 'notifications',
+            createdAtMs: itemCreatedAtMs,
+            dispatchedAtMs,
+          },
+        });
+        serializedByLang.set(lang, payload);
+      }
 
       try {
         await webpush.sendNotification(
@@ -469,19 +594,57 @@ export async function dispatchPushToSubscriptions(
           {
             TTL: 86400,
             urgency: 'high',
+            timeout: 3500,
           }
         );
-        sent += 1;
+        return { ok: true as const, hash: sub.endpointHash };
       } catch (err: unknown) {
-        failed += 1;
-        const statusCode = (err as { statusCode?: number })?.statusCode;
-        if (statusCode === 404 || statusCode === 410) {
-          await removePushSubscription(sub.endpointHash).catch(() => {});
-          removed += 1;
-        }
+        return {
+          ok: false as const,
+          hash: sub.endpointHash,
+          unregistered: isUnregisteredPushError(err),
+        };
       }
     })
   );
 
-  return { sent, failed, removed };
+  for (const r of results) {
+    if (r.status === 'fulfilled') {
+      if (r.value.ok) {
+        sent += 1;
+      } else {
+        failed += 1;
+        if (r.value.unregistered) {
+          staleHashes.push(r.value.hash);
+        }
+      }
+    } else {
+      failed += 1;
+    }
+  }
+
+  let removed = 0;
+  if (staleHashes.length > 0) {
+    removed = staleHashes.length;
+    await removePushSubscriptionsBatch(staleHashes).catch(() => {
+      removed = 0;
+    });
+  }
+
+  const finishedAtMs = Date.now();
+  const dispatchLatencyMs = Math.max(0, finishedAtMs - resolvedCreatedAtMs);
+  console.log(
+    `[api/push] fanout targets=${targets.length} sent=${sent} failed=${failed} removed=${removed} execMs=${
+      finishedAtMs - startedAtMs
+    } e2eLatencyMs=${dispatchLatencyMs}`
+  );
+
+  return {
+    sent,
+    failed,
+    removed,
+    createdAtMs: resolvedCreatedAtMs,
+    dispatchedAtMs: finishedAtMs,
+    dispatchLatencyMs,
+  };
 }

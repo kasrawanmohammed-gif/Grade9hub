@@ -73,8 +73,11 @@ export async function POST(request: Request): Promise<Response> {
   };
 
   await savePushSubscription(record);
-  const all = await listAllPushSubscriptions();
-  const mineCount = all.filter((s) => matchesCaller(s, caller)).length;
+  const cachedOrAll = await listAllPushSubscriptions();
+  const mineCount = Math.max(
+    1,
+    cachedOrAll.filter((s) => matchesCaller(s, caller)).length
+  );
 
   return jsonResponse({
     ok: true,

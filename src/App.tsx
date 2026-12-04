@@ -50,6 +50,9 @@ import {
 import {
   flushPendingMutationsWithBackoff,
   startGlobalConsistencyChecker,
+  subscribeAccountValidityLocal,
+  subscribeLocalAnnouncements,
+  subscribeLocalHeroBanners,
   syncUserStatsHybrid,
 } from './lib/dataSync';
 import {
@@ -64,6 +67,7 @@ import {
 import { LanguageSwitcher, useLanguage } from './contexts/LanguageContext';
 import { ThemeToggleButton } from './contexts/SettingsContext';
 import { usePushNotifications } from './hooks/usePushNotifications';
+import type { ForegroundFcmPayload } from './lib/fcmClient';
 import { SplashScreen } from './components/SplashScreen';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { PWAInstallButton } from './components/PWAInstallButton';
@@ -81,7 +85,10 @@ import { MultipleChoiceView } from './components/MultipleChoiceView';
 import { TextbooksQAView } from './components/TextbooksQAView';
 import { GeneralQuestionsView } from './components/GeneralQuestionsView';
 import { AskTeacherView } from './components/AskTeacherView';
-import { NotificationsView } from './components/NotificationsView';
+import {
+  InitialNotificationTarget,
+  NotificationsView,
+} from './components/NotificationsView';
 import { AIStudioView } from './components/AIStudioView';
 import { ProfileView } from './components/ProfileView';
 import { SettingsView } from './components/SettingsView';
@@ -91,7 +98,11 @@ import { UserAvatar } from './components/UserAvatar';
 import { onAuthStateChanged, User as FirebaseUser } from 'firebase/auth';
 import { auth } from './lib/firebase';
 import { useStudentGreeting } from './utils/greeting';
-import { showDeviceScreenNotification } from './utils/deviceNotifications';
+import {
+  markNotificationTagSeen,
+  normalizeCanonicalNotificationTag,
+  showDeviceScreenNotification,
+} from './utils/deviceNotifications';
 import {
   broadcastHeroBannersUpdated,
   sanitizeHeroSlidesList,
@@ -109,9 +120,6 @@ import {
   pushSchoolAccountsAsAdmin,
   SchoolAccountMirrorRow,
   signOutFirebaseCloud,
-  subscribeCloudAnnouncements,
-  subscribeCloudHeroBanners,
-  subscribeCurrentUserAccountValidity,
   syncCurrentUserToFirestore,
 } from './lib/cloudAccounts';
 
@@ -155,6 +163,7 @@ function getSafeNotificationState(): { supported: boolean; permission: Notificat
 
 interface ParsedNotificationTarget {
   tab: TabId;
+  notificationId: number | null;
   announcementId: number | null;
   studentId: number | null;
   communityTarget: Omit<CommunityNavTarget, 'seq'> | null;
@@ -163,11 +172,18 @@ interface ParsedNotificationTarget {
 function getInitialTargetFromUrl(): ParsedNotificationTarget {
   try {
     if (typeof window === 'undefined') {
-      return { tab: 'home', announcementId: null, studentId: null, communityTarget: null };
+      return {
+        tab: 'home',
+        notificationId: null,
+        announcementId: null,
+        studentId: null,
+        communityTarget: null,
+      };
     }
     const params = new URLSearchParams(window.location.search);
     const rawTab = params.get('tab');
     const tab: TabId = rawTab && VALID_TABS.has(rawTab as TabId) ? (rawTab as TabId) : 'home';
+    const notificationId = parsePositiveInt(params.get('notificationId'));
     const announcementId = parsePositiveInt(params.get('announcementId'));
     const studentId = parsePositiveInt(params.get('studentId'));
     const rawCommunityTab = params.get('communityTab');
@@ -185,6 +201,7 @@ function getInitialTargetFromUrl(): ParsedNotificationTarget {
 
     return {
       tab: hasCommunityTarget && tab === 'home' && !rawTab ? 'community' : tab,
+      notificationId,
       announcementId,
       studentId,
       communityTarget: hasCommunityTarget
@@ -197,7 +214,13 @@ function getInitialTargetFromUrl(): ParsedNotificationTarget {
         : null,
     };
   } catch {
-    return { tab: 'home', announcementId: null, studentId: null, communityTarget: null };
+    return {
+      tab: 'home',
+      notificationId: null,
+      announcementId: null,
+      studentId: null,
+      communityTarget: null,
+    };
   }
 }
 
@@ -251,6 +274,13 @@ export default function App() {
         ? { seq: 1, ...initialUrlTarget.communityTarget }
         : null
   );
+  const [initialNotificationTarget, setInitialNotificationTarget] =
+    useState<InitialNotificationTarget | null>(() =>
+      initialUrlTarget.notificationId
+        ? { seq: 1, id: initialUrlTarget.notificationId }
+        : null
+    );
+  const notifNavSeqRef = useRef(1);
   const communityNavSeqRef = useRef(1);
   const wsRef = useRef<WebSocket | null>(null);
   const wsEventSeqRef = useRef(0);
@@ -264,13 +294,6 @@ export default function App() {
   }, [user]);
 
   const isPrivileged = Boolean(user && (user.role === 'teacher' || user.isAdmin));
-  const push = usePushNotifications({
-    isAuthenticated: Boolean(user),
-    userNotificationsEnabled: user ? user.notifications_enabled !== false : true,
-    language,
-    userId: user?.id ?? null,
-    userRole: isPrivileged ? 'teacher' : 'student',
-  });
 
   const fetchPublicSettings = useCallback(async () => {
     try {
@@ -297,15 +320,13 @@ export default function App() {
     void fetchPublicSettings();
   }, [fetchPublicSettings]);
 
-  // Real-time cloud hero banner synchronization across devices & tabs
+  // Real-time local-first hero banner synchronization across devices & tabs
   useEffect(() => {
-    const unsubBanners = subscribeCloudHeroBanners((cloudSlides) => {
-      if (!Array.isArray(cloudSlides) || cloudSlides.length === 0) return;
-      saveLocalHeroSlides(cloudSlides);
-      broadcastHeroBannersUpdated(cloudSlides);
+    const unsubBanners = subscribeLocalHeroBanners((slides) => {
+      if (!Array.isArray(slides) || slides.length === 0) return;
       setAppSettings((prev) =>
         prev
-          ? { ...prev, heroSlides: cloudSlides }
+          ? { ...prev, heroSlides: slides }
           : {
               allowStudentRegistration: true,
               communityEnabled: true,
@@ -313,7 +334,7 @@ export default function App() {
               aiTutorEnabled: true,
               defaultLanguage: 'en',
               maintenanceMessage: '',
-              heroSlides: cloudSlides,
+              heroSlides: slides,
             }
       );
     });
@@ -404,9 +425,24 @@ export default function App() {
                 user.notifications_enabled !== false
               ) {
                 const latest = newUnread[0];
+                const canonicalTag = normalizeCanonicalNotificationTag({
+                  notificationId: latest.id,
+                });
                 void showDeviceScreenNotification(latest.title, latest.body, {
-                  tag: `grade9hub-notif-${latest.id}`,
+                  tag: canonicalTag,
                   tab: latest.link_tab || 'notifications',
+                  url:
+                    latest.link_url ||
+                    `/?tab=${encodeURIComponent(latest.link_tab || 'notifications')}&notificationId=${latest.id}`,
+                  createdAtMs: Date.parse(latest.created_at) || undefined,
+                  data: {
+                    notificationId: latest.id,
+                    fullBody: latest.full_body || latest.message || latest.body,
+                    category: latest.category,
+                    attachmentName: latest.attachment_name || undefined,
+                    authorName: latest.author_name || undefined,
+                    createdAtIso: latest.created_at,
+                  },
                 });
               }
             }
@@ -419,6 +455,49 @@ export default function App() {
       // ignore transient notification fetch errors
     }
   }, [user]);
+
+  const handleForegroundPush = useCallback(
+    (payload: ForegroundFcmPayload) => {
+      const canonicalTag = normalizeCanonicalNotificationTag({
+        tag: payload.tag,
+        notificationId: payload.notificationId,
+        announcementId: payload.announcementId,
+      });
+      const activeUser = userRef.current;
+      if (activeUser && activeUser.notifications_enabled !== false) {
+        void showDeviceScreenNotification(payload.title, payload.body, {
+          tag: canonicalTag,
+          tab: payload.tab || 'notifications',
+          url: payload.url || `/?tab=${encodeURIComponent(payload.tab || 'notifications')}`,
+          createdAtMs: payload.createdAtMs,
+          dispatchedAtMs: payload.dispatchedAtMs,
+          data: {
+            ...payload.data,
+            notificationId: payload.notificationId,
+            announcementId: payload.announcementId,
+            category: payload.category,
+            fullBody: payload.data?.fullBody || payload.body,
+          },
+        });
+      }
+      if (activeUser) {
+        void fetchNotifications().catch(() => {});
+        if (payload.announcementId || payload.category === 'announcement') {
+          void fetchAnnouncements().catch(() => {});
+        }
+      }
+    },
+    [fetchNotifications, fetchAnnouncements]
+  );
+
+  const push = usePushNotifications({
+    isAuthenticated: Boolean(user),
+    userNotificationsEnabled: user ? user.notifications_enabled !== false : true,
+    language,
+    userId: user?.id ?? null,
+    userRole: isPrivileged ? 'teacher' : 'student',
+    onForegroundPush: handleForegroundPush,
+  });
 
   const hydrateDashboard = useCallback(async () => {
     await Promise.all([
@@ -893,6 +972,9 @@ export default function App() {
               content?: string;
               type?: 'announcement' | 'material';
               created_by?: number;
+              tag?: string;
+              createdAtMs?: number;
+              created_at?: string;
             };
             const activeUser = userRef.current;
             if (
@@ -905,9 +987,20 @@ export default function App() {
                 p.type === 'material'
                   ? `New Study Material: ${p.title}`
                   : `Announcement: ${p.title}`;
+              const canonicalTag = normalizeCanonicalNotificationTag({
+                tag: p.tag,
+                announcementId: p.id,
+              });
               void showDeviceScreenNotification(notifTitle, (p.content || '').slice(0, 140), {
-                tag: `grade9hub-ann-${p.id ?? Date.now()}`,
+                tag: canonicalTag,
                 tab: 'home',
+                url: p.id ? `/?tab=home&announcementId=${p.id}` : '/?tab=home',
+                createdAtMs: p.createdAtMs || (p.created_at ? Date.parse(p.created_at) : undefined),
+                data: {
+                  announcementId: p.id,
+                  fullBody: p.content || '',
+                  category: p.type || 'announcement',
+                },
               });
             }
           } else if (msg.type === 'announcement:deleted') {
@@ -916,10 +1009,19 @@ export default function App() {
           } else if (msg.type === 'notification:new') {
             void fetchNotifications();
             const p = (msg.payload || {}) as {
+              id?: number;
+              notificationId?: number;
+              announcementId?: number;
+              peerId?: number;
               title?: string;
               body?: string;
+              fullBody?: string;
+              category?: string;
               linkTab?: string;
+              linkUrl?: string;
               createdBy?: number;
+              tag?: string;
+              createdAtMs?: number;
             };
             const activeUser = userRef.current;
             if (
@@ -928,9 +1030,29 @@ export default function App() {
               p.createdBy !== activeUser.id &&
               p.title
             ) {
+              const resolvedNotifId = p.notificationId ?? p.id;
+              const canonicalTag = normalizeCanonicalNotificationTag({
+                tag: p.tag,
+                notificationId: resolvedNotifId,
+                announcementId: p.announcementId,
+                dmPeerId: p.peerId,
+              });
               void showDeviceScreenNotification(p.title, (p.body || '').slice(0, 140), {
-                tag: `grade9hub-ws-${Date.now()}`,
+                tag: canonicalTag,
                 tab: p.linkTab || 'notifications',
+                url:
+                  p.linkUrl ||
+                  (resolvedNotifId
+                    ? `/?tab=${encodeURIComponent(p.linkTab || 'notifications')}&notificationId=${resolvedNotifId}`
+                    : `/?tab=${encodeURIComponent(p.linkTab || 'notifications')}`),
+                createdAtMs: p.createdAtMs,
+                data: {
+                  notificationId: resolvedNotifId,
+                  announcementId: p.announcementId,
+                  peerId: p.peerId,
+                  fullBody: p.fullBody || p.body || '',
+                  category: p.category,
+                },
               });
             }
           } else if (msg.type === 'admin:vault_dirty' && isPrivileged && user?.email) {
@@ -1303,6 +1425,7 @@ export default function App() {
         setInitialStudentChatId(null);
         setInitialAnnouncementId(null);
         setInitialCommunityTarget(null);
+        setInitialNotificationTarget(null);
         setUser(null);
         setActiveTab('home');
       } finally {
@@ -1355,7 +1478,7 @@ export default function App() {
     window.addEventListener('online', handleFocusOrOnline);
     document.addEventListener('visibilitychange', handleVisibility);
 
-    const unsubscribeCloudValidity = subscribeCurrentUserAccountValidity(user.email, (reason) => {
+    const unsubscribeCloudValidity = subscribeAccountValidityLocal(user.email, (reason) => {
       void resetClientAuthState(false, reason);
     });
 
@@ -1373,98 +1496,51 @@ export default function App() {
     };
   }, [user?.id, user?.email, resetClientAuthState]);
 
-  // Real-time Firestore Announcements & Screen/Device Notification listener across devices
+  // Local-first Announcements & cross-device Device Notification listener
   useEffect(() => {
     if (!user) return;
-    const seenKey = `grade9hub_seen_cloud_ann_${user.id}`;
-    let hasSeeded = false;
-    const seenIds = new Set<string>();
-    try {
-      const raw = window.localStorage.getItem(seenKey);
-      if (raw) {
-        hasSeeded = true;
-        const parsed = JSON.parse(raw) as unknown;
-        if (Array.isArray(parsed)) {
-          for (const entry of parsed) {
-            if (typeof entry === 'string') seenIds.add(entry);
+    const unsub = subscribeLocalAnnouncements(user, (localAnnouncements, newFromOthers) => {
+      if (newFromOthers.length > 0 && user.notifications_enabled !== false) {
+        const latest = newFromOthers[0];
+        const notifTitle =
+          latest.type === 'material'
+            ? `New Study Material: ${latest.title}`
+            : `Announcement: ${latest.title}`;
+        const canonicalTag = normalizeCanonicalNotificationTag({
+          announcementId: latest.id || latest.announcementId,
+        });
+        void showDeviceScreenNotification(
+          notifTitle,
+          (latest.content || '').slice(0, 140),
+          {
+            tag: canonicalTag,
+            tab: 'home',
+            url: latest.id ? `/?tab=home&announcementId=${latest.id}` : '/?tab=home',
+            createdAtMs: latest.createdAtMs,
+            data: {
+              announcementId: latest.id,
+              fullBody: latest.content || '',
+              category: latest.type || 'announcement',
+              createdAtIso: latest.created_at,
+            },
           }
-        }
-      }
-    } catch {
-      // ignore storage errors
-    }
-
-    const persistSeen = () => {
-      try {
-        window.localStorage.setItem(seenKey, JSON.stringify(Array.from(seenIds).slice(-200)));
-      } catch {
-        // ignore storage errors
-      }
-    };
-
-    const unsub = subscribeCloudAnnouncements((cloudList) => {
-      if (!hasSeeded) {
-        for (const item of cloudList) {
-          seenIds.add(item.announcementId);
-        }
-        hasSeeded = true;
-        persistSeen();
-      } else {
-        const myFbUid = auth.currentUser?.uid || '';
-        const newlyArrived = cloudList.filter(
-          (item) => !seenIds.has(item.announcementId)
         );
-        if (newlyArrived.length > 0) {
-          for (const item of newlyArrived) {
-            seenIds.add(item.announcementId);
-          }
-          persistSeen();
-
-          const fromOthers = newlyArrived.filter(
-            (item) => !myFbUid || item.authorUid !== myFbUid
-          );
-          if (fromOthers.length > 0 && user.notifications_enabled !== false) {
-            const latest = fromOthers[0];
-            const notifTitle =
-              latest.type === 'material'
-                ? `New Study Material: ${latest.title}`
-                : `Announcement: ${latest.title}`;
-            void showDeviceScreenNotification(
-              notifTitle,
-              (latest.content || '').slice(0, 140),
-              {
-                tag: `grade9hub-ann-${latest.announcementId}`,
-                tab: 'home',
-              }
-            );
-          }
-        }
       }
 
       if (isStaticHostMode()) {
         void fetchAnnouncements();
         void fetchNotifications();
-      } else if (cloudList.length > 0) {
+      } else if (localAnnouncements.length > 0) {
         setAnnouncements((prev) => {
           const existingKeys = new Set(prev.map((a) => `${a.title.trim()}::${a.content.trim()}`));
           const additions: Announcement[] = [];
-          for (const item of cloudList) {
+          for (const item of localAnnouncements) {
             const key = `${item.title.trim()}::${item.content.trim()}`;
             if (existingKeys.has(key) || prev.some((a) => a.id === item.id)) {
               continue;
             }
             existingKeys.add(key);
-            additions.push({
-              id: item.id,
-              title: item.title,
-              content: item.content,
-              type: item.type,
-              attachment_name: item.attachment_name,
-              attachment_url: item.attachment_url,
-              attachment_mime: item.attachment_mime,
-              created_at: item.created_at,
-              author_name: item.author_name,
-            });
+            additions.push(item);
           }
           if (additions.length === 0) return prev;
           return [...additions, ...prev].sort(
@@ -1486,12 +1562,25 @@ export default function App() {
         type?: string;
         tab?: string;
         url?: string;
+        notificationId?: string | number;
+        title?: string;
+        body?: string;
+        category?: string;
+        attachmentName?: string;
+        authorName?: string;
+        createdAtIso?: string;
         communityTab?: string;
         peerId?: string | number;
         groupId?: string | number;
         studentId?: string | number;
         announcementId?: string | number;
         postId?: string | number;
+        payload?: {
+          tag?: string;
+          notificationId?: number | string;
+          announcementId?: number | string;
+          data?: Record<string, unknown>;
+        };
       };
 
       if (msg.type === 'OPEN_NOTIFICATION_TARGET') {
@@ -1500,6 +1589,9 @@ export default function App() {
         setActiveTab(targetTab);
         setMobileMenuOpen(false);
 
+        const notifId = parsePositiveInt(
+          msg.notificationId !== undefined ? String(msg.notificationId) : null
+        );
         const annId = parsePositiveInt(
           msg.announcementId !== undefined ? String(msg.announcementId) : null
         );
@@ -1537,6 +1629,34 @@ export default function App() {
             groupId,
             postId,
           });
+        } else if (
+          notifId ||
+          (targetTab === 'notifications' && (msg.title || msg.body))
+        ) {
+          notifNavSeqRef.current += 1;
+          const validCategory: NotificationItem['category'] =
+            msg.category === 'question' ||
+            msg.category === 'material' ||
+            msg.category === 'reply' ||
+            msg.category === 'chapter'
+              ? msg.category
+              : 'announcement';
+          setInitialNotificationTarget({
+            seq: notifNavSeqRef.current,
+            id: notifId,
+            fallback: {
+              title: msg.title,
+              body: msg.body,
+              full_body: msg.body,
+              message: msg.body,
+              category: validCategory,
+              attachment_name: msg.attachmentName || null,
+              author_name: msg.authorName || null,
+              created_at: msg.createdAtIso,
+              link_tab: targetTab,
+              link_url: msg.url || null,
+            },
+          });
         }
 
         if (userRef.current) {
@@ -1545,9 +1665,21 @@ export default function App() {
       } else if (msg.type === 'OPEN_TAB' && msg.tab && VALID_TABS.has(msg.tab as TabId)) {
         setActiveTab(msg.tab as TabId);
         setMobileMenuOpen(false);
-      } else if (msg.type === 'PUSH_RECEIVED' && userRef.current) {
-        void fetchNotifications().catch(() => {});
-        void fetchAnnouncements().catch(() => {});
+      } else if (msg.type === 'PUSH_RECEIVED') {
+        const canonicalTag = normalizeCanonicalNotificationTag({
+          tag: msg.payload?.tag,
+          notificationId:
+            msg.payload?.notificationId ??
+            (msg.payload?.data?.notificationId as string | number | undefined),
+          announcementId:
+            msg.payload?.announcementId ??
+            (msg.payload?.data?.announcementId as string | number | undefined),
+        });
+        markNotificationTagSeen(canonicalTag);
+        if (userRef.current) {
+          void fetchNotifications().catch(() => {});
+          void fetchAnnouncements().catch(() => {});
+        }
       }
     };
 
@@ -2229,6 +2361,8 @@ export default function App() {
                   onSendTestPush={push.sendTestPush}
                   onRefresh={fetchNotifications}
                   onNavigate={navigateTo}
+                  initialNotificationTarget={initialNotificationTarget}
+                  onClearInitialNotificationTarget={() => setInitialNotificationTarget(null)}
                 />
               )}
 

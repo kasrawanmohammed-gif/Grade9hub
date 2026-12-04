@@ -2432,26 +2432,50 @@ async function triggerVercelPushSend(payload: Record<string, unknown>): Promise<
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
     };
-    const token =
-      window.localStorage.getItem('grade9hub_session_token') ||
-      window.sessionStorage.getItem('grade9hub_session_token');
+    let token: string | null = null;
+    try {
+      token =
+        window.localStorage.getItem('grade9hub_session_token') ||
+        window.sessionStorage.getItem('grade9hub_session_token');
+    } catch {
+      token = null;
+    }
     if (token) {
       headers['Authorization'] = `Bearer ${token}`;
     }
     if (auth.currentUser) {
-      const fbToken = await auth.currentUser.getIdToken().catch(() => '');
+      const fbToken = await auth.currentUser.getIdToken(false).catch(() => '');
       if (fbToken) {
         headers['X-Firebase-Id-Token'] = fbToken;
       }
     }
     if (!headers['Authorization'] && !headers['X-Firebase-Id-Token']) return;
 
-    await fetch('/api/push/send', {
+    const createdAtMs =
+      typeof payload.createdAtMs === 'number' && Number.isFinite(payload.createdAtMs)
+        ? payload.createdAtMs
+        : Date.now();
+    const res = await fetch('/api/push/send', {
       method: 'POST',
       headers,
       credentials: 'include',
-      body: JSON.stringify(payload),
+      keepalive: true,
+      body: JSON.stringify({
+        ...payload,
+        createdAtMs,
+      }),
     });
+    if (res.ok) {
+      const info = (await res.json().catch(() => null)) as {
+        dispatchLatencyMs?: number;
+        sent?: number;
+      } | null;
+      if (info && typeof info.dispatchLatencyMs === 'number') {
+        console.debug(
+          `[Grade9Hub Push] dispatch kind=${String(payload.kind || 'unknown')} sent=${Number(info.sent || 0)} latency=${info.dispatchLatencyMs}ms`
+        );
+      }
+    }
   } catch {
     // non-fatal background push dispatch error
   }
@@ -2463,6 +2487,7 @@ async function triggerVercelPushSend(payload: Record<string, unknown>): Promise<
     if (user.role !== 'teacher' && !user.isAdmin) {
       throw new StaticFallbackHttpError('Administrator or teacher permissions required.', 403);
     }
+    const eventCreatedAtMs = Date.now();
     const formData = options.body instanceof FormData ? options.body : null;
     const title = (formData ? String(formData.get('title') || '') : String(body.title || '')).trim();
     const content = (formData ? String(formData.get('content') || '') : String(body.content || '')).trim();
@@ -2519,14 +2544,14 @@ async function triggerVercelPushSend(payload: Record<string, unknown>): Promise<
           author_name: cloudCreated.author_name,
         }
       : {
-          id: Date.now(),
+          id: eventCreatedAtMs,
           title,
           content,
           type,
           attachment_name: encodedAttachment?.attachmentName || null,
           attachment_url: encodedAttachment?.attachmentUrl || null,
           attachment_mime: encodedAttachment?.attachmentMime || null,
-          created_at: new Date().toISOString(),
+          created_at: new Date(eventCreatedAtMs).toISOString(),
           author_name: user.name || 'Mr. Kasrawan',
         };
 
@@ -2551,6 +2576,7 @@ async function triggerVercelPushSend(payload: Record<string, unknown>): Promise<
       announcementType: type,
       announcementId: created.id,
       senderIcon: user.avatar_url || '',
+      createdAtMs: eventCreatedAtMs,
     });
 
     return { announcement: created };
@@ -3104,6 +3130,7 @@ async function triggerVercelPushSend(payload: Record<string, unknown>): Promise<
       store.dms.push(msg);
       saveStaticCommunityStore(store);
 
+      const dmCreatedAtMs = Date.now();
       const dmPreview = messageText
         ? messageText.slice(0, 120)
         : encodedAttachment?.attachmentName
@@ -3118,6 +3145,7 @@ async function triggerVercelPushSend(payload: Record<string, unknown>): Promise<
         senderName: user.name,
         senderUserId: user.id,
         senderIcon: user.avatar_url || '',
+        createdAtMs: dmCreatedAtMs,
       });
 
       return { message: msg };

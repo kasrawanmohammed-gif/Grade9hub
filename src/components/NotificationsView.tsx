@@ -19,6 +19,12 @@ import { useLanguage } from '../contexts/LanguageContext';
 import { NotificationItem, TabId } from '../types';
 import { formatUtcDateTime } from '../utils/dateFormat';
 
+export interface InitialNotificationTarget {
+  seq: number;
+  id?: number | null;
+  fallback?: Partial<NotificationItem>;
+}
+
 interface NotificationsViewProps {
   notifications: NotificationItem[];
   unreadCount: number;
@@ -36,6 +42,8 @@ interface NotificationsViewProps {
   onSendTestPush?: () => Promise<boolean>;
   onRefresh: () => Promise<void>;
   onNavigate: (tab: TabId) => void;
+  initialNotificationTarget?: InitialNotificationTarget | null;
+  onClearInitialNotificationTarget?: () => void;
 }
 
 export const NotificationsView: React.FC<NotificationsViewProps> = ({
@@ -52,11 +60,14 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
   onDisablePush,
   onRefresh,
   onNavigate,
+  initialNotificationTarget = null,
+  onClearInitialNotificationTarget,
 }) => {
   const { t, dir } = useLanguage();
   const [actionError, setActionError] = useState<string | null>(null);
   const [selectedNotification, setSelectedNotification] = useState<NotificationItem | null>(null);
   const [readIds, setReadIds] = useState<Record<number, boolean>>({});
+  const handledTargetSeqRef = React.useRef<number>(0);
 
   useEffect(() => {
     if (!selectedNotification) return;
@@ -115,7 +126,7 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
     const alreadyRead = isNotificationRead(item);
     setSelectedNotification({ ...item, is_read: 1 });
 
-    if (!alreadyRead) {
+    if (!alreadyRead && item.id > 0) {
       setReadIds((prev) => ({ ...prev, [item.id]: true }));
       try {
         await apiFetch(`/api/notifications/${item.id}/read`, { method: 'POST' });
@@ -127,6 +138,58 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
       }
     }
   };
+
+  useEffect(() => {
+    if (!initialNotificationTarget || initialNotificationTarget.seq === handledTargetSeqRef.current) {
+      return;
+    }
+
+    const targetId = initialNotificationTarget.id ?? null;
+    const matched = targetId
+      ? notifications.find((item) => item.id === targetId)
+      : initialNotificationTarget.fallback?.title
+      ? notifications.find(
+          (item) =>
+            item.title.trim() === initialNotificationTarget.fallback?.title?.trim()
+        )
+      : notifications[0];
+
+    if (matched) {
+      handledTargetSeqRef.current = initialNotificationTarget.seq;
+      void handleOpenNotification(matched);
+      onClearInitialNotificationTarget?.();
+      return;
+    }
+
+    if (initialNotificationTarget.fallback?.title || initialNotificationTarget.fallback?.body) {
+      handledTargetSeqRef.current = initialNotificationTarget.seq;
+      const synthetic: NotificationItem = {
+        id: targetId && targetId > 0 ? targetId : 0,
+        user_id: 0,
+        title: initialNotificationTarget.fallback.title || 'Grade 9 Hub',
+        body: initialNotificationTarget.fallback.body || '',
+        full_body:
+          initialNotificationTarget.fallback.full_body ||
+          initialNotificationTarget.fallback.message ||
+          initialNotificationTarget.fallback.body ||
+          '',
+        message:
+          initialNotificationTarget.fallback.message ||
+          initialNotificationTarget.fallback.body ||
+          '',
+        category: initialNotificationTarget.fallback.category || 'announcement',
+        link_tab: initialNotificationTarget.fallback.link_tab || 'notifications',
+        link_url: initialNotificationTarget.fallback.link_url || null,
+        attachment_name: initialNotificationTarget.fallback.attachment_name || null,
+        author_name: initialNotificationTarget.fallback.author_name || null,
+        is_read: 1,
+        created_at:
+          initialNotificationTarget.fallback.created_at || new Date().toISOString(),
+      };
+      setSelectedNotification(synthetic);
+      onClearInitialNotificationTarget?.();
+    }
+  }, [initialNotificationTarget, notifications]);
 
   const handleMarkAllRead = async () => {
     setActionError(null);

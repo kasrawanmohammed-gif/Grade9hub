@@ -41,27 +41,34 @@ export async function POST(request: Request): Promise<Response> {
     );
   }
 
-  const result = await dispatchPushToSubscriptions(mine, (subLang: PushLang) => {
-    const lang = preferredLang || subLang;
-    return {
-      title:
-        lang === 'ku'
-          ? 'تاقیکردنەوەی ئاگاداری پۆلی ٩'
-          : lang === 'ar'
-          ? 'اختبار إشعارات منصة الصف التاسع'
-          : 'Grade 9 Hub · Test Notification',
-      body:
-        lang === 'ku'
-          ? 'ئاگادارکردنەوەی سیستەم و شاشەی قوفڵ بە سەرکەوتوویی کار دەکات.'
-          : lang === 'ar'
-          ? 'تنبيهات النظام وشاشة القفل تعمل بنجاح على جهازك.'
-          : 'Background and lock-screen push alerts are active on this device.',
-      url: '/?tab=notifications',
-      tab: 'notifications',
-      tag: `grade9hub-test-${caller.firebaseUid || caller.userId || caller.email}`,
-      icon: '/pwa-192x192.png',
-    };
-  });
+  const createdAtMs = Date.now();
+  const result = await dispatchPushToSubscriptions(
+    mine,
+    (subLang: PushLang) => {
+      const lang = preferredLang || subLang;
+      return {
+        title:
+          lang === 'ku'
+            ? 'تاقیکردنەوەی ئاگاداری پۆلی ٩'
+            : lang === 'ar'
+            ? 'اختبار إشعارات منصة الصف التاسع'
+            : 'Grade 9 Hub · Test Notification',
+        body:
+          lang === 'ku'
+            ? 'ئاگادارکردنەوەی سیستەم و شاشەی قوفڵ بە سەرکەوتوویی کار دەکات.'
+            : lang === 'ar'
+            ? 'تنبيهات النظام وشاشة القفل تعمل بنجاح على جهازك.'
+            : 'Background and lock-screen push alerts are active on this device.',
+        url: '/?tab=notifications',
+        tab: 'notifications',
+        tag: `grade9hub-test-${caller.firebaseUid || caller.userId || caller.email}`,
+        icon: '/pwa-192x192.png',
+        createdAtMs,
+        data: { category: 'announcement' },
+      };
+    },
+    { createdAtMs }
+  );
 
   if (result.sent === 0) {
     return jsonResponse(

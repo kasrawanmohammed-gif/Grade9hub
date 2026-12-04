@@ -9,6 +9,7 @@ import type {
   User,
 } from '../types';
 import {
+  ensureAdminUsersDeltaProducer,
   ensureBackgroundDeltaProducers,
   flushPendingMutationsWithBackoff,
   getDataSyncStatusSnapshot,
@@ -253,6 +254,8 @@ export function useAdminStats(
       if (!cancelled) setStatus(nextStatus);
     });
 
+    const stopAdminDeltaProducer = ensureAdminUsersDeltaProducer(currentUser);
+
     void syncAdminStatsHybrid(currentUser, initialSnapshot).finally(() => {
       if (!cancelled) setIsLoading(false);
     });
@@ -261,6 +264,7 @@ export function useAdminStats(
       cancelled = true;
       unsubAdmin();
       unsubStatus();
+      stopAdminDeltaProducer();
     };
   }, [currentUser?.id, isPrivileged, initialSnapshot]);
 

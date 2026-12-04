@@ -1,0 +1,321 @@
+import {
+  deleteDoc,
+  doc,
+  getDoc,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+} from 'firebase/firestore';
+import {
+  deleteToken,
+  getMessaging,
+  getToken,
+  isSupported as isFcmMessagingSupported,
+  type MessagePayload,
+  type Messaging,
+  onMessage,
+} from 'firebase/messaging';
+import { isTrustedCloudAuthUser, parseTimestampMs, sha256AccountKey } from './cloudAccounts';
+import { auth, db, firebaseApp, handleFirestoreError, OperationType } from './firebase';
+
+const FCM_TOKEN_SIG_KEY = 'grade9hub_fcm_token_sig_v1';
+const FCM_TOKEN_HASH_KEY = 'grade9hub_fcm_token_hash_v1';
+
+export interface ForegroundFcmPayload {
+  title: string;
+  body: string;
+  tag: string;
+  tab: string;
+  url: string;
+  notificationId?: number;
+  announcementId?: number;
+  category?: string;
+  createdAtMs?: number;
+  dispatchedAtMs?: number;
+  data: Record<string, string>;
+}
+
+let cachedMessaging: Messaging | null | undefined;
+
+function detectPlatformLabel(): string {
+  try {
+    if (typeof navigator === 'undefined') return 'web';
+    const ua = navigator.userAgent.toLowerCase();
+    const standalone =
+      (typeof window !== 'undefined' &&
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(display-mode: standalone)').matches) ||
+      (navigator as { standalone?: boolean }).standalone === true;
+    if (/iphone|ipad|ipod/.test(ua)) {
+      return standalone ? 'ios-pwa' : 'ios-safari';
+    }
+    if (/android/.test(ua)) {
+      return standalone ? 'android-pwa' : 'android-web';
+    }
+    return standalone ? 'desktop-pwa' : 'desktop-web';
+  } catch {
+    return 'web';
+  }
+}
+
+function safeReadLocal(key: string): string {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return '';
+    return window.localStorage.getItem(key) || '';
+  } catch {
+    return '';
+  }
+}
+
+function safeWriteLocal(key: string, value: string): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    window.localStorage.setItem(key, value);
+  } catch {
+    // ignore iOS Private Mode / WebView storage restrictions
+  }
+}
+
+function safeRemoveLocal(key: string): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    window.localStorage.removeItem(key);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function hasSafePushBrowserApis(): boolean {
+  try {
+    return (
+      typeof window !== 'undefined' &&
+      typeof navigator !== 'undefined' &&
+      'Notification' in window &&
+      Boolean(window.Notification) &&
+      'serviceWorker' in navigator &&
+      'PushManager' in window
+    );
+  } catch {
+    return false;
+  }
+}
+
+async function getSafeMessagingInstance(): Promise<Messaging | null> {
+  if (cachedMessaging !== undefined) return cachedMessaging;
+  if (!hasSafePushBrowserApis()) {
+    cachedMessaging = null;
+    return null;
+  }
+  try {
+    const supported = await isFcmMessagingSupported().catch(() => false);
+    if (!supported) {
+      cachedMessaging = null;
+      return null;
+    }
+    cachedMessaging = getMessaging(firebaseApp);
+    return cachedMessaging;
+  } catch {
+    cachedMessaging = null;
+    return null;
+  }
+}
+
+async function computeFcmTokenDocId(token: string): Promise<string> {
+  const hash = await sha256AccountKey(token).catch(() => '');
+  const cleaned = hash.replace(/[^a-zA-Z0-9_-]/g, '');
+  if (cleaned) return `fcm_${cleaned.slice(0, 48)}`;
+  let fallback = 2166136261;
+  for (let i = 0; i < token.length; i += 1) {
+    fallback ^= token.charCodeAt(i);
+    fallback = Math.imul(fallback, 16777619);
+  }
+  return `fcm_${Math.abs(fallback).toString(36)}`;
+}
+
+export async function registerFcmTokenForCurrentUser(params: {
+  vapidKey: string;
+  serviceWorkerRegistration: ServiceWorkerRegistration;
+  role: 'student' | 'teacher';
+  lang: 'en' | 'ku' | 'ar';
+  notificationsEnabled: boolean;
+}): Promise<string | null> {
+  if (!params.vapidKey || !params.serviceWorkerRegistration || !hasSafePushBrowserApis()) {
+    return null;
+  }
+  try {
+    if (window.Notification.permission !== 'granted') return null;
+  } catch {
+    return null;
+  }
+
+  const fbUser = auth.currentUser;
+  if (!isTrustedCloudAuthUser(fbUser)) {
+    return null;
+  }
+
+  const messaging = await getSafeMessagingInstance();
+  if (!messaging) return null;
+
+  let token = '';
+  try {
+    token = await getToken(messaging, {
+      vapidKey: params.vapidKey,
+      serviceWorkerRegistration: params.serviceWorkerRegistration,
+    });
+  } catch {
+    // Non-fatal: iOS WebKit / strict browsers may reject getToken when standard PushManager still works
+    return null;
+  }
+
+  if (!token || token.length < 16 || token.length > 512) {
+    return null;
+  }
+
+  const sig = `${fbUser.uid}|${token}|${params.role}|${params.lang}|${params.notificationsEnabled ? '1' : '0'}`;
+  const prevSig = safeReadLocal(FCM_TOKEN_SIG_KEY);
+  const prevHash = safeReadLocal(FCM_TOKEN_HASH_KEY);
+  if (prevSig === sig && prevHash) {
+    return token;
+  }
+
+  const tokenHash = await computeFcmTokenDocId(token);
+  const tokenRef = doc(db, 'fcm_tokens', tokenHash);
+  const platform = detectPlatformLabel().slice(0, 40);
+  const safeRole = params.role === 'teacher' ? 'teacher' : 'student';
+  const safeLang = params.lang === 'ku' || params.lang === 'ar' ? params.lang : 'en';
+
+  try {
+    const existingSnap = await getDoc(tokenRef).catch(() => null);
+    if (existingSnap && existingSnap.exists() && existingSnap.data()?.uid === fbUser.uid) {
+      await updateDoc(tokenRef, {
+        token,
+        role: safeRole,
+        lang: safeLang,
+        platform,
+        notificationsEnabled: Boolean(params.notificationsEnabled),
+        updatedAtMs: Date.now(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(tokenRef, {
+        tokenHash,
+        uid: fbUser.uid,
+        token,
+        role: safeRole,
+        lang: safeLang,
+        platform,
+        notificationsEnabled: Boolean(params.notificationsEnabled),
+        updatedAtMs: Date.now(),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    safeWriteLocal(FCM_TOKEN_SIG_KEY, sig);
+    safeWriteLocal(FCM_TOKEN_HASH_KEY, tokenHash);
+    return token;
+  } catch (err) {
+    try {
+      handleFirestoreError(err, OperationType.WRITE, `fcm_tokens/${tokenHash}`);
+    } catch {
+      // swallow non-fatal FCM metadata persistence error so Web Push still succeeds
+    }
+    return token;
+  }
+}
+
+export async function unregisterFcmToken(): Promise<void> {
+  const savedHash = safeReadLocal(FCM_TOKEN_HASH_KEY);
+  safeRemoveLocal(FCM_TOKEN_SIG_KEY);
+  safeRemoveLocal(FCM_TOKEN_HASH_KEY);
+
+  try {
+    const messaging = await getSafeMessagingInstance();
+    if (messaging) {
+      await deleteToken(messaging).catch(() => {});
+    }
+  } catch {
+    // ignore unsupported deleteToken errors
+  }
+
+  if (savedHash && isTrustedCloudAuthUser(auth.currentUser)) {
+    try {
+      await deleteDoc(doc(db, 'fcm_tokens', savedHash));
+    } catch {
+      // ignore missing/permission cleanup errors on sign-out
+    }
+  }
+}
+
+function normalizeFcmPayload(payload: MessagePayload): ForegroundFcmPayload | null {
+  const data = (payload.data || {}) as Record<string, string>;
+  const title = (payload.notification?.title || data.title || 'Grade 9 Hub').trim().slice(0, 120);
+  const body = (payload.notification?.body || data.body || '').trim().slice(0, 300);
+  if (!title && !body) return null;
+
+  const rawTab = typeof data.tab === 'string' && data.tab ? data.tab : 'notifications';
+  const rawUrl =
+    payload.fcmOptions?.link ||
+    (typeof data.url === 'string' && data.url ? data.url : `/?tab=${encodeURIComponent(rawTab)}`);
+  const annNum = data.announcementId ? Number(data.announcementId) : undefined;
+  const notifNum = data.notificationId ? Number(data.notificationId) : undefined;
+  const tag =
+    (typeof data.tag === 'string' && data.tag) ||
+    (annNum && Number.isFinite(annNum)
+      ? `grade9hub-announcement-${annNum}`
+      : notifNum && Number.isFinite(notifNum)
+      ? `grade9hub-notif-${notifNum}`
+      : `grade9hub-fcm-${Date.now()}`);
+
+  const createdAtMs = parseTimestampMs(data.createdAtMs);
+  const dispatchedAtMs = parseTimestampMs(data.dispatchedAtMs);
+
+  return {
+    title: title || 'Grade 9 Hub',
+    body,
+    tag,
+    tab: rawTab,
+    url: rawUrl,
+    notificationId: notifNum && Number.isFinite(notifNum) ? notifNum : undefined,
+    announcementId: annNum && Number.isFinite(annNum) ? annNum : undefined,
+    category: typeof data.category === 'string' ? data.category : undefined,
+    createdAtMs: createdAtMs > 0 ? createdAtMs : undefined,
+    dispatchedAtMs: dispatchedAtMs > 0 ? dispatchedAtMs : undefined,
+    data,
+  };
+}
+
+export function subscribeForegroundFcmMessages(
+  onPayload: (payload: ForegroundFcmPayload) => void
+): () => void {
+  if (!hasSafePushBrowserApis()) {
+    return () => {};
+  }
+  let disposed = false;
+  let unsubFcm: (() => void) | null = null;
+
+  void getSafeMessagingInstance().then((messaging) => {
+    if (disposed || !messaging) return;
+    try {
+      unsubFcm = onMessage(messaging, (rawPayload) => {
+        if (disposed) return;
+        const normalized = normalizeFcmPayload(rawPayload);
+        if (normalized) {
+          onPayload(normalized);
+        }
+      });
+    } catch {
+      // ignore onMessage setup restriction
+    }
+  });
+
+  return () => {
+    disposed = true;
+    if (unsubFcm) {
+      try {
+        unsubFcm();
+      } catch {
+        // ignore unsubscribe error
+      }
+    }
+  };
+}

@@ -25,4 +25,4 @@
 14. **Cross-User DM Snooping or Impersonation**: Reading `/direct_messages` where `request.auth.uid` is not in `participants`, listing without `participants` filter, or sending a DM with `senderUid != request.auth.uid` -> DENIED.
 15. **Unauthorized Announcement Creation or Revocation Forgery**: Non-teacher student creating/deleting `/announcements/{id}` or forging `createdAt != request.time`, or non-admin writing `/account_revocations/{id}` -> DENIED.
 16. **Unauthorized Hero Banner Write or Oversized Payload**: Non-admin student writing, updating, or deleting `/hero_banners/{bannerId}`, injecting unknown fields, or exceeding 280KB banner `src` size -> DENIED (`isAdmin() || isTeacherUser()` + `isValidHeroBanner` required).
-
+17. **Cross-User FCM Token Hijacking or Teacher Role Spoofing**: Non-owner attempting to read/write `/fcm_tokens/{tokenHash}`, injecting PII `email`, or student registering a token with `role: 'teacher'` -> DENIED.

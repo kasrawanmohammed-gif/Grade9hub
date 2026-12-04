@@ -514,6 +514,42 @@ service cloud.firestore {
         data.createdAt is timestamp;
     }
 
+    function isValidFcmToken(data, tokenHash) {
+      return data.keys().hasAll([
+          'tokenHash',
+          'uid',
+          'token',
+          'role',
+          'lang',
+          'notificationsEnabled',
+          'updatedAtMs',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'tokenHash',
+          'uid',
+          'token',
+          'role',
+          'lang',
+          'platform',
+          'notificationsEnabled',
+          'updatedAtMs',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.tokenHash is string && data.tokenHash == tokenHash && isValidId(data.tokenHash) &&
+        data.uid is string && isValidId(data.uid) &&
+        data.token is string && data.token.size() >= 16 && data.token.size() <= 512 &&
+        data.role in ['student', 'teacher'] &&
+        data.lang in ['en', 'ku', 'ar'] &&
+        (!data.keys().hasAny(['platform']) || (data.platform is string && data.platform.size() <= 40)) &&
+        data.notificationsEnabled is bool &&
+        data.updatedAtMs is number && data.updatedAtMs >= 0 && data.updatedAtMs <= 9999999999999 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
     // 1. Private User Accounts (/users/{userId}) - PII isolated to Owner or Admin
     match /users/{userId} {
       allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
@@ -838,6 +874,51 @@ service cloud.firestore {
         isValidHeroBanner(incoming(), bannerId) &&
         incoming().updatedAt == request.time;
       allow delete: if isValidId(bannerId) && (isAdmin() || isTeacherUser());
+    }
+
+    // 11. Firebase Cloud Messaging Device Tokens (/fcm_tokens/{tokenHash}) - PII-free, owner-scoped
+    match /fcm_tokens/{tokenHash} {
+      allow get: if isValidId(tokenHash) &&
+        isSignedIn() &&
+        (existing().uid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() &&
+        (resource.data.uid == request.auth.uid || isAdmin());
+      allow create: if isValidId(tokenHash) &&
+        isSignedIn() &&
+        isValidFcmToken(incoming(), tokenHash) &&
+        incoming().uid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          incoming().role == 'student' ||
+          isAdmin() ||
+          isTeacherUser()
+        );
+      allow update: if isValidId(tokenHash) &&
+        isSignedIn() &&
+        isValidFcmToken(incoming(), tokenHash) &&
+        existing().uid == request.auth.uid &&
+        incoming().uid == existing().uid &&
+        incoming().tokenHash == existing().tokenHash &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          incoming().role == existing().role ||
+          isAdmin() ||
+          isTeacherUser()
+        ) &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'token',
+          'role',
+          'lang',
+          'platform',
+          'notificationsEnabled',
+          'updatedAtMs',
+          'updatedAt'
+        ]);
+      allow delete: if isValidId(tokenHash) &&
+        isSignedIn() &&
+        (existing().uid == request.auth.uid || isAdmin());
     }
   }
 }

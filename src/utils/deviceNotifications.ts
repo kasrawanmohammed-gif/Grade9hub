@@ -9,6 +9,61 @@ export interface DeviceScreenNotificationOptions {
   dir?: 'ltr' | 'rtl' | 'auto';
   data?: Record<string, unknown>;
   requireInteraction?: boolean;
+  createdAtMs?: number;
+  dispatchedAtMs?: number;
+}
+
+const TAG_DEDUPE_WINDOW_MS = 60_000;
+const recentAlertTags = new Map<string, number>();
+
+export function normalizeCanonicalNotificationTag(opts: {
+  tag?: string | null;
+  announcementId?: number | string | null;
+  notificationId?: number | string | null;
+  dmPeerId?: number | string | null;
+  fallback?: string;
+}): string {
+  const rawTag = (opts.tag || '').trim();
+  if (rawTag) {
+    // Normalize legacy `grade9hub-ann-<id>` to `grade9hub-announcement-<id>`
+    if (rawTag.startsWith('grade9hub-ann-')) {
+      return `grade9hub-announcement-${rawTag.slice('grade9hub-ann-'.length)}`;
+    }
+    return rawTag;
+  }
+  if (opts.announcementId !== undefined && opts.announcementId !== null && String(opts.announcementId).trim()) {
+    return `grade9hub-announcement-${String(opts.announcementId).trim()}`;
+  }
+  if (opts.notificationId !== undefined && opts.notificationId !== null && String(opts.notificationId).trim()) {
+    return `grade9hub-notif-${String(opts.notificationId).trim()}`;
+  }
+  if (opts.dmPeerId !== undefined && opts.dmPeerId !== null && String(opts.dmPeerId).trim()) {
+    return `grade9hub-dm-${String(opts.dmPeerId).trim()}`;
+  }
+  return opts.fallback || `grade9hub-notif-${Date.now()}`;
+}
+
+export function markNotificationTagSeen(tag: string): void {
+  if (!tag || tag === 'grade9hub-notification' || tag === 'grade9hub-test') return;
+  const now = Date.now();
+  for (const [k, ts] of recentAlertTags.entries()) {
+    if (now - ts > TAG_DEDUPE_WINDOW_MS) {
+      recentAlertTags.delete(k);
+    }
+  }
+  recentAlertTags.set(tag, now);
+}
+
+export function shouldSuppressDuplicateTag(tag: string): boolean {
+  if (!tag || tag === 'grade9hub-notification' || tag === 'grade9hub-test') return false;
+  const now = Date.now();
+  for (const [k, ts] of recentAlertTags.entries()) {
+    if (now - ts > TAG_DEDUPE_WINDOW_MS) {
+      recentAlertTags.delete(k);
+    }
+  }
+  const prev = recentAlertTags.get(tag);
+  return Boolean(prev && now - prev <= TAG_DEDUPE_WINDOW_MS);
 }
 
 function sanitizeLocalNotificationIcon(raw?: string): string {
@@ -20,8 +75,8 @@ function sanitizeLocalNotificationIcon(raw?: string): string {
 
 /**
  * Triggers a device/screen notification reliably across Desktop Chrome/Safari,
- * Android Chrome, and installed iOS/Android PWAs by preferring
- * `ServiceWorkerRegistration.showNotification` and falling back to `new Notification`.
+ * Android Chrome, and installed iOS/Android PWAs with 60s cross-channel deduplication
+ * by preferring `ServiceWorkerRegistration.showNotification` and falling back to `new Notification`.
  */
 export async function showDeviceScreenNotification(
   title: string,
@@ -41,12 +96,27 @@ export async function showDeviceScreenNotification(
 
   const safeTitle = String(title || 'Grade 9 Hub').trim().slice(0, 120) || 'Grade 9 Hub';
   const safeBody = String(body || '').trim().slice(0, 300);
-  const tag = options.tag || `grade9hub-notif-${Date.now()}`;
+  const tag = normalizeCanonicalNotificationTag({
+    tag: options.tag,
+    fallback: `grade9hub-notif-${Date.now()}`,
+  });
+
+  if (shouldSuppressDuplicateTag(tag)) {
+    return false;
+  }
+  markNotificationTagSeen(tag);
+
   const tab = options.tab || 'notifications';
   const url = options.url || `/?tab=${encodeURIComponent(tab)}`;
   const icon = sanitizeLocalNotificationIcon(options.icon);
+  const nowMs = Date.now();
 
-  if ('serviceWorker' in navigator) {
+  if (options.createdAtMs && options.createdAtMs > 0) {
+    const totalLatencyMs = Math.max(0, nowMs - options.createdAtMs);
+    console.debug(`[Grade9Hub Push] delivered tag=${tag} latency=${totalLatencyMs}ms`);
+  }
+
+  if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
     try {
       const registration = await ensureServiceWorkerActive({ timeoutMs: 2500 });
 
@@ -64,12 +134,19 @@ export async function showDeviceScreenNotification(
           vibrate: [180, 90, 180],
           dir: options.dir || (options.lang === 'ku' || options.lang === 'ar' ? 'rtl' : 'ltr'),
           lang: options.lang || 'en',
-          timestamp: Date.now(),
+          timestamp: options.createdAtMs && options.createdAtMs > 0 ? options.createdAtMs : nowMs,
           requireInteraction: Boolean(options.requireInteraction),
           data: {
             ...(options.data || {}),
+            title: safeTitle,
+            body: safeBody,
+            fullBody: String((options.data?.fullBody as string | undefined) || body || safeBody),
             url,
             tab,
+            tag,
+            createdAtIso: new Date(
+              options.createdAtMs && options.createdAtMs > 0 ? options.createdAtMs : nowMs
+            ).toISOString(),
           },
         };
         await registration.showNotification(safeTitle, swOptions);

@@ -21,8 +21,8 @@ import {
   createCloudAnnouncement,
   deleteCloudAnnouncement,
   saveCloudHeroBanners,
-  subscribeCloudHeroBanners,
 } from '../lib/cloudAccounts';
+import { subscribeLocalHeroBanners } from '../lib/dataSync';
 import { useLanguage } from '../contexts/LanguageContext';
 import {
   Announcement,
@@ -33,7 +33,6 @@ import {
 import { HERO_SLIDES, type HeroSlide } from '../config/heroSlides';
 import {
   HERO_BANNERS_CHANNEL_NAME,
-  HERO_BANNERS_UPDATED_EVENT,
   broadcastHeroBannersUpdated,
   loadLocalHeroSlides,
   sanitizeHeroSlidesList,
@@ -141,22 +140,11 @@ export const HomeView: React.FC<HomeViewProps> = ({
   }, [appSettings?.heroSlides]);
 
   useEffect(() => {
-    const unsubCloud = subscribeCloudHeroBanners((cloudSlides) => {
-      if (cloudSlides.length > 0) {
-        setHeroSlides(cloudSlides);
-        saveLocalHeroSlides(cloudSlides);
+    const unsubLocalBanners = subscribeLocalHeroBanners((slides) => {
+      if (slides.length > 0) {
+        setHeroSlides(slides);
       }
     });
-
-    const handleCustomUpdate = (e: Event) => {
-      const detailSlides = sanitizeHeroSlidesList(
-        (e as CustomEvent<{ slides?: HeroSlide[] }>)?.detail?.slides
-      );
-      if (detailSlides.length > 0) {
-        setHeroSlides(detailSlides);
-      }
-    };
-    window.addEventListener(HERO_BANNERS_UPDATED_EVENT, handleCustomUpdate);
 
     let channel: BroadcastChannel | null = null;
     try {
@@ -175,8 +163,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
     }
 
     return () => {
-      unsubCloud();
-      window.removeEventListener(HERO_BANNERS_UPDATED_EVENT, handleCustomUpdate);
+      unsubLocalBanners();
       if (channel) {
         try {
           channel.close();
