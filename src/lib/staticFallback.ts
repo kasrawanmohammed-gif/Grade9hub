@@ -2573,6 +2573,7 @@ async function triggerVercelPushSend(payload: Record<string, unknown>): Promise<
       kind: 'announcement',
       title,
       preview: content.slice(0, 140),
+      fullBody: content,
       announcementType: type,
       announcementId: created.id,
       senderIcon: user.avatar_url || '',
@@ -2725,7 +2726,12 @@ async function triggerVercelPushSend(payload: Record<string, unknown>): Promise<
     return { publicKey: buildTimeKey || null, configured: Boolean(buildTimeKey) };
   }
   if (pathname === '/api/push/status') {
-    return { configured: false, subscriptionCount: 0, currentEndpointRegistered: false };
+    return {
+      configured: false,
+      subscriptionCount: 0,
+      currentEndpointRegistered: false,
+      persistence: 'none',
+    };
   }
   if (pathname.startsWith('/api/push/')) {
     return { ok: true };
@@ -2823,6 +2829,19 @@ async function triggerVercelPushSend(payload: Record<string, unknown>): Promise<
     };
     store.posts.unshift(created);
     saveStaticCommunityStore(store);
+
+    void triggerVercelPushSend({
+      kind: 'community_post',
+      postId: created.id,
+      chapterNumber,
+      preview: content.slice(0, 140),
+      fullBody: content,
+      senderName: user.name,
+      senderUserId: user.id,
+      senderIcon: user.avatar_url || '',
+      createdAtMs: Date.now(),
+    });
+
     return { post: created };
   }
 
@@ -2859,6 +2878,28 @@ async function triggerVercelPushSend(payload: Record<string, unknown>): Promise<
     };
     post.comments.push(comment);
     saveStaticCommunityStore(store);
+
+    if (post.author_id !== user.id) {
+      const { users } = await buildMergedAccountsRegistry();
+      const postAuthor = users.find((u) => u.id === post.author_id);
+      if (postAuthor) {
+        void triggerVercelPushSend({
+          kind: 'community_comment',
+          postId,
+          commentId: comment.id,
+          preview: content.slice(0, 140),
+          fullBody: content,
+          recipientUid: postAuthor.cloudUid || '',
+          recipientEmail: postAuthor.email || '',
+          recipientUserId: postAuthor.id,
+          senderName: user.name,
+          senderUserId: user.id,
+          senderIcon: user.avatar_url || '',
+          createdAtMs: Date.now(),
+        });
+      }
+    }
+
     return { comment };
   }
 
@@ -3138,7 +3179,9 @@ async function triggerVercelPushSend(payload: Record<string, unknown>): Promise<
         : 'Sent a message';
       void triggerVercelPushSend({
         kind: 'dm',
+        messageId: msg.id,
         preview: dmPreview,
+        fullBody: messageText || dmPreview,
         recipientUid: targetAccount?.cloudUid || '',
         recipientEmail: targetAccount?.email || '',
         recipientUserId: peerId,
@@ -3243,6 +3286,26 @@ async function triggerVercelPushSend(payload: Record<string, unknown>): Promise<
       group.last_message_text = messageText;
       group.last_message_at = msg.created_at;
       saveStaticCommunityStore(store);
+
+      const { users } = await buildMergedAccountsRegistry();
+      const memberIds = new Set((store.groupMembers[String(groupId)] || []).map((m) => m.id));
+      const recipientAccounts = users.filter((u) => u.id !== user.id && (memberIds.size === 0 || memberIds.has(u.id)));
+      void triggerVercelPushSend({
+        kind: 'group_message',
+        groupId,
+        groupName: group.name,
+        messageId: msg.id,
+        preview: messageText.slice(0, 140),
+        fullBody: messageText,
+        recipientUids: recipientAccounts.map((u) => u.cloudUid).filter(Boolean),
+        recipientEmails: recipientAccounts.map((u) => u.email).filter(Boolean),
+        recipientUserIds: recipientAccounts.map((u) => u.id),
+        senderName: user.name,
+        senderUserId: user.id,
+        senderIcon: user.avatar_url || '',
+        createdAtMs: Date.now(),
+      });
+
       return { message: msg };
     }
   }

@@ -178,6 +178,7 @@ export function parseTimestampMs(raw: unknown): number {
 export interface PushPayload {
   title: string;
   body: string;
+  fullBody?: string;
   url?: string;
   tab?: string;
   tag?: string;
@@ -218,10 +219,13 @@ function buildWirePayload(
       ? payload.url
       : `/?tab=${encodeURIComponent(safeTab)}`;
   const createdAtMs = parseTimestampMs(payload.createdAtMs) || fallbackCreatedAtMs;
+  const safeBody = String(payload.body || '').trim().slice(0, 280);
+  const safeFullBody = String(payload.fullBody || payload.body || '').trim().slice(0, 1200);
 
   const normalized: PushPayload = {
     title: String(payload.title || 'Grade 9 Hub').trim().slice(0, 120) || 'Grade 9 Hub',
-    body: String(payload.body || '').trim().slice(0, 280),
+    body: safeBody,
+    fullBody: safeFullBody || safeBody,
     url: safeUrl,
     tab: safeTab,
     tag: String(payload.tag || 'grade9hub-notification').slice(0, 120),
@@ -237,6 +241,7 @@ function buildWirePayload(
       ...(payload.data || {}),
       url: safeUrl,
       tab: safeTab,
+      fullBody: safeFullBody || safeBody,
       createdAtMs,
       dispatchedAtMs,
     },
@@ -257,7 +262,7 @@ function isUnregisteredPushError(err: unknown): boolean {
     errText.includes('invalidregistration') ||
     errText.includes('registration-token-not-registered') ||
     errText.includes('invalid-registration-token') ||
-    errText.includes('expired')
+    errText.includes('unsubscribed or expired')
   );
 }
 
@@ -328,11 +333,23 @@ async function deliverToRows(
           {
             TTL: 86400,
             urgency: 'high',
-            timeout: 3500,
+            timeout: 9000,
           }
         );
         return { ok: true as const, id: sub.id };
       } catch (err: unknown) {
+        const pushErr = err as { statusCode?: number; message?: string };
+        let endpointHost = 'unknown';
+        try {
+          endpointHost = new URL(sub.endpoint).host;
+        } catch {
+          // ignore invalid URL
+        }
+        console.warn(
+          `[server/push] delivery failed host=${endpointHost} status=${pushErr?.statusCode ?? 'err'} msg=${String(
+            pushErr?.message || ''
+          ).slice(0, 120)}`
+        );
         return {
           ok: false as const,
           id: sub.id,

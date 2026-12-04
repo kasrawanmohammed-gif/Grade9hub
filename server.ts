@@ -1482,6 +1482,58 @@ function requireTeacher(req: AuthenticatedRequest, res: Response, next: NextFunc
   next();
 }
 
+async function requirePushAuth(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  const { user, needsPassportRestore, sessionRevoked } = getAuthenticatedUserWithMeta(req);
+  if (user) {
+    req.user = user;
+    next();
+    return;
+  }
+
+  const fbTokenRaw = req.headers['x-firebase-id-token'];
+  const fbToken = typeof fbTokenRaw === 'string' ? fbTokenRaw.trim() : '';
+  if (fbToken) {
+    try {
+      const verified = await verifyFirebaseIdToken(fbToken);
+      const emailLower = verified.email.trim().toLowerCase();
+      if (getAccountDeletedAtMs(emailLower) !== null) {
+        res.status(401).json({
+          error: 'Your account session was ended or removed by an administrator.',
+          sessionRevoked: true,
+          reason: 'account_deleted',
+        });
+        return;
+      }
+
+      const row = db
+        .prepare(`SELECT ${USER_SELECT_COLS}, password_hash FROM users WHERE LOWER(email) = LOWER(?)`)
+        .get(emailLower) as (DbUserRow & { password_hash: string }) | undefined;
+
+      if (row && row.password_hash !== BOOTSTRAP_PENDING_HASH) {
+        req.user = serializeAuthUser(row);
+        next();
+        return;
+      }
+    } catch {
+      // Fall through to standard 401 response
+    }
+  }
+
+  res.status(401).json({
+    error: sessionRevoked
+      ? 'Your account session was ended or removed by an administrator.'
+      : 'Authentication required. Please log in.',
+    ...(sessionRevoked ? { sessionRevoked: true, reason: 'account_deleted' } : {}),
+    ...(needsPassportRestore && !sessionRevoked
+      ? { needsPassportRestore: true, dbEmpty: getRealUserCount() === 0 }
+      : {}),
+  });
+}
+
 function notifyAllStudents(params: {
   title: string;
   body: string;
@@ -1526,6 +1578,7 @@ function notifyAllStudents(params: {
   const tag = params.tag || `grade9hub-${params.category}`;
   const icon = sanitizePushIconUrl(params.icon);
   const compactPushBody = params.pushBody ?? params.body.slice(0, 200);
+  const fullPushBody = params.body;
   const baseData = {
     ...(params.data || {}),
     category: params.category,
@@ -1538,6 +1591,7 @@ function notifyAllStudents(params: {
           const item = params.localizedFactory!(lang);
           return {
             ...item,
+            fullBody: item.fullBody || fullPushBody,
             createdAtMs: item.createdAtMs || createdAtMs,
             data: {
               ...baseData,
@@ -1548,6 +1602,7 @@ function notifyAllStudents(params: {
       : {
           title: params.title,
           body: compactPushBody,
+          fullBody: fullPushBody,
           url,
           tab: params.linkTab,
           tag,
@@ -1589,6 +1644,7 @@ function notifySingleUser(params: {
   const tag = params.tag || `grade9hub-${params.category}`;
   const icon = sanitizePushIconUrl(params.icon);
   const compactPushBody = params.pushBody ?? params.body.slice(0, 200);
+  const fullPushBody = params.body;
   const baseData = {
     ...(params.data || {}),
     category: params.category,
@@ -1603,6 +1659,7 @@ function notifySingleUser(params: {
           const item = params.localizedFactory!(lang);
           return {
             ...item,
+            fullBody: item.fullBody || fullPushBody,
             createdAtMs: item.createdAtMs || createdAtMs,
             data: {
               ...baseData,
@@ -1613,6 +1670,7 @@ function notifySingleUser(params: {
       : {
           title: params.title,
           body: compactPushBody,
+          fullBody: fullPushBody,
           url,
           tab: params.linkTab,
           tag,
@@ -4285,11 +4343,41 @@ async function startServer() {
 
     void autoTranslateChapterInBackground(chapterNumber);
 
+    const chapterTag = `grade9hub-chapter-${chapterNumber}-${Date.now()}`;
+    const chapterUrl = `/?tab=multiple-choice&chapter=${chapterNumber}`;
+    const chapterFullBody = `Mr. Kasrawan updated Chapter ${chapterNumber}: "${title}".`;
     notifyAllStudents({
       title: `Chapter ${chapterNumber} Updated`,
-      body: `Mr. Kasrawan updated Chapter ${chapterNumber}: "${title}".`,
+      body: chapterFullBody,
+      pushBody: chapterFullBody.slice(0, 140),
       category: 'chapter',
       linkTab: 'multiple-choice',
+      linkUrl: chapterUrl,
+      tag: chapterTag,
+      excludeUserId: req.user?.id,
+      includeTeachers: true,
+      data: { chapterNumber },
+      localizedFactory: (lang: PushLang) => ({
+        title:
+          lang === 'ku'
+            ? `بەشی ${chapterNumber} نوێ کرایەوە`
+            : lang === 'ar'
+            ? `تم تحديث الفصل ${chapterNumber}`
+            : `Chapter ${chapterNumber} Updated`,
+        body:
+          lang === 'ku'
+            ? `م. کەسرەوان بەشی ${chapterNumber}ی نوێ کردەوە: "${title}".`.slice(0, 160)
+            : lang === 'ar'
+            ? `حدّث الأستاذ كسروان الفصل ${chapterNumber}: "${title}".`.slice(0, 160)
+            : chapterFullBody.slice(0, 160),
+        fullBody: chapterFullBody,
+        url: chapterUrl,
+        tab: 'multiple-choice',
+        tag: chapterTag,
+        lang,
+        dir: lang === 'en' ? 'ltr' : 'rtl',
+        data: { chapterNumber },
+      }),
     });
 
     const updated = db
@@ -4413,11 +4501,49 @@ async function startServer() {
     void autoTranslateQuestionInBackground(newId);
 
     const targetLabel = scope === 'general' ? 'General Questions' : `Chapter ${chapterNumber}`;
+    const questionTab = scope === 'general' ? 'general-questions' : 'multiple-choice';
+    const questionUrl =
+      scope === 'general'
+        ? '/?tab=general-questions'
+        : `/?tab=multiple-choice&chapter=${chapterNumber}`;
+    const questionTag = `grade9hub-question-${newId}`;
+    const questionFullBody = `Mr. Kasrawan added a new question to ${targetLabel}:\n${questionText}`;
     notifyAllStudents({
       title: `New Question in ${targetLabel}`,
-      body: `Mr. Kasrawan added a new question to ${targetLabel}.`,
+      body: questionFullBody,
+      pushBody: `Mr. Kasrawan added a new question to ${targetLabel}.`,
       category: 'question',
-      linkTab: scope === 'general' ? 'general-questions' : 'multiple-choice',
+      linkTab: questionTab,
+      linkUrl: questionUrl,
+      tag: questionTag,
+      excludeUserId: user.id,
+      includeTeachers: true,
+      data: { questionId: newId, chapterNumber },
+      localizedFactory: (lang: PushLang) => ({
+        title:
+          lang === 'ku'
+            ? scope === 'general'
+              ? 'پرسیارێکی نوێ لە پرسیارە گشتییەکان'
+              : `پرسیارێکی نوێ لە بەشی ${chapterNumber}`
+            : lang === 'ar'
+            ? scope === 'general'
+              ? 'سؤال جديد في الأسئلة العامة'
+              : `سؤال جديد في الفصل ${chapterNumber}`
+            : `New Question in ${targetLabel}`,
+        body:
+          lang === 'ku'
+            ? `م. کەسرەوان پرسیارێکی نوێی زیاد کرد بۆ ${scope === 'general' ? 'پرسیارە گشتییەکان' : `بەشی ${chapterNumber}`}.`
+            : lang === 'ar'
+            ? `أضاف الأستاذ كسروان سؤالاً جديداً إلى ${scope === 'general' ? 'الأسئلة العامة' : `الفصل ${chapterNumber}`}.`
+            : `Mr. Kasrawan added a new question to ${targetLabel}.`,
+        fullBody: questionFullBody,
+        url: questionUrl,
+        tab: questionTab,
+        tag: questionTag,
+        lang,
+        dir: lang === 'en' ? 'ltr' : 'rtl',
+        data: { questionId: newId, chapterNumber },
+      }),
     });
 
     const created = db.prepare('SELECT * FROM questions WHERE id = ?').get(newId);
@@ -4477,11 +4603,40 @@ async function startServer() {
     }
 
     const summary = Array.from(chaptersAffected).join(', ');
+    const bulkTag = `grade9hub-question-bulk-${Date.now()}`;
+    const bulkBody = `Mr. Kasrawan published ${items.length} new questions in ${summary}.`;
     notifyAllStudents({
       title: `${items.length} New Questions Added`,
-      body: `Mr. Kasrawan published ${items.length} new questions in ${summary}.`,
+      body: bulkBody,
+      pushBody: bulkBody.slice(0, 160),
       category: 'question',
       linkTab: 'multiple-choice',
+      linkUrl: '/?tab=multiple-choice',
+      tag: bulkTag,
+      excludeUserId: user.id,
+      includeTeachers: true,
+      data: { count: items.length },
+      localizedFactory: (lang: PushLang) => ({
+        title:
+          lang === 'ku'
+            ? `${items.length} پرسیاری نوێ زیاد کران`
+            : lang === 'ar'
+            ? `تمت إضافة ${items.length} أسئلة جديدة`
+            : `${items.length} New Questions Added`,
+        body:
+          lang === 'ku'
+            ? `م. کەسرەوان ${items.length} پرسیاری نوێی بڵاوکردەوە لە ${summary}.`.slice(0, 160)
+            : lang === 'ar'
+            ? `نشر الأستاذ كسروان ${items.length} أسئلة جديدة في ${summary}.`.slice(0, 160)
+            : bulkBody.slice(0, 160),
+        fullBody: bulkBody,
+        url: '/?tab=multiple-choice',
+        tab: 'multiple-choice',
+        tag: bulkTag,
+        lang,
+        dir: lang === 'en' ? 'ltr' : 'rtl',
+        data: { count: items.length },
+      }),
     });
 
     res.status(201).json({ ok: true, count: items.length });
@@ -5241,13 +5396,56 @@ async function startServer() {
           user.id
         );
 
+      const resourceId = Number(result.lastInsertRowid);
+      const resourceTag = `grade9hub-material-${resourceId}`;
+      const resourceUrl = chapterNumber
+        ? `/?tab=textbooks-qa&chapter=${chapterNumber}`
+        : '/?tab=textbooks-qa';
+      const resourceFullBody = chapterNumber
+        ? `Added to Chapter ${chapterNumber} in Textbooks & Study Q&A.${summary ? `\n\n${summary}` : ''}`
+        : `Added to Grade 9 Textbooks & Study Q&A.${summary ? `\n\n${summary}` : ''}`;
+
       notifyAllStudents({
         title: `New Textbook Material: ${title}`,
-        body: chapterNumber
+        body: resourceFullBody,
+        pushBody: (chapterNumber
           ? `Added to Chapter ${chapterNumber} in Textbooks & Study Q&A.`
-          : 'Added to Grade 9 Textbooks & Study Q&A.',
+          : 'Added to Grade 9 Textbooks & Study Q&A.'
+        ).slice(0, 160),
         category: 'material',
         linkTab: 'textbooks-qa',
+        linkUrl: resourceUrl,
+        tag: resourceTag,
+        excludeUserId: user.id,
+        includeTeachers: true,
+        data: { resourceId, chapterNumber },
+        localizedFactory: (lang: PushLang) => ({
+          title:
+            lang === 'ku'
+              ? `سەرچاوەی خوێندنی نوێ: ${title}`
+              : lang === 'ar'
+              ? `مادة دراسية جديدة: ${title}`
+              : `New Textbook Material: ${title}`,
+          body:
+            lang === 'ku'
+              ? chapterNumber
+                ? `زیادکرا بۆ بەشی ${chapterNumber} لە کتێب و پرسیار و وەڵام.`
+                : 'زیادکرا بۆ بەشی کتێب و پرسیار و وەڵام.'
+              : lang === 'ar'
+              ? chapterNumber
+                ? `أضيفت إلى الفصل ${chapterNumber} في الكتب الدراسية.`
+                : 'أضيفت إلى قسم الكتب الدراسية والأسئلة.'
+              : chapterNumber
+              ? `Added to Chapter ${chapterNumber} in Textbooks & Study Q&A.`
+              : 'Added to Grade 9 Textbooks & Study Q&A.',
+          fullBody: resourceFullBody,
+          url: resourceUrl,
+          tab: 'textbooks-qa',
+          tag: resourceTag,
+          lang,
+          dir: lang === 'en' ? 'ltr' : 'rtl',
+          data: { resourceId, chapterNumber },
+        }),
       });
 
       checkpointDatabase();
@@ -5512,8 +5710,9 @@ async function startServer() {
           attachmentSize
         );
 
+      const teacherMessageId = Number(result.lastInsertRowid);
       const teacherChatUrl = `/?tab=ask-teacher&studentId=${targetStudentId}`;
-      const teacherChatTag = `grade9hub-teacher-${targetStudentId}`;
+      const teacherChatTag = `grade9hub-teacher-${targetStudentId}-${teacherMessageId}`;
       const senderIcon = sanitizePushIconUrl(user.avatar_url);
       const fullNotifBody = messageText
         ? attachmentName
@@ -5536,7 +5735,7 @@ async function startServer() {
           linkUrl: teacherChatUrl,
           tag: teacherChatTag,
           icon: senderIcon,
-          data: { studentId: targetStudentId },
+          data: { studentId: targetStudentId, messageId: teacherMessageId },
           localizedFactory: (lang: PushLang) => ({
             title:
               lang === 'ku'
@@ -5551,13 +5750,14 @@ async function startServer() {
               : lang === 'ar'
               ? `أرسل مرفقاً: ${attachmentName}`
               : previewBody,
+            fullBody: fullNotifBody,
             url: teacherChatUrl,
             tab: 'ask-teacher',
             tag: teacherChatTag,
             icon: senderIcon,
             lang,
             dir: lang === 'en' ? 'ltr' : 'rtl',
-            data: { studentId: targetStudentId },
+            data: { studentId: targetStudentId, messageId: teacherMessageId },
           }),
         });
       } else {
@@ -5575,7 +5775,7 @@ async function startServer() {
             linkUrl: teacherChatUrl,
             tag: teacherChatTag,
             icon: senderIcon,
-            data: { studentId: targetStudentId },
+            data: { studentId: targetStudentId, messageId: teacherMessageId },
             localizedFactory: (lang: PushLang) => ({
               title:
                 lang === 'ku'
@@ -5590,13 +5790,14 @@ async function startServer() {
                 : lang === 'ar'
                 ? `أرسل مرفقاً: ${attachmentName}`
                 : previewBody,
+              fullBody: fullNotifBody,
               url: teacherChatUrl,
               tab: 'ask-teacher',
               tag: teacherChatTag,
               icon: senderIcon,
               lang,
               dir: lang === 'en' ? 'ltr' : 'rtl',
-              data: { studentId: targetStudentId },
+              data: { studentId: targetStudentId, messageId: teacherMessageId },
             }),
           });
         }
@@ -5690,10 +5891,12 @@ async function startServer() {
   });
 
   app.get('/api/push/vapid-public-key', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     res.json({ publicKey: getPublicVapidKey(), configured: true });
   });
 
-  app.get('/api/push/status', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  app.get('/api/push/status', requirePushAuth, (req: AuthenticatedRequest, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
     const user = req.user!;
     const endpoint = typeof req.query?.endpoint === 'string' ? req.query.endpoint.trim() : '';
     const subscriptionCount = countUserPushSubscriptions(user.id);
@@ -5712,7 +5915,8 @@ async function startServer() {
     });
   });
 
-  app.post('/api/push/subscribe', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/push/subscribe', requirePushAuth, (req: AuthenticatedRequest, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
     const user = req.user!;
     const sub = req.body?.subscription as
       | { endpoint?: unknown; keys?: { p256dh?: unknown; auth?: unknown } }
@@ -5750,7 +5954,8 @@ async function startServer() {
     res.json({ ok: true, subscriptionCount: countUserPushSubscriptions(user.id) });
   });
 
-  app.post('/api/push/unsubscribe', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/push/unsubscribe', requirePushAuth, (req: AuthenticatedRequest, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
     const user = req.user!;
     const endpoint = String(req.body?.endpoint || '').trim();
     if (endpoint) {
@@ -5765,7 +5970,8 @@ async function startServer() {
     res.json({ ok: true, subscriptionCount: countUserPushSubscriptions(user.id) });
   });
 
-  app.post('/api/push/test', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/push/test', requirePushAuth, async (req: AuthenticatedRequest, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
     const user = req.user!;
     const lang = normalizePushLang(req.body?.lang);
     const createdAtMs = Date.now();
@@ -5784,7 +5990,7 @@ async function startServer() {
           : 'Background and lock-screen push alerts are active on this device.',
       url: '/?tab=notifications',
       tab: 'notifications',
-      tag: `grade9hub-test-${user.id}`,
+      tag: `grade9hub-test-${user.id}-${createdAtMs}`,
       icon: '/pwa-192x192.png',
       lang,
       dir: lang === 'en' ? 'ltr' : 'rtl',
@@ -6193,6 +6399,12 @@ async function startServer() {
     broadcastToAllUsers,
     broadcastToAdmins,
     notifySingleUser,
+    notifyCommunityStudents: ({ excludeUserId, localizedFactory }) => {
+      void sendPushToAllStudents(localizedFactory, {
+        excludeUserId,
+        includeTeachers: true,
+      });
+    },
     onAwardCurriculumPoints: (params) => {
       awardCompetitionPoints(params);
     },
@@ -6404,6 +6616,16 @@ async function startServer() {
     res.sendFile(textbookPdfPath, { acceptRanges: true });
   });
 
+  app.use((req, res, next) => {
+    if (req.path === '/sw.js' || req.path === '/manifest.webmanifest') {
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+      if (req.path === '/sw.js') {
+        res.setHeader('Service-Worker-Allowed', '/');
+      }
+    }
+    next();
+  });
+
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -6422,8 +6644,21 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distDir));
+    app.use(
+      express.static(distDir, {
+        setHeaders: (res, filePath) => {
+          const baseName = path.basename(filePath);
+          if (baseName === 'sw.js' || baseName === 'manifest.webmanifest' || baseName === 'index.html') {
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+          }
+          if (baseName === 'sw.js') {
+            res.setHeader('Service-Worker-Allowed', '/');
+          }
+        },
+      })
+    );
     app.get('*', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }

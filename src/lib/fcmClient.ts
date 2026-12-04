@@ -132,6 +132,8 @@ async function computeFcmTokenDocId(token: string): Promise<string> {
   return `fcm_${Math.abs(fallback).toString(36)}`;
 }
 
+const verifiedFcmTokensThisSession = new Set<string>();
+
 export async function registerFcmTokenForCurrentUser(params: {
   vapidKey: string;
   serviceWorkerRegistration: ServiceWorkerRegistration;
@@ -174,7 +176,7 @@ export async function registerFcmTokenForCurrentUser(params: {
   const sig = `${fbUser.uid}|${token}|${params.role}|${params.lang}|${params.notificationsEnabled ? '1' : '0'}`;
   const prevSig = safeReadLocal(FCM_TOKEN_SIG_KEY);
   const prevHash = safeReadLocal(FCM_TOKEN_HASH_KEY);
-  if (prevSig === sig && prevHash) {
+  if (prevSig === sig && prevHash && verifiedFcmTokensThisSession.has(sig)) {
     return token;
   }
 
@@ -187,15 +189,24 @@ export async function registerFcmTokenForCurrentUser(params: {
   try {
     const existingSnap = await getDoc(tokenRef).catch(() => null);
     if (existingSnap && existingSnap.exists() && existingSnap.data()?.uid === fbUser.uid) {
-      await updateDoc(tokenRef, {
-        token,
-        role: safeRole,
-        lang: safeLang,
-        platform,
-        notificationsEnabled: Boolean(params.notificationsEnabled),
-        updatedAtMs: Date.now(),
-        updatedAt: serverTimestamp(),
-      });
+      const existingData = existingSnap.data();
+      const unchanged =
+        prevSig === sig &&
+        existingData?.token === token &&
+        existingData?.role === safeRole &&
+        existingData?.lang === safeLang &&
+        Boolean(existingData?.notificationsEnabled) === Boolean(params.notificationsEnabled);
+      if (!unchanged) {
+        await updateDoc(tokenRef, {
+          token,
+          role: safeRole,
+          lang: safeLang,
+          platform,
+          notificationsEnabled: Boolean(params.notificationsEnabled),
+          updatedAtMs: Date.now(),
+          updatedAt: serverTimestamp(),
+        });
+      }
     } else {
       await setDoc(tokenRef, {
         tokenHash,
@@ -210,6 +221,7 @@ export async function registerFcmTokenForCurrentUser(params: {
         updatedAt: serverTimestamp(),
       });
     }
+    verifiedFcmTokensThisSession.add(sig);
     safeWriteLocal(FCM_TOKEN_SIG_KEY, sig);
     safeWriteLocal(FCM_TOKEN_HASH_KEY, tokenHash);
     return token;

@@ -67,6 +67,22 @@ interface RegisterCommunityDeps {
     localizedFactory?: (lang: 'en' | 'ku' | 'ar') => {
       title: string;
       body: string;
+      fullBody?: string;
+      url?: string;
+      tab?: string;
+      tag?: string;
+      icon?: string;
+      lang?: 'en' | 'ku' | 'ar';
+      dir?: 'ltr' | 'rtl';
+      data?: Record<string, unknown>;
+    };
+  }) => void;
+  notifyCommunityStudents?: (params: {
+    excludeUserId?: number;
+    localizedFactory: (lang: 'en' | 'ku' | 'ar') => {
+      title: string;
+      body: string;
+      fullBody?: string;
       url?: string;
       tab?: string;
       tag?: string;
@@ -162,6 +178,7 @@ export function registerCommunityRoutes(deps: RegisterCommunityDeps): void {
     broadcastToAllUsers,
     broadcastToAdmins,
     notifySingleUser,
+    notifyCommunityStudents,
     onAwardCurriculumPoints,
   } = deps;
 
@@ -405,6 +422,44 @@ export function registerCommunityRoutes(deps: RegisterCommunityDeps): void {
       broadcastAdminDashboard();
       broadcastToAllUsers({ type: 'community:post:created', payload: serialized });
       broadcastToAdmins({ type: 'admin:community_event', payload: { kind: 'post_created', postId } });
+      if (notifyCommunityStudents) {
+        const postUrl = `/?tab=community&communityTab=feed&postId=${postId}`;
+        const postTag = `grade9hub-community-post-${postId}`;
+        const fullPostText = content
+          ? attachmentName
+            ? `${content}\n\nAttachment: ${attachmentName}`
+            : content
+          : `Shared an attachment: ${attachmentName}`;
+        const previewPostText = content
+          ? content.slice(0, 120)
+          : `Shared an attachment: ${attachmentName}`;
+        notifyCommunityStudents({
+          excludeUserId: user.id,
+          localizedFactory: (lang) => ({
+            title:
+              lang === 'ku'
+                ? `${user.name} پۆستێکی نوێی بڵاوکردەوە`
+                : lang === 'ar'
+                ? `نشر ${user.name} منشوراً جديداً`
+                : `New Community Post · ${user.name}`,
+            body: content
+              ? content.slice(0, 120)
+              : lang === 'ku'
+              ? `هاوپێچێکی بڵاوکردەوە: ${attachmentName}`
+              : lang === 'ar'
+              ? `شارك مرفقاً: ${attachmentName}`
+              : previewPostText,
+            fullBody: fullPostText,
+            url: postUrl,
+            tab: 'community',
+            tag: postTag,
+            icon: user.avatar_url,
+            lang,
+            dir: lang === 'en' ? 'ltr' : 'rtl',
+            data: { communityTab: 'feed', postId },
+          }),
+        });
+      }
       onAwardCurriculumPoints?.({
         userId: user.id,
         eventKey: `community-post-${postId}`,
@@ -510,7 +565,7 @@ export function registerCommunityRoutes(deps: RegisterCommunityDeps): void {
 
     if (post.author_id !== user.id) {
       const postUrl = `/?tab=community&communityTab=feed&postId=${postId}`;
-      const postTag = `grade9hub-post-${postId}`;
+      const postTag = `grade9hub-post-${postId}-comment-${commentId}`;
       notifySingleUser({
         userId: post.author_id,
         title: `${user.name} commented on your post`,
@@ -521,7 +576,7 @@ export function registerCommunityRoutes(deps: RegisterCommunityDeps): void {
         linkUrl: postUrl,
         tag: postTag,
         icon: user.avatar_url,
-        data: { communityTab: 'feed', postId },
+        data: { communityTab: 'feed', postId, commentId },
         localizedFactory: (lang) => ({
           title:
             lang === 'ku'
@@ -530,13 +585,14 @@ export function registerCommunityRoutes(deps: RegisterCommunityDeps): void {
               ? `علّق ${user.name} على منشورك`
               : `${user.name} commented on your post`,
           body: content.slice(0, 120),
+          fullBody: content,
           url: postUrl,
           tab: 'community',
           tag: postTag,
           icon: user.avatar_url,
           lang,
           dir: lang === 'en' ? 'ltr' : 'rtl',
-          data: { communityTab: 'feed', postId },
+          data: { communityTab: 'feed', postId, commentId },
         }),
       });
     }
@@ -828,7 +884,7 @@ export function registerCommunityRoutes(deps: RegisterCommunityDeps): void {
       broadcastAdminDashboard();
 
       const dmUrl = `/?tab=community&communityTab=dm&peerId=${user.id}`;
-      const dmTag = `grade9hub-dm-${user.id}`;
+      const dmTag = `grade9hub-dm-${user.id}-${messageId}`;
       const dmFullBody = messageText
         ? attachmentName
           ? `${messageText}\n\nAttachment: ${attachmentName}`
@@ -846,7 +902,7 @@ export function registerCommunityRoutes(deps: RegisterCommunityDeps): void {
         linkUrl: dmUrl,
         tag: dmTag,
         icon: user.avatar_url,
-        data: { communityTab: 'dm', peerId: user.id },
+        data: { communityTab: 'dm', peerId: user.id, messageId },
         localizedFactory: (lang) => ({
           title:
             lang === 'ku'
@@ -861,13 +917,14 @@ export function registerCommunityRoutes(deps: RegisterCommunityDeps): void {
             : lang === 'ar'
             ? `أرسل مرفقاً: ${attachmentName}`
             : dmBody,
+          fullBody: dmFullBody,
           url: dmUrl,
           tab: 'community',
           tag: dmTag,
           icon: user.avatar_url,
           lang,
           dir: lang === 'en' ? 'ltr' : 'rtl',
-          data: { communityTab: 'dm', peerId: user.id },
+          data: { communityTab: 'dm', peerId: user.id, messageId },
         }),
       });
 
@@ -1226,7 +1283,7 @@ export function registerCommunityRoutes(deps: RegisterCommunityDeps): void {
 
       const evt = { type: 'community:group:message', payload: created };
       const groupUrl = `/?tab=community&communityTab=groups&groupId=${groupId}`;
-      const groupTag = `grade9hub-group-${groupId}`;
+      const groupTag = `grade9hub-group-${groupId}-${messageId}`;
       const groupFullBody = messageText
         ? attachmentName
           ? `${messageText}\n\nAttachment: ${attachmentName}`
@@ -1249,7 +1306,7 @@ export function registerCommunityRoutes(deps: RegisterCommunityDeps): void {
             linkUrl: groupUrl,
             tag: groupTag,
             icon: user.avatar_url,
-            data: { communityTab: 'groups', groupId },
+            data: { communityTab: 'groups', groupId, messageId },
             localizedFactory: (lang) => ({
               title: `${user.name} · ${group.name}`,
               body: messageText
@@ -1259,13 +1316,14 @@ export function registerCommunityRoutes(deps: RegisterCommunityDeps): void {
                 : lang === 'ar'
                 ? `أرسل مرفقاً: ${attachmentName}`
                 : groupPreview,
+              fullBody: groupFullBody,
               url: groupUrl,
               tab: 'community',
               tag: groupTag,
               icon: user.avatar_url,
               lang,
               dir: lang === 'en' ? 'ltr' : 'rtl',
-              data: { communityTab: 'groups', groupId },
+              data: { communityTab: 'groups', groupId, messageId },
             }),
           });
         }

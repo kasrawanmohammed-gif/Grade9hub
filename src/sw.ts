@@ -9,8 +9,6 @@ declare const self: ServiceWorkerGlobalScope & {
 };
 
 const HTML_CACHE_NAME = 'grade9hub-html-v2';
-const SW_TAG_DEDUPE_WINDOW_MS = 60_000;
-const recentPushTags = new Map<string, number>();
 
 interface PushNotificationPayload {
   title: string;
@@ -25,6 +23,7 @@ interface PushNotificationPayload {
   dir?: 'ltr' | 'rtl' | 'auto';
   timestamp?: number;
   renotify?: boolean;
+  requireInteraction?: boolean;
   notificationId?: number;
   category?: string;
   authorName?: string;
@@ -48,24 +47,6 @@ function parseSwTimestampMs(raw: unknown): number {
     return Number.isFinite(ms) ? ms : 0;
   }
   return 0;
-}
-
-function shouldDropDuplicateSwTag(tag: string): boolean {
-  if (!tag || tag === 'grade9hub-notification' || tag === 'grade9hub-test') {
-    return false;
-  }
-  const now = Date.now();
-  for (const [k, ts] of recentPushTags.entries()) {
-    if (now - ts > SW_TAG_DEDUPE_WINDOW_MS) {
-      recentPushTags.delete(k);
-    }
-  }
-  const prev = recentPushTags.get(tag);
-  if (prev && now - prev <= SW_TAG_DEDUPE_WINDOW_MS) {
-    return true;
-  }
-  recentPushTags.set(tag, now);
-  return false;
 }
 
 function normalizeIncomingPushData(raw: unknown): PushNotificationPayload {
@@ -94,15 +75,17 @@ function normalizeIncomingPushData(raw: unknown): PushNotificationPayload {
     obj.data && typeof obj.data === 'object' ? (obj.data as Record<string, unknown>) : {};
 
   const title =
-    (typeof obj.title === 'string' && obj.title) ||
-    (fcmNotif && typeof fcmNotif.title === 'string' && fcmNotif.title) ||
-    (typeof nestedData.title === 'string' && nestedData.title) ||
+    (typeof obj.title === 'string' && obj.title.trim()) ||
+    (fcmNotif && typeof fcmNotif.title === 'string' && fcmNotif.title.trim()) ||
+    (typeof nestedData.title === 'string' && nestedData.title.trim()) ||
     defaults.title;
 
   const body =
-    (typeof obj.body === 'string' && obj.body) ||
-    (fcmNotif && typeof fcmNotif.body === 'string' && fcmNotif.body) ||
-    (typeof nestedData.body === 'string' && nestedData.body) ||
+    (typeof obj.body === 'string' && obj.body.trim()) ||
+    (fcmNotif && typeof fcmNotif.body === 'string' && fcmNotif.body.trim()) ||
+    (typeof nestedData.body === 'string' && nestedData.body.trim()) ||
+    (typeof obj.fullBody === 'string' && obj.fullBody.trim()) ||
+    (typeof nestedData.fullBody === 'string' && nestedData.fullBody.trim()) ||
     defaults.body;
 
   const tab =
@@ -137,8 +120,8 @@ function normalizeIncomingPushData(raw: unknown): PushNotificationPayload {
     parseSwTimestampMs(obj.dispatchedAtMs ?? nestedData.dispatchedAtMs) || undefined;
 
   return {
-    title: String(title),
-    body: String(body),
+    title: String(title).slice(0, 120),
+    body: String(body).slice(0, 300),
     fullBody:
       (typeof obj.fullBody === 'string' && obj.fullBody) ||
       (typeof nestedData.fullBody === 'string' && nestedData.fullBody) ||
@@ -154,6 +137,12 @@ function normalizeIncomingPushData(raw: unknown): PushNotificationPayload {
     dir: obj.dir === 'rtl' || obj.dir === 'ltr' || obj.dir === 'auto' ? obj.dir : undefined,
     timestamp: parseSwTimestampMs(obj.timestamp) || createdAtMs || Date.now(),
     renotify: typeof obj.renotify === 'boolean' ? obj.renotify : undefined,
+    requireInteraction:
+      typeof obj.requireInteraction === 'boolean'
+        ? obj.requireInteraction
+        : typeof nestedData.requireInteraction === 'boolean'
+        ? nestedData.requireInteraction
+        : undefined,
     notificationId:
       Number.isFinite(parsedNotifId) && parsedNotifId > 0 ? parsedNotifId : undefined,
     category:
@@ -315,103 +304,147 @@ function urlBase64ToUint8Array(base64String: string): Uint8Array {
 }
 
 self.addEventListener('push', (event: PushEvent) => {
-  let payload: PushNotificationPayload = {
-    title: 'Grade 9 Hub',
-    body: 'You have a new update from Mr. Kasrawan.',
-    url: '/?tab=notifications',
-    tab: 'notifications',
-    tag: 'grade9hub-notification',
-  };
-
-  if (event.data) {
-    try {
-      const parsed = event.data.json();
-      payload = normalizeIncomingPushData(parsed);
-    } catch {
-      payload.body = event.data.text();
-    }
-  }
-
-  const deliveredAtMs = Date.now();
-  const safeTag = payload.tag || 'grade9hub-notification';
-  if (shouldDropDuplicateSwTag(safeTag)) {
-    return;
-  }
-
-  const safeTab = typeof payload.tab === 'string' && payload.tab ? payload.tab : 'notifications';
-  const safeUrl =
-    typeof payload.url === 'string' && payload.url.startsWith('/')
-      ? payload.url
-      : `/?tab=${encodeURIComponent(safeTab)}`;
-
-  const dispatchLatencyMs =
-    payload.createdAtMs && payload.dispatchedAtMs
-      ? Math.max(0, payload.dispatchedAtMs - payload.createdAtMs)
-      : null;
-  const totalLatencyMs = payload.createdAtMs
-    ? Math.max(0, deliveredAtMs - payload.createdAtMs)
-    : null;
-
-  if (totalLatencyMs !== null || dispatchLatencyMs !== null) {
-    console.debug(
-      `[Grade9Hub SW] push delivered tag=${safeTag} dispatchLatency=${dispatchLatencyMs ?? 'n/a'}ms totalLatency=${totalLatencyMs ?? 'n/a'}ms`
-    );
-  }
-
-  const notificationOptions: NotificationOptions & {
-    renotify?: boolean;
-    vibrate?: number[];
-    timestamp?: number;
-  } = {
-    body: payload.body,
-    icon: sanitizeNotificationIcon(payload.icon),
-    badge: sanitizeNotificationIcon(payload.badge),
-    tag: safeTag,
-    renotify: payload.renotify !== false,
-    vibrate: [180, 90, 180],
-    dir: payload.dir || (payload.lang === 'ku' || payload.lang === 'ar' ? 'rtl' : 'ltr'),
-    lang: payload.lang || 'en',
-    timestamp: typeof payload.timestamp === 'number' ? payload.timestamp : deliveredAtMs,
-    data: {
-      ...(payload.data || {}),
-      title: payload.title,
-      body: payload.body,
-      fullBody: payload.fullBody || payload.body,
-      url: safeUrl,
-      tab: safeTab,
-      tag: safeTag,
-      notificationId: payload.notificationId,
-      category: payload.category,
-      authorName: payload.authorName,
-      attachmentName: payload.attachmentName,
-      createdAtIso: payload.createdAtIso || new Date(deliveredAtMs).toISOString(),
-      createdAtMs: payload.createdAtMs,
-      dispatchedAtMs: payload.dispatchedAtMs,
-      deliveredAtMs,
-    },
-  };
-
-  const enrichedPayload = {
-    ...payload,
-    deliveredAtMs,
-    dispatchLatencyMs,
-    totalLatencyMs,
-  };
-
   event.waitUntil(
     (async () => {
-      await self.registration.showNotification(payload.title || 'Grade 9 Hub', notificationOptions);
-      broadcastToOpenClients({ type: 'PUSH_RECEIVED', payload: enrichedPayload });
-      const clientList = await self.clients.matchAll({
-        type: 'window',
-        includeUncontrolled: true,
-      });
-      for (const client of clientList) {
+      const deliveredAtMs = Date.now();
+      let payload: PushNotificationPayload = {
+        title: 'Grade 9 Hub',
+        body: 'You have a new update from Mr. Kasrawan.',
+        fullBody: 'You have a new update from Mr. Kasrawan.',
+        url: '/?tab=notifications',
+        tab: 'notifications',
+        tag: `grade9hub-notification-${deliveredAtMs}`,
+      };
+
+      if (event.data) {
         try {
-          client.postMessage({ type: 'PUSH_RECEIVED', payload: enrichedPayload });
+          const parsed = event.data.json();
+          payload = normalizeIncomingPushData(parsed);
         } catch {
-          // ignore postMessage failure
+          try {
+            const rawText = event.data.text();
+            if (rawText && rawText.trim()) {
+              try {
+                const parsedTextJson = JSON.parse(rawText);
+                payload = normalizeIncomingPushData(parsedTextJson);
+              } catch {
+                payload.body = rawText.trim().slice(0, 300);
+                payload.fullBody = rawText.trim();
+              }
+            }
+          } catch {
+            // keep safe defaults so showNotification ALWAYS executes
+          }
         }
+      }
+
+      // Never return early without calling showNotification; iOS/Chrome revoke push permissions after silent pushes
+      const safeTag = (payload.tag || `grade9hub-notification-${deliveredAtMs}`).slice(0, 120);
+      const safeTab = typeof payload.tab === 'string' && payload.tab ? payload.tab : 'notifications';
+      const safeUrl =
+        typeof payload.url === 'string' && payload.url.startsWith('/')
+          ? payload.url
+          : `/?tab=${encodeURIComponent(safeTab)}`;
+
+      const dispatchLatencyMs =
+        payload.createdAtMs && payload.dispatchedAtMs
+          ? Math.max(0, payload.dispatchedAtMs - payload.createdAtMs)
+          : null;
+      const totalLatencyMs = payload.createdAtMs
+        ? Math.max(0, deliveredAtMs - payload.createdAtMs)
+        : null;
+
+      if (totalLatencyMs !== null || dispatchLatencyMs !== null) {
+        console.debug(
+          `[Grade9Hub SW] push delivered tag=${safeTag} dispatchLatency=${dispatchLatencyMs ?? 'n/a'}ms totalLatency=${totalLatencyMs ?? 'n/a'}ms`
+        );
+      }
+
+      const notificationOptions: NotificationOptions & {
+        renotify?: boolean;
+        vibrate?: number[];
+        timestamp?: number;
+        silent?: boolean;
+      } = {
+        body: payload.body || 'You have a new update.',
+        icon: sanitizeNotificationIcon(payload.icon),
+        badge: sanitizeNotificationIcon(payload.badge),
+        tag: safeTag,
+        renotify: payload.renotify !== false,
+        silent: false,
+        vibrate: [180, 90, 180],
+        dir: payload.dir || (payload.lang === 'ku' || payload.lang === 'ar' ? 'rtl' : 'ltr'),
+        lang: payload.lang || 'en',
+        timestamp: typeof payload.timestamp === 'number' ? payload.timestamp : deliveredAtMs,
+        ...(typeof payload.requireInteraction === 'boolean'
+          ? { requireInteraction: payload.requireInteraction }
+          : {}),
+        data: {
+          ...(payload.data || {}),
+          title: payload.title || 'Grade 9 Hub',
+          body: payload.body || 'You have a new update.',
+          fullBody: payload.fullBody || payload.body || 'You have a new update.',
+          url: safeUrl,
+          tab: safeTab,
+          tag: safeTag,
+          notificationId: payload.notificationId,
+          category: payload.category,
+          authorName: payload.authorName,
+          attachmentName: payload.attachmentName,
+          createdAtIso: payload.createdAtIso || new Date(deliveredAtMs).toISOString(),
+          createdAtMs: payload.createdAtMs,
+          dispatchedAtMs: payload.dispatchedAtMs,
+          deliveredAtMs,
+        },
+      };
+
+      const enrichedPayload = {
+        ...payload,
+        tag: safeTag,
+        url: safeUrl,
+        tab: safeTab,
+        deliveredAtMs,
+        dispatchLatencyMs,
+        totalLatencyMs,
+      };
+
+      try {
+        await self.registration.showNotification(
+          payload.title || 'Grade 9 Hub',
+          notificationOptions
+        );
+      } catch {
+        // Fallback minimal NotificationOptions guaranteed compatible with older WebKit/Chromium
+        await self.registration.showNotification(payload.title || 'Grade 9 Hub', {
+          body: payload.body || 'You have a new update.',
+          icon: '/pwa-192x192.png',
+          badge: '/pwa-192x192.png',
+          tag: safeTag,
+          data: {
+            url: safeUrl,
+            tab: safeTab,
+            title: payload.title || 'Grade 9 Hub',
+            body: payload.body || 'You have a new update.',
+            fullBody: payload.fullBody || payload.body || '',
+          },
+        });
+      }
+
+      broadcastToOpenClients({ type: 'PUSH_RECEIVED', payload: enrichedPayload });
+      try {
+        const clientList = await self.clients.matchAll({
+          type: 'window',
+          includeUncontrolled: true,
+        });
+        for (const client of clientList) {
+          try {
+            client.postMessage({ type: 'PUSH_RECEIVED', payload: enrichedPayload });
+          } catch {
+            // ignore postMessage failure
+          }
+        }
+      } catch {
+        // ignore clients lookup error
       }
     })()
   );
@@ -435,6 +468,38 @@ self.addEventListener('notificationclick', (event: NotificationEvent) => {
     fullTargetUrl.searchParams.set('notificationId', notificationId);
   }
 
+  const resolvedTitle =
+    typeof notifData.title === 'string' && notifData.title
+      ? notifData.title
+      : event.notification.title || 'Grade 9 Hub';
+  const resolvedBody =
+    typeof notifData.fullBody === 'string' && notifData.fullBody
+      ? notifData.fullBody
+      : typeof notifData.body === 'string' && notifData.body
+      ? notifData.body
+      : event.notification.body || '';
+  const resolvedCategory =
+    typeof notifData.category === 'string' ? notifData.category : undefined;
+  const resolvedCreatedAtIso =
+    typeof notifData.createdAtIso === 'string' ? notifData.createdAtIso : undefined;
+
+  // For cold starts (when clients.openWindow launches the app from killed state), include compact fallback
+  // params when opening Notifications so the detail modal works immediately even before DB hydration.
+  if (tab === 'notifications' && !notificationId) {
+    if (resolvedTitle && !fullTargetUrl.searchParams.get('notifTitle')) {
+      fullTargetUrl.searchParams.set('notifTitle', resolvedTitle.slice(0, 120));
+    }
+    if (resolvedBody && !fullTargetUrl.searchParams.get('notifBody')) {
+      fullTargetUrl.searchParams.set('notifBody', resolvedBody.slice(0, 320));
+    }
+    if (resolvedCategory && !fullTargetUrl.searchParams.get('notifCategory')) {
+      fullTargetUrl.searchParams.set('notifCategory', resolvedCategory.slice(0, 32));
+    }
+    if (resolvedCreatedAtIso && !fullTargetUrl.searchParams.get('notifCreatedAt')) {
+      fullTargetUrl.searchParams.set('notifCreatedAt', resolvedCreatedAtIso.slice(0, 40));
+    }
+  }
+
   const resolvedRelativeUrl = `${fullTargetUrl.pathname}${fullTargetUrl.search}`;
 
   const targetPayload = {
@@ -442,18 +507,10 @@ self.addEventListener('notificationclick', (event: NotificationEvent) => {
     tab,
     url: resolvedRelativeUrl,
     notificationId,
-    title:
-      typeof notifData.title === 'string'
-        ? notifData.title
-        : event.notification.title || 'Grade 9 Hub',
-    body:
-      typeof notifData.fullBody === 'string'
-        ? notifData.fullBody
-        : typeof notifData.body === 'string'
-        ? notifData.body
-        : event.notification.body || '',
-    category: typeof notifData.category === 'string' ? notifData.category : undefined,
-    createdAtIso: typeof notifData.createdAtIso === 'string' ? notifData.createdAtIso : undefined,
+    title: resolvedTitle,
+    body: resolvedBody,
+    category: resolvedCategory,
+    createdAtIso: resolvedCreatedAtIso,
     attachmentName:
       typeof notifData.attachmentName === 'string' ? notifData.attachmentName : undefined,
     authorName: typeof notifData.authorName === 'string' ? notifData.authorName : undefined,
@@ -520,7 +577,7 @@ self.addEventListener('pushsubscriptionchange', (event) => {
           let applicationServerKey: BufferSource | undefined =
             pushEvent.oldSubscription?.options?.applicationServerKey || undefined;
           if (!applicationServerKey) {
-            const keyRes = await fetch('/api/push/vapid-public-key');
+            const keyRes = await fetch('/api/push/vapid-public-key', { cache: 'no-store' });
             const keyData = (await keyRes.json().catch(() => ({}))) as { publicKey?: string | null };
             if (typeof keyData.publicKey === 'string' && keyData.publicKey.trim()) {
               applicationServerKey = urlBase64ToUint8Array(
@@ -539,6 +596,7 @@ self.addEventListener('pushsubscriptionchange', (event) => {
         }
       }
       if (!nextSub) return;
+
       try {
         await fetch('/api/push/subscribe', {
           method: 'POST',
@@ -548,6 +606,23 @@ self.addEventListener('pushsubscriptionchange', (event) => {
         });
       } catch {
         // ignore background sync failure when offline
+      }
+
+      broadcastToOpenClients({ type: 'PUSH_SUBSCRIPTION_CHANGED' });
+      try {
+        const clientList = await self.clients.matchAll({
+          type: 'window',
+          includeUncontrolled: true,
+        });
+        for (const client of clientList) {
+          try {
+            client.postMessage({ type: 'PUSH_SUBSCRIPTION_CHANGED' });
+          } catch {
+            // ignore
+          }
+        }
+      } catch {
+        // ignore
       }
     })()
   );

@@ -261,7 +261,15 @@ export async function verifyPushCaller(request: Request): Promise<VerifiedPushCa
     ? authHeader.slice(7).trim()
     : '';
 
-  const firebaseCandidate = fbHeader || bearerToken;
+  const jwtPayload = bearerToken ? verifyJwtWithEnvSecrets(bearerToken) : null;
+
+  let fbIdentity: {
+    email: string;
+    firebaseUid: string;
+    emailVerified: boolean;
+  } | null = null;
+
+  const firebaseCandidate = fbHeader || (!jwtPayload ? bearerToken : '');
   if (firebaseCandidate) {
     try {
       const { payload } = await jwtVerify(firebaseCandidate, FIREBASE_JWKS, {
@@ -272,32 +280,44 @@ export async function verifyPushCaller(request: Request): Promise<VerifiedPushCa
       const email = typeof payload.email === 'string' ? payload.email.trim().toLowerCase() : '';
       const emailVerified = payload.email_verified === true;
       if (uid && email && emailVerified) {
-        return {
-          kind: 'firebase',
-          email,
-          firebaseUid: uid,
-          userId: null,
-          role: email === MAIN_ADMIN_EMAIL ? 'teacher' : null,
-          isAdmin: email === MAIN_ADMIN_EMAIL,
-        };
+        fbIdentity = { email, firebaseUid: uid, emailVerified };
       }
     } catch {
-      // May be an Express session JWT instead of a Firebase ID token
+      // May be an Express session JWT or invalid/expired Firebase token
     }
   }
 
-  if (bearerToken) {
-    const jwtPayload = verifyJwtWithEnvSecrets(bearerToken);
-    if (jwtPayload) {
-      return {
-        kind: 'jwt',
-        email: jwtPayload.email,
-        firebaseUid: null,
-        userId: jwtPayload.uid,
-        role: jwtPayload.role,
-        isAdmin: jwtPayload.isAdmin || jwtPayload.email === MAIN_ADMIN_EMAIL,
-      };
-    }
+  if (fbIdentity && jwtPayload && fbIdentity.email === jwtPayload.email) {
+    return {
+      kind: 'firebase',
+      email: fbIdentity.email,
+      firebaseUid: fbIdentity.firebaseUid,
+      userId: jwtPayload.uid,
+      role: jwtPayload.role,
+      isAdmin: jwtPayload.isAdmin || fbIdentity.email === MAIN_ADMIN_EMAIL,
+    };
+  }
+
+  if (fbIdentity) {
+    return {
+      kind: 'firebase',
+      email: fbIdentity.email,
+      firebaseUid: fbIdentity.firebaseUid,
+      userId: null,
+      role: fbIdentity.email === MAIN_ADMIN_EMAIL ? 'teacher' : null,
+      isAdmin: fbIdentity.email === MAIN_ADMIN_EMAIL,
+    };
+  }
+
+  if (jwtPayload) {
+    return {
+      kind: 'jwt',
+      email: jwtPayload.email,
+      firebaseUid: null,
+      userId: jwtPayload.uid,
+      role: jwtPayload.role,
+      isAdmin: jwtPayload.isAdmin || jwtPayload.email === MAIN_ADMIN_EMAIL,
+    };
   }
 
   return null;
@@ -488,6 +508,7 @@ export function matchesCaller(sub: StoredVercelPushSub, caller: VerifiedPushCall
 export interface DispatchPushItem {
   title: string;
   body: string;
+  fullBody?: string;
   url: string;
   tab: string;
   tag: string;
@@ -508,7 +529,7 @@ function isUnregisteredPushError(err: unknown): boolean {
     errText.includes('invalidregistration') ||
     errText.includes('registration-token-not-registered') ||
     errText.includes('invalid-registration-token') ||
-    errText.includes('expired')
+    errText.includes('unsubscribed or expired')
   );
 }
 
@@ -556,9 +577,12 @@ export async function dispatchPushToSubscriptions(
         const safeUrl =
           item.url && item.url.startsWith('/') ? item.url : `/?tab=${encodeURIComponent(item.tab)}`;
         const itemCreatedAtMs = parseTimestampMs(item.createdAtMs) || resolvedCreatedAtMs;
+        const safeBody = String(item.body || '').trim().slice(0, 280);
+        const safeFullBody = String(item.fullBody || item.body || '').trim().slice(0, 1200);
         payload = JSON.stringify({
-          title: String(item.title || 'Grade 9 Hub').trim().slice(0, 120),
-          body: String(item.body || '').trim().slice(0, 280),
+          title: String(item.title || 'Grade 9 Hub').trim().slice(0, 120) || 'Grade 9 Hub',
+          body: safeBody,
+          fullBody: safeFullBody || safeBody,
           url: safeUrl,
           tab: item.tab || 'notifications',
           tag: String(item.tag || 'grade9hub-notification').slice(0, 120),
@@ -574,6 +598,7 @@ export async function dispatchPushToSubscriptions(
             ...(item.data || {}),
             url: safeUrl,
             tab: item.tab || 'notifications',
+            fullBody: safeFullBody || safeBody,
             createdAtMs: itemCreatedAtMs,
             dispatchedAtMs,
           },
@@ -594,11 +619,23 @@ export async function dispatchPushToSubscriptions(
           {
             TTL: 86400,
             urgency: 'high',
-            timeout: 3500,
+            timeout: 9000,
           }
         );
         return { ok: true as const, hash: sub.endpointHash };
       } catch (err: unknown) {
+        const pushErr = err as { statusCode?: number; message?: string };
+        let endpointHost = 'unknown';
+        try {
+          endpointHost = new URL(sub.endpoint).host;
+        } catch {
+          // ignore invalid endpoint URL
+        }
+        console.warn(
+          `[api/push] delivery failed host=${endpointHost} status=${pushErr?.statusCode ?? 'err'} msg=${String(
+            pushErr?.message || ''
+          ).slice(0, 120)}`
+        );
         return {
           ok: false as const,
           hash: sub.endpointHash,

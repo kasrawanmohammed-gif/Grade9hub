@@ -164,6 +164,7 @@ function getSafeNotificationState(): { supported: boolean; permission: Notificat
 interface ParsedNotificationTarget {
   tab: TabId;
   notificationId: number | null;
+  notificationFallback?: Partial<NotificationItem>;
   announcementId: number | null;
   studentId: number | null;
   communityTarget: Omit<CommunityNavTarget, 'seq'> | null;
@@ -184,6 +185,30 @@ function getInitialTargetFromUrl(): ParsedNotificationTarget {
     const rawTab = params.get('tab');
     const tab: TabId = rawTab && VALID_TABS.has(rawTab as TabId) ? (rawTab as TabId) : 'home';
     const notificationId = parsePositiveInt(params.get('notificationId'));
+    const notifTitle = params.get('notifTitle')?.trim() || undefined;
+    const notifBody = params.get('notifBody')?.trim() || undefined;
+    const rawNotifCategory = params.get('notifCategory');
+    const notifCategory: NotificationItem['category'] =
+      rawNotifCategory === 'question' ||
+      rawNotifCategory === 'material' ||
+      rawNotifCategory === 'reply' ||
+      rawNotifCategory === 'chapter'
+        ? rawNotifCategory
+        : 'announcement';
+    const notifCreatedAt = params.get('notifCreatedAt')?.trim() || undefined;
+    const notificationFallback =
+      notifTitle || notifBody
+        ? {
+            title: notifTitle,
+            body: notifBody,
+            full_body: notifBody,
+            message: notifBody,
+            category: notifCategory,
+            created_at: notifCreatedAt,
+            link_tab: tab,
+          }
+        : undefined;
+
     const announcementId = parsePositiveInt(params.get('announcementId'));
     const studentId = parsePositiveInt(params.get('studentId'));
     const rawCommunityTab = params.get('communityTab');
@@ -202,6 +227,7 @@ function getInitialTargetFromUrl(): ParsedNotificationTarget {
     return {
       tab: hasCommunityTarget && tab === 'home' && !rawTab ? 'community' : tab,
       notificationId,
+      notificationFallback,
       announcementId,
       studentId,
       communityTarget: hasCommunityTarget
@@ -276,8 +302,12 @@ export default function App() {
   );
   const [initialNotificationTarget, setInitialNotificationTarget] =
     useState<InitialNotificationTarget | null>(() =>
-      initialUrlTarget.notificationId
-        ? { seq: 1, id: initialUrlTarget.notificationId }
+      initialUrlTarget.notificationId || initialUrlTarget.notificationFallback
+        ? {
+            seq: 1,
+            id: initialUrlTarget.notificationId,
+            fallback: initialUrlTarget.notificationFallback,
+          }
         : null
     );
   const notifNavSeqRef = useRef(1);
@@ -1565,6 +1595,7 @@ export default function App() {
         notificationId?: string | number;
         title?: string;
         body?: string;
+        fullBody?: string;
         category?: string;
         attachmentName?: string;
         authorName?: string;
@@ -1631,7 +1662,7 @@ export default function App() {
           });
         } else if (
           notifId ||
-          (targetTab === 'notifications' && (msg.title || msg.body))
+          (targetTab === 'notifications' && (msg.title || msg.body || msg.fullBody))
         ) {
           notifNavSeqRef.current += 1;
           const validCategory: NotificationItem['category'] =
@@ -1641,14 +1672,15 @@ export default function App() {
             msg.category === 'chapter'
               ? msg.category
               : 'announcement';
+          const resolvedBody = msg.fullBody || msg.body;
           setInitialNotificationTarget({
             seq: notifNavSeqRef.current,
             id: notifId,
             fallback: {
               title: msg.title,
-              body: msg.body,
-              full_body: msg.body,
-              message: msg.body,
+              body: msg.body || resolvedBody,
+              full_body: resolvedBody,
+              message: resolvedBody,
               category: validCategory,
               attachment_name: msg.attachmentName || null,
               author_name: msg.authorName || null,

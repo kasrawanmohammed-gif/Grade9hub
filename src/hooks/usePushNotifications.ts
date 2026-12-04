@@ -172,6 +172,8 @@ export function usePushNotifications({
   const [testBusy, setTestBusy] = useState(false);
   const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
   const lastSyncSigRef = useRef('');
+  const lastServerVerifyRef = useRef<{ sig: string; atMs: number } | null>(null);
+  const autoResubscribeAttemptedRef = useRef(false);
   const onForegroundPushRef = useRef(onForegroundPush);
 
   useEffect(() => {
@@ -333,17 +335,21 @@ export function usePushNotifications({
           await sub.unsubscribe().catch(() => {});
           sub = null;
           lastSyncSigRef.current = '';
+          lastServerVerifyRef.current = null;
           clearPersistedSyncSig();
-          if (grantedNow && userNotificationsEnabled) {
-            sub = await reg.pushManager
-              .subscribe({
-                userVisibleOnly: true,
-                applicationServerKey: urlBase64ToUint8Array(
-                  vapidInfo.publicKey
-                ) as unknown as BufferSource,
-              })
-              .catch(() => null);
-          }
+        }
+
+        // Self-heal if OS permission is already granted & user enabled alerts, yet OS PushSubscription was cleared
+        if (!sub && grantedNow && userNotificationsEnabled && keyPresent && !autoResubscribeAttemptedRef.current) {
+          autoResubscribeAttemptedRef.current = true;
+          sub = await reg.pushManager
+            .subscribe({
+              userVisibleOnly: true,
+              applicationServerKey: urlBase64ToUint8Array(
+                vapidInfo.publicKey
+              ) as unknown as BufferSource,
+            })
+            .catch(() => null);
         }
 
         const active = Boolean(sub) && keyPresent;
@@ -357,11 +363,45 @@ export function usePushNotifications({
               persisted.sig === sig &&
               Date.now() - persisted.syncedAt < PUSH_SYNC_TTL_MS
           );
-          if (lastSyncSigRef.current !== sig && !persistedFresh) {
+          const verifiedRecently = Boolean(
+            lastServerVerifyRef.current &&
+              lastServerVerifyRef.current.sig === sig &&
+              Date.now() - lastServerVerifyRef.current.atMs < 45_000
+          );
+
+          let needsServerSync = lastSyncSigRef.current !== sig || !persistedFresh;
+          if (!verifiedRecently) {
+            lastServerVerifyRef.current = { sig, atMs: Date.now() };
+            try {
+              const status = await apiFetch<{
+                configured?: boolean;
+                subscriptionCount?: number;
+                currentEndpointRegistered?: boolean;
+                persistence?: string;
+              }>(`/api/push/status?endpoint=${encodeURIComponent(sub.endpoint)}`, {
+                cache: 'no-store',
+              });
+              if (typeof status?.subscriptionCount === 'number') {
+                setSubscriptionCount(status.subscriptionCount);
+              }
+              if (status && status.persistence !== 'none' && !status.currentEndpointRegistered) {
+                needsServerSync = true;
+              }
+            } catch {
+              // If status endpoint check fails temporarily, fall back to signature comparison
+            }
+          }
+
+          if (needsServerSync) {
             lastSyncSigRef.current = sig;
             await syncSubscriptionRecord(sub)
-              .then(() => writePersistedSyncSig(sig))
-              .catch(() => {});
+              .then(() => {
+                writePersistedSyncSig(sig);
+                lastServerVerifyRef.current = { sig, atMs: Date.now() };
+              })
+              .catch(() => {
+                lastSyncSigRef.current = '';
+              });
           } else {
             lastSyncSigRef.current = sig;
           }
@@ -381,6 +421,8 @@ export function usePushNotifications({
       setVapidMissingDetails(null);
       setSubscriptionCount(0);
       lastSyncSigRef.current = '';
+      lastServerVerifyRef.current = null;
+      autoResubscribeAttemptedRef.current = false;
     }
   }, [
     isAuthenticated,
@@ -409,11 +451,54 @@ export function usePushNotifications({
         refreshStatus();
       }
     };
+    const handleSwSubChange = (data: unknown) => {
+      if (
+        data &&
+        typeof data === 'object' &&
+        (data as { type?: string }).type === 'PUSH_SUBSCRIPTION_CHANGED'
+      ) {
+        lastSyncSigRef.current = '';
+        lastServerVerifyRef.current = null;
+        clearPersistedSyncSig();
+        refreshStatus();
+      }
+    };
+    const onSwMsg = (event: MessageEvent) => handleSwSubChange(event.data);
+
     window.addEventListener('focus', handleResume);
     document.addEventListener('visibilitychange', handleResume);
+    try {
+      if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+        navigator.serviceWorker.addEventListener('message', onSwMsg);
+      }
+    } catch {
+      // ignore unsupported listener
+    }
+    let channel: BroadcastChannel | null = null;
+    try {
+      if (typeof window !== 'undefined' && 'BroadcastChannel' in window) {
+        channel = new BroadcastChannel('grade9hub-push');
+        channel.onmessage = (event) => handleSwSubChange(event.data);
+      }
+    } catch {
+      // ignore BroadcastChannel failures
+    }
+
     return () => {
       window.removeEventListener('focus', handleResume);
       document.removeEventListener('visibilitychange', handleResume);
+      try {
+        if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+          navigator.serviceWorker.removeEventListener('message', onSwMsg);
+        }
+      } catch {
+        // ignore cleanup failure
+      }
+      try {
+        channel?.close();
+      } catch {
+        // ignore close failure
+      }
     };
   }, [refreshStatus]);
 
