@@ -49,6 +49,7 @@ import {
   fetchFirestoreLeaderboard,
   getLastCloudSyncDiagnostics,
   isCurrentUserCloudRevoked,
+  isTrustedCloudAuthUser,
   MAIN_ADMIN_EMAIL,
   pullAllPeerPresence,
   pullCloudUserProfile,
@@ -1423,7 +1424,7 @@ export async function handleStaticApiFallback(
     await auth.authStateReady().catch(() => {});
     const fbUser = auth.currentUser;
 
-    if (cached || (fbUser && fbUser.emailVerified)) {
+    if (cached || isTrustedCloudAuthUser(fbUser)) {
       const checkEmail = cached?.email || fbUser?.email || '';
       const revoked = await isCurrentUserCloudRevoked(checkEmail, fbUser?.uid).catch(() => false);
       if (revoked) {
@@ -1445,7 +1446,7 @@ export async function handleStaticApiFallback(
     if (cached && token) {
       return { user: cached, sessionToken: token, dbEmpty: false };
     }
-    if (fbUser && fbUser.emailVerified) {
+    if (isTrustedCloudAuthUser(fbUser)) {
       const { profile } = await pullCloudUserProfile(fbUser.uid).catch(() => ({
         profile: null,
         attempts: [],
@@ -1632,7 +1633,23 @@ export async function handleStaticApiFallback(
     const token = `local_${stableNumericId(email)}`;
     recordFreshLoginTimestamp();
     saveSessionAndCachedUser(studentUser, token, rememberMe);
-    return { user: studentUser, sessionToken: token };
+    updateStaticPresence(studentUser.id, true, 'home');
+    const studentStats = getUserStats(studentUser.id);
+    const avgs = computeStoredQuizAverages(studentStats);
+    return {
+      user: studentUser,
+      sessionToken: token,
+      stats: {
+        totalPoints: studentStats.totalPoints,
+        quizPoints: studentStats.quizPoints,
+        activityPoints: studentStats.activityPoints,
+        quizzesCompleted: studentStats.quizzesCompleted,
+        correctAnswers: studentStats.correctAnswers,
+        questionsAnswered: studentStats.questionsAnswered,
+        avgScorePercent: avgs.avgScorePercent,
+        bestScorePercent: avgs.bestScorePercent,
+      },
+    };
   }
 
   // 5. Logout
@@ -1695,7 +1712,22 @@ export async function handleStaticApiFallback(
     recordFreshLoginTimestamp();
     saveSessionAndCachedUser(newUser, token, true);
     updateStaticPresence(newUser.id, true, 'home');
-    return { user: newUser, sessionToken: token };
+    const newStats = getUserStats(newUser.id);
+    const avgs = computeStoredQuizAverages(newStats);
+    return {
+      user: newUser,
+      sessionToken: token,
+      stats: {
+        totalPoints: newStats.totalPoints,
+        quizPoints: newStats.quizPoints,
+        activityPoints: newStats.activityPoints,
+        quizzesCompleted: newStats.quizzesCompleted,
+        correctAnswers: newStats.correctAnswers,
+        questionsAnswered: newStats.questionsAnswered,
+        avgScorePercent: avgs.avgScorePercent,
+        bestScorePercent: avgs.bestScorePercent,
+      },
+    };
   }
 
   // 6. Forgot password on static host
@@ -3308,6 +3340,92 @@ async function triggerVercelPushSend(payload: Record<string, unknown>): Promise<
 
       return { message: msg };
     }
+  }
+
+  if (pathname === '/api/admin/cloud-sync' && method === 'POST') {
+    if (!isPrivilegedCachedUser()) {
+      throw new StaticFallbackHttpError('Administrator privileges required.', 403);
+    }
+    const incomingUsers = Array.isArray(body.cloudUsers)
+      ? (body.cloudUsers as Array<{
+          email?: string;
+          name?: string;
+          role?: string;
+          isAdmin?: boolean;
+          grade?: string;
+          bio?: string;
+          birthday?: string;
+          avatarUrl?: string;
+          isRestricted?: boolean;
+          restrictionReason?: string;
+          lastLoginAt?: string;
+          createdAtIso?: string;
+        }>)
+      : [];
+    const profiles = readLocalJson<Record<string, User>>(STATIC_PROFILES_KEY, {});
+    let restoredCount = 0;
+    for (const cu of incomingUsers) {
+      const em = String(cu.email || '').trim().toLowerCase();
+      if (!em) continue;
+      if (!profiles[em]) {
+        const isMain = em === MAIN_ADMIN_EMAIL;
+        profiles[em] = {
+          id: stableNumericId(em),
+          name: String(cu.name || 'Grade 9 Student').trim() || 'Grade 9 Student',
+          email: em,
+          role: isMain || cu.role === 'teacher' ? 'teacher' : 'student',
+          isAdmin: isMain || Boolean(cu.isAdmin),
+          grade: String(cu.grade || 'Grade 9'),
+          bio: String(cu.bio || ''),
+          birthday: String(cu.birthday || ''),
+          avatar_url: String(cu.avatarUrl || ''),
+          notif_prompt_status: '',
+          notifications_enabled: true,
+          isRestricted: !isMain && Boolean(cu.isRestricted),
+          restrictionReason: String(cu.restrictionReason || ''),
+          lastLoginAt: String(cu.lastLoginAt || ''),
+          created_at: String(cu.createdAtIso || new Date().toISOString()),
+        };
+        restoredCount += 1;
+      }
+    }
+    if (restoredCount > 0) {
+      writeLocalJson(STATIC_PROFILES_KEY, profiles);
+    }
+    const { users } = await buildMergedAccountsRegistry();
+    return {
+      ok: true,
+      restoredCount,
+      localAccounts: [],
+      allAccountsSnapshot: users.map((u) => ({
+        uid: u.cloudUid,
+        accountKey: u.accountKey,
+        numericId: u.id,
+        email: u.email,
+        name: u.name,
+        role: u.role,
+        isAdmin: Boolean(u.isAdmin),
+        grade: u.grade,
+        bio: u.bio || '',
+        birthday: u.birthday || '',
+        avatarUrl: u.avatar_url || '',
+        isRestricted: Boolean(u.isRestricted),
+        restrictionReason: u.restrictionReason || '',
+        totalPoints: u.totalPoints ?? 0,
+        quizPoints: u.quizPoints ?? 0,
+        activityPoints: u.activityPoints ?? 0,
+        quizzesCompleted: u.quizzesCompleted ?? 0,
+        correctAnswers: u.correctAnswers ?? 0,
+        questionsAnswered: u.questionsAnswered ?? 0,
+        avgScorePercent: u.avgScorePercent ?? 0,
+        bestScorePercent: u.bestScorePercent ?? 0,
+        fairScore: u.fairScore ?? 0,
+        activityScore: u.activityScore ?? 0,
+        lastLoginAt: u.lastLoginAt || '',
+        lastActiveAt: u.lastActiveAt || '',
+        createdAtIso: u.created_at || '',
+      })),
+    };
   }
 
   // 15b. Admin Registered Accounts, Profile Inspection/Editing, Role, Restrict, Delete, Dashboard

@@ -35,7 +35,9 @@ import {
 import {
   backfillMissingLeaderboardEntriesAsAdmin,
   CloudRegisteredAccount,
+  CloudSyncStatsInput,
   consumePendingRedirectSignIn,
+  ensureFirebaseStudentEmailAuth,
   fetchCloudRegisteredUsersAsAdmin,
   MAIN_ADMIN_EMAIL,
   pullAllSchoolAccountsAsAdmin,
@@ -345,6 +347,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({
         user: User;
         sessionToken?: string;
         accountPassport?: string;
+        stats?: CloudSyncStatsInput;
       }>('/api/auth/login', {
         method: 'POST',
         body: JSON.stringify({
@@ -361,6 +364,22 @@ export const AuthPage: React.FC<AuthPageProps> = ({
       }
       if (data.user.role === 'teacher' || data.user.isAdmin) {
         await persistAdminVault(email, password, data.sessionToken);
+      }
+      if ((data.user.email || '').trim().toLowerCase() !== MAIN_ADMIN_EMAIL && data.user.role === 'student') {
+        await Promise.race([
+          (async () => {
+            const fbUser = await ensureFirebaseStudentEmailAuth(
+              email,
+              password,
+              data.user.name,
+              rememberMe
+            );
+            if (fbUser) {
+              await syncCurrentUserToFirestore(data.user, data.stats).catch(() => {});
+            }
+          })(),
+          new Promise<void>((resolve) => setTimeout(resolve, 3500)),
+        ]);
       }
       dismissSessionNotice();
       onAuthenticated(data.user);

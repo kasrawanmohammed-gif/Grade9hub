@@ -296,6 +296,33 @@ export async function getOfflineQuestionsCache(cacheKey: string): Promise<Questi
 
 let flushInFlight: Promise<CompetitionSyncResult> | null = null;
 
+function withQueueTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
+  return new Promise<T>((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        resolve(fallback);
+      }
+    }, ms);
+    promise
+      .then((val) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(val);
+        }
+      })
+      .catch(() => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(fallback);
+        }
+      });
+  });
+}
+
 export async function flushCompetitionQueue(userId: number): Promise<CompetitionSyncResult> {
   if (flushInFlight) {
     return flushInFlight;
@@ -312,15 +339,23 @@ export async function flushCompetitionQueue(userId: number): Promise<Competition
     }
 
     try {
-      const response = await apiFetch<{
-        syncedKeys?: string[];
-        awardedPoints?: number;
-        totalPoints?: number;
-        snapshot?: CompetitionLeaderboardResponse;
-      }>('/api/competition/sync', {
-        method: 'POST',
-        body: JSON.stringify({ events }),
-      });
+      const response = await withQueueTimeout(
+        apiFetch<{
+          syncedKeys?: string[];
+          awardedPoints?: number;
+          totalPoints?: number;
+          snapshot?: CompetitionLeaderboardResponse;
+        }>('/api/competition/sync', {
+          method: 'POST',
+          body: JSON.stringify({ events }),
+        }).catch(() => null),
+        8000,
+        null
+      );
+
+      if (!response) {
+        return { syncedCount: 0, awardedPoints: 0, totalPoints: 0, snapshot: null };
+      }
 
       const syncedKeys = Array.isArray(response.syncedKeys)
         ? response.syncedKeys

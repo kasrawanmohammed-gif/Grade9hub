@@ -6,6 +6,7 @@ import type {
 import {
   fetchCloudRegisteredUsersAsAdmin,
   fetchFirestoreLeaderboard,
+  isTrustedCloudAuthUser,
   MAIN_ADMIN_EMAIL,
   pullAllPeerPresence,
   sha256AccountKey,
@@ -41,11 +42,7 @@ export async function mergeCloudStudentsIntoLeaderboard(
 
   await auth.authStateReady().catch(() => {});
   const fbUser = auth.currentUser;
-  const hasTrustedCloudAuth = Boolean(
-    fbUser &&
-      (fbUser.emailVerified ||
-        fbUser.providerData?.some((provider) => provider.providerId === 'facebook.com'))
-  );
+  const hasTrustedCloudAuth = isTrustedCloudAuthUser(fbUser);
   const isPrivileged =
     hasTrustedCloudAuth && (viewer.role === 'teacher' || Boolean(viewer.isAdmin));
 

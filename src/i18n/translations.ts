@@ -575,6 +575,8 @@ export interface Translations {
     subtitle: string;
     liveSyncLabel: string;
     refreshBtn: string;
+    refreshBackfillBtn: string;
+    backfillSuccessMsg: string;
     privacyNote: string;
     searchPlaceholder: string;
     searchClear: string;
@@ -1580,6 +1582,9 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
       subtitle: 'Search across students, questions, chapters, and messages, monitor live active learners, and track top performers automatically.',
       liveSyncLabel: 'Real-Time Sync Active',
       refreshBtn: 'Refresh',
+      refreshBackfillBtn: 'Sync & Backfill All Accounts',
+      backfillSuccessMsg:
+        'Reconciled {total} accounts across all stores ({created} created, {updated} updated, {leaderboard} leaderboard synced).',
       privacyNote: 'Privacy Protected: Tracking is strictly limited to in-app educational participation (quizzes, answered questions, teacher inquiries, and AI tutor practice).',
       searchPlaceholder: 'Search students, questions, chapters, and messages by name or keyword...',
       searchClear: 'Clear',
@@ -2583,6 +2588,9 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
       subtitle: 'گەڕان لە ناو قوتابیان، پرسیارەکان، بەشەکان و پەیامەکان، بینینی قوتابیانی ئێستا لە هێڵدا، و پلەبەندی خۆکار.',
       liveSyncLabel: 'هاوکاتکردنی ڕاستەوخۆ چالاکە',
       refreshBtn: 'نوێکردنەوە',
+      refreshBackfillBtn: 'هاوکاتکردن و پڕکردنەوەی هەموو هەژمارەکان',
+      backfillSuccessMsg:
+        '{total} هەژمار لە هەموو کۆگاکاندا هاوکات کران ({created} دروستکراو، {updated} نوێکراوە، {leaderboard} خشتەی پلەبەندی).',
       privacyNote: 'پاراستنی نهێنی: چاودێریکردن تەنها سنووردارە بە چالاکی فێرکاری ناو بەرنامەکە (تاقیکردنەوە، پرسیارە وەڵامدراوەکان، پرسیار لە مامۆستا و ستۆدیۆی زیرەک).',
       searchPlaceholder: 'گەڕان بۆ قوتابیان، پرسیارەکان، بەشەکان و پەیامەکان بە ناو یان وشەی سەرەکی...',
       searchClear: 'سڕینەوە',
@@ -3586,6 +3594,9 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
       subtitle: 'ابحث بسرعة عن الطلاب والأسئلة والفصول والرسائل، وتابع الطلاب المتصلين الآن وأوائل الطلاب تلقائياً.',
       liveSyncLabel: 'المزامنة المباشرة مفعّلة',
       refreshBtn: 'تحديث',
+      refreshBackfillBtn: 'مزامنة واسترجاع كل الحسابات',
+      backfillSuccessMsg:
+        'تمت مزامنة {total} حساباً عبر جميع السجلات (تم إنشاء {created}، وتحديث {updated}، ومزامنة {leaderboard} في لوحة الصدارة).',
       privacyNote: 'حماية الخصوصية: يقتصر التتبع على الأنشطة التعليمية داخل التطبيق فقط (الاختبارات، الأسئلة المجابة، رسائل المعلم، والمذاكرة الذكية).',
       searchPlaceholder: 'ابحث عن الطلاب أو الأسئلة أو الفصول أو الرسائل بالاسم أو الكلمة المفتاحية...',
       searchClear: 'مسح',

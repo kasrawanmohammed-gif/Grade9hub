@@ -2231,7 +2231,7 @@ async function startServer() {
         const result = db
           .prepare(
             `INSERT INTO users (name, email, password_hash, role, is_admin, grade, bio, birthday)
-             VALUES (?, ?, ?, 'student', 0, '', '', '')`
+             VALUES (?, ?, ?, 'student', 0, 'Grade 9', '', '')`
           )
           .run(derivedName, email, passwordHash);
         userId = Number(result.lastInsertRowid);
@@ -2286,10 +2286,41 @@ async function startServer() {
     broadcastToAllUsers({ type: 'leaderboard:update', payload: { userId: row.id } });
     broadcastToAdmins({ type: 'admin:vault_dirty', payload: { reason: 'user-login' } });
 
+    const compTotal = getUserCompetitionTotal(row.id);
+    const compBreakdown = db
+      .prepare(
+        `SELECT COALESCE(SUM(CASE WHEN event_type IN ('correct_answer', 'quiz_completed') THEN points ELSE 0 END), 0) AS quiz_points,
+                COALESCE(SUM(CASE WHEN event_type = 'curriculum_activity' THEN points ELSE 0 END), 0) AS activity_points
+         FROM competition_point_events WHERE user_id = ?`
+      )
+      .get(row.id) as { quiz_points: number; activity_points: number } | undefined;
+    const quizStatsRow = db
+      .prepare(
+        `SELECT COALESCE(COUNT(*), 0) AS quizzes,
+                COALESCE(SUM(correct_count), 0) AS correct,
+                COALESCE(SUM(total_questions), 0) AS answered,
+                ROUND(COALESCE(AVG(score_percent), 0), 1) AS avg_score,
+                ROUND(COALESCE(MAX(score_percent), 0), 1) AS best_score
+         FROM quiz_attempts WHERE user_id = ?`
+      )
+      .get(row.id) as
+      | { quizzes: number; correct: number; answered: number; avg_score: number; best_score: number }
+      | undefined;
+
     res.json({
       user: serializeAuthUser(freshRow),
       sessionToken: token,
       accountPassport: buildAccountPassportForUser(row.id),
+      stats: {
+        totalPoints: compTotal,
+        quizPoints: Number(compBreakdown?.quiz_points || 0),
+        activityPoints: Number(compBreakdown?.activity_points || 0),
+        quizzesCompleted: Number(quizStatsRow?.quizzes || 0),
+        correctAnswers: Number(quizStatsRow?.correct || 0),
+        questionsAnswered: Number(quizStatsRow?.answered || 0),
+        avgScorePercent: Number(quizStatsRow?.avg_score || 0),
+        bestScorePercent: Number(quizStatsRow?.best_score || 0),
+      },
     });
   });
 
@@ -3680,12 +3711,24 @@ async function startServer() {
       }
     >;
 
+    const studentPerfById = new Map(buildStudentPerformanceList().map((s) => [s.id, s]));
     const mapped = rows
       .map((r) => {
         const isMain = r.email.toLowerCase() === TEACHER_EMAIL.toLowerCase();
         const role: 'student' | 'teacher' = isMain ? 'teacher' : (r.role as 'student' | 'teacher');
         const isAdmin = isMain || Boolean(r.is_admin);
         const online = isUserOnline(r.id);
+        const perf = studentPerfById.get(r.id);
+        const totalPoints = perf?.totalPoints ?? 0;
+        const quizPoints = perf?.quizPoints ?? 0;
+        const activityPoints = perf?.activityPoints ?? 0;
+        const quizzesCompleted = Math.max(Number(r.quizzes_completed || 0), perf?.quizzesCompleted ?? 0);
+        const questionsAnswered = Math.max(Number(r.quiz_questions_total || 0), perf?.questionsAnswered ?? 0);
+        const correctAnswers = Math.max(Number(r.quiz_correct_total || 0), perf?.correctAnswers ?? 0);
+        const avgScorePercent = perf?.avgScorePercent ?? Number(r.avg_score_percent || 0);
+        const bestScorePercent = perf?.bestScorePercent ?? 0;
+        const fairScore = perf?.fairScore ?? 0;
+        const activityScore = perf?.activityScore ?? 0;
         return {
           id: r.id,
           name: r.name,
@@ -3701,11 +3744,29 @@ async function startServer() {
           isRestricted: !isMain && Boolean(r.is_restricted),
           restrictionReason: r.restriction_reason || '',
           lastLoginAt: r.last_login_at || '',
-          lastActiveAt: r.last_active_at || '',
-          quizzesCompleted: Number(r.quizzes_completed || 0),
-          questionsAnswered: Number(r.quiz_questions_total || 0),
-          correctAnswers: Number(r.quiz_correct_total || 0),
-          avgScorePercent: Number(r.avg_score_percent || 0),
+          lastActiveAt: perf?.lastActiveAt || r.last_active_at || '',
+          quizzesCompleted,
+          questionsAnswered,
+          correctAnswers,
+          avgScorePercent,
+          bestScorePercent,
+          totalPoints,
+          quizPoints,
+          activityPoints,
+          fairScore,
+          activityScore,
+          total_points_v2: totalPoints,
+          quiz_points_v2: quizPoints,
+          activity_points_v2: activityPoints,
+          quiz_attempt_count_v2: quizzesCompleted,
+          questions_answered_v2: questionsAnswered,
+          correct_answers_v2: correctAnswers,
+          avg_score_percent_v2: avgScorePercent,
+          best_score_percent_v2: bestScorePercent,
+          fair_score_v2: fairScore,
+          activity_score_v2: activityScore,
+          state_version_v2: Math.max(1, totalPoints + quizzesCompleted + questionsAnswered),
+          updated_at_ms: perf?.updated_at_ms ?? Date.now(),
           aiTutorTurns: Number(r.ai_tutor_turns || 0),
           source: 'local' as const,
           created_at: r.created_at,

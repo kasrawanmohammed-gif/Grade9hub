@@ -132,9 +132,11 @@ export function useStats(
   // Trigger resilient consistency sync whenever app-wide leaderboardVersion bumps
   useEffect(() => {
     if (!user || leaderboardVersion === 0) return;
-    void syncUserStatsHybrid(user, { flushPending: true, reason: 'version-bump' }).then(() =>
-      getQueuedPointsSummary(user.id).then(setPending)
-    );
+    void syncUserStatsHybrid(user, { flushPending: true, reason: 'version-bump' }).finally(() => {
+      void getQueuedPointsSummary(user.id)
+        .then(setPending)
+        .catch(() => {});
+    });
   }, [leaderboardVersion, user?.id]);
 
   // Apply websocket live presence deltas into IndexedDB local cache cleanly
@@ -171,16 +173,24 @@ export function useStats(
 
   const refreshNow = useCallback(async () => {
     if (!user) return;
-    await runConsistencyCheckNow(user, 'manual');
-    const summary = await getQueuedPointsSummary(user.id);
+    await runConsistencyCheckNow(user, 'manual').catch(() => false);
+    const summary = await getQueuedPointsSummary(user.id).catch(() => ({
+      count: 0,
+      totalPendingPoints: 0,
+      events: [],
+    }));
     setPending(summary);
   }, [user]);
 
   const flushPendingNow = useCallback(async () => {
     if (!user) return;
-    await flushPendingMutationsWithBackoff(user);
-    await syncUserStatsHybrid(user, { flushPending: true, reason: 'manual-flush' });
-    const summary = await getQueuedPointsSummary(user.id);
+    await flushPendingMutationsWithBackoff(user).catch(() => {});
+    await syncUserStatsHybrid(user, { flushPending: true, reason: 'manual-flush' }).catch(() => null);
+    const summary = await getQueuedPointsSummary(user.id).catch(() => ({
+      count: 0,
+      totalPendingPoints: 0,
+      events: [],
+    }));
     setPending(summary);
   }, [user]);
 

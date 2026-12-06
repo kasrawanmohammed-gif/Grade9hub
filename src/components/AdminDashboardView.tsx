@@ -37,11 +37,13 @@ import { onAuthStateChanged } from 'firebase/auth';
 import { ApiError, apiFetch, getStoredSessionToken, isStaticBackendActive } from '../lib/api';
 import { auth } from '../lib/firebase';
 import {
+  type CloudRegisteredAccount,
   createCloudAnnouncement,
   deleteCloudAnnouncement,
   deleteCloudUserAsAdmin,
   getLastCloudSyncDiagnostics,
   MAIN_ADMIN_EMAIL,
+  reconcileAndBackfillAllAccountsAsAdmin,
   updateCloudUserAsAdmin,
 } from '../lib/cloudAccounts';
 import { useAdminStats } from '../hooks/useStats';
@@ -111,20 +113,31 @@ function mergeAdminUserLists(
   extraUsers: AdminUserRecord[]
 ): AdminUserRecord[] {
   const merged = baseUsers.map((u) => ({ ...u }));
-  const emailToIdx = new Map<string, number>();
+  const keyToIdx = new Map<string, number>();
 
-  merged.forEach((u, idx) => {
-    const norm = u.email.trim().toLowerCase();
-    if (norm && !emailToIdx.has(norm)) {
-      emailToIdx.set(norm, idx);
-    }
-  });
+  const registerKeys = (u: AdminUserRecord, idx: number) => {
+    const normEmail = (u.email || '').trim().toLowerCase();
+    const uid = (u.cloudUid || '').trim();
+    const acctKey = (u.accountKey || '').trim();
+    if (normEmail && !keyToIdx.has(`email:${normEmail}`)) keyToIdx.set(`email:${normEmail}`, idx);
+    if (uid && !keyToIdx.has(`uid:${uid}`)) keyToIdx.set(`uid:${uid}`, idx);
+    if (acctKey && !keyToIdx.has(`acct:${acctKey}`)) keyToIdx.set(`acct:${acctKey}`, idx);
+    if (u.id && !keyToIdx.has(`id:${u.id}`)) keyToIdx.set(`id:${u.id}`, idx);
+  };
+
+  merged.forEach((u, idx) => registerKeys(u, idx));
 
   for (const c of extraUsers) {
     const normEmail = (c.email || '').trim().toLowerCase();
-    if (!normEmail) continue;
+    const uid = (c.cloudUid || '').trim();
+    const acctKey = (c.accountKey || '').trim();
     const isMain = normEmail === MAIN_ADMIN_EMAIL;
-    const existingIdx = emailToIdx.get(normEmail);
+
+    const existingIdx =
+      (normEmail ? keyToIdx.get(`email:${normEmail}`) : undefined) ??
+      (uid ? keyToIdx.get(`uid:${uid}`) : undefined) ??
+      (acctKey ? keyToIdx.get(`acct:${acctKey}`) : undefined) ??
+      (c.id ? keyToIdx.get(`id:${c.id}`) : undefined);
 
     if (existingIdx !== undefined) {
       const cur = merged[existingIdx];
@@ -139,8 +152,17 @@ function mergeAdminUserLists(
           .sort()
           .pop() || '';
 
+      const nextQuizPts = Math.max(cur.quizPoints || 0, c.quizPoints || 0);
+      const nextActPts = Math.max(cur.activityPoints || 0, c.activityPoints || 0);
+      const nextTotalPts = Math.max(
+        cur.totalPoints || 0,
+        c.totalPoints || 0,
+        nextQuizPts + nextActPts
+      );
+
       merged[existingIdx] = {
         ...cur,
+        email: cur.email || normEmail || '',
         cloudUid: c.cloudUid || cur.cloudUid,
         accountKey: c.accountKey || cur.accountKey,
         grade: cur.grade || c.grade || '',
@@ -159,11 +181,18 @@ function mergeAdminUserLists(
         bestScorePercent: Math.max(cur.bestScorePercent || 0, c.bestScorePercent || 0),
         fairScore: Math.max(cur.fairScore || 0, c.fairScore || 0),
         activityScore: Math.max(cur.activityScore || 0, c.activityScore || 0),
-        totalPoints: Math.max(cur.totalPoints || 0, c.totalPoints || 0),
+        quizPoints: nextQuizPts,
+        activityPoints: nextActPts,
+        totalPoints: nextTotalPts,
+        state_version_v2: Math.max(cur.state_version_v2 || 0, c.state_version_v2 || 0),
+        updated_at_ms: Math.max(cur.updated_at_ms || 0, c.updated_at_ms || 0),
       };
+      registerKeys(merged[existingIdx], existingIdx);
     } else {
-      emailToIdx.set(normEmail, merged.length);
-      merged.push({ ...c });
+      const nextIdx = merged.length;
+      const item = { ...c };
+      merged.push(item);
+      registerKeys(item, nextIdx);
     }
   }
   return merged;
@@ -243,6 +272,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   // Registered Accounts & Profile Edit State
   const [registeredUsers, setRegisteredUsers] = useState<AdminUserRecord[]>([]);
   const [loadingAccounts, setLoadingAccounts] = useState(false);
+  const [backfillBusy, setBackfillBusy] = useState(false);
   const [accountsError, setAccountsError] = useState<string | null>(null);
   const [accountQuery, setAccountQuery] = useState('');
   const [accountFilter, setAccountFilter] = useState<
@@ -583,6 +613,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
     try {
       await Promise.all([
         onRefreshDashboard(),
+        refreshAdminNow().catch(() => null),
         fetchRegisteredUsers(),
         fetchCommunityOverview(),
         fetchDmConversations(dmQuery),
@@ -601,6 +632,109 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
       }
     } finally {
       setRefreshing(false);
+    }
+  };
+
+  const handleRefreshAndBackfillAll = async () => {
+    setBackfillBusy(true);
+    setAccountActionMsg(null);
+    setAccountActionError(null);
+    try {
+      const mergedSeeds = mergeAdminUserLists(registeredUsers, storeAdminUsers);
+      const cloudAccountsSeed: CloudRegisteredAccount[] = mergedSeeds.map((u) => {
+        const totalPts = Math.max(
+          u.totalPoints || 0,
+          (u.quizPoints || 0) + (u.activityPoints || 0)
+        );
+        return {
+          uid: u.cloudUid,
+          accountKey: u.accountKey,
+          name: u.name || 'Grade 9 Student',
+          email: (u.email || '').trim().toLowerCase(),
+          role: u.role === 'teacher' ? 'teacher' : 'student',
+          isAdmin: Boolean(u.isAdmin || (u.email || '').trim().toLowerCase() === MAIN_ADMIN_EMAIL),
+          grade: u.grade || 'Grade 9',
+          bio: u.bio || '',
+          birthday: u.birthday || '',
+          avatarUrl: u.avatar_url || '',
+          isRestricted: Boolean(u.isRestricted),
+          restrictionReason: u.restrictionReason || '',
+          totalPoints: totalPts,
+          quizPoints: u.quizPoints || 0,
+          activityPoints: u.activityPoints || 0,
+          quizzesCompleted: u.quizzesCompleted || 0,
+          correctAnswers: u.correctAnswers || 0,
+          questionsAnswered: u.questionsAnswered || 0,
+          avgScorePercent: u.avgScorePercent || 0,
+          bestScorePercent: u.bestScorePercent || 0,
+          fairScore: u.fairScore || 0,
+          activityScore: u.activityScore || 0,
+          total_points_v2: Math.max(u.total_points_v2 || 0, totalPts),
+          quiz_points_v2: Math.max(u.quiz_points_v2 || 0, u.quizPoints || 0),
+          activity_points_v2: Math.max(u.activity_points_v2 || 0, u.activityPoints || 0),
+          quiz_attempt_count_v2: Math.max(u.quiz_attempt_count_v2 || 0, u.quizzesCompleted || 0),
+          questions_answered_v2: Math.max(u.questions_answered_v2 || 0, u.questionsAnswered || 0),
+          correct_answers_v2: Math.max(u.correct_answers_v2 || 0, u.correctAnswers || 0),
+          avg_score_percent_v2: Math.max(u.avg_score_percent_v2 || 0, u.avgScorePercent || 0),
+          best_score_percent_v2: Math.max(u.best_score_percent_v2 || 0, u.bestScorePercent || 0),
+          fair_score_v2: Math.max(u.fair_score_v2 || 0, u.fairScore || 0),
+          activity_score_v2: Math.max(u.activity_score_v2 || 0, u.activityScore || 0),
+          state_version_v2: Math.max(u.state_version_v2 || 1, totalPts + (u.quizzesCompleted || 0)),
+          updated_at_ms: Math.max(u.updated_at_ms || 0, Date.now()),
+          lastLoginAt: u.lastLoginAt || '',
+          lastActiveAt: u.lastActiveAt || '',
+          createdAtIso: u.created_at || new Date().toISOString(),
+        };
+      });
+
+      const syncPayloadAccounts = cloudAccountsSeed.filter((a) => a.email.length >= 3);
+      const localSyncRes = await apiFetch<{
+        ok?: boolean;
+        allAccountsSnapshot?: CloudRegisteredAccount[];
+        localAccounts?: CloudRegisteredAccount[];
+      }>('/api/admin/cloud-sync', {
+        method: 'POST',
+        body: JSON.stringify({ cloudUsers: syncPayloadAccounts }),
+      }).catch(() => null);
+
+      const extraFromServer = [
+        ...(Array.isArray(localSyncRes?.allAccountsSnapshot)
+          ? localSyncRes!.allAccountsSnapshot!
+          : []),
+        ...(Array.isArray(localSyncRes?.localAccounts) ? localSyncRes!.localAccounts! : []),
+      ];
+      const bySeedKey = new Map<string, CloudRegisteredAccount>();
+      for (const acct of [...cloudAccountsSeed, ...extraFromServer]) {
+        const k = (acct.email || acct.uid || acct.accountKey || acct.name).trim().toLowerCase();
+        if (!k) continue;
+        bySeedKey.set(k, acct);
+      }
+
+      const summary = await reconcileAndBackfillAllAccountsAsAdmin(
+        Array.from(bySeedKey.values()),
+        true
+      );
+
+      await Promise.all([
+        onRefreshDashboard(),
+        refreshAdminNow().catch(() => null),
+        fetchRegisteredUsers(),
+      ]);
+
+      setAccountActionMsg(
+        formatMsg(t.admin.backfillSuccessMsg, {
+          total: summary.totalMerged,
+          created: summary.usersCreated,
+          updated: summary.usersUpdated,
+          leaderboard: summary.leaderboardSynced,
+        })
+      );
+    } catch (err) {
+      setAccountActionError(
+        err instanceof Error ? err.message : 'Failed to reconcile and backfill accounts.'
+      );
+    } finally {
+      setBackfillBusy(false);
     }
   };
 
@@ -2237,15 +2371,26 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
           <div className="space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <p className="text-xs sm:text-sm text-[#57534E]">{t.admin.registeredAccountsSub}</p>
-              <button
-                type="button"
-                disabled={loadingAccounts}
-                onClick={() => void fetchRegisteredUsers()}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] px-3 py-1.5 text-xs font-semibold text-[#6B1118] hover:border-[#6B1118] disabled:opacity-50 cursor-pointer min-h-[36px]"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${loadingAccounts ? 'animate-spin' : ''}`} />
-                <span>{t.profile.refreshAccountsBtn}</span>
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={backfillBusy}
+                  onClick={() => void handleRefreshAndBackfillAll()}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[#6B1118] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#530D12] disabled:opacity-50 cursor-pointer min-h-[36px]"
+                >
+                  <Database className={`w-3.5 h-3.5 ${backfillBusy ? 'animate-spin' : ''}`} />
+                  <span>{t.admin.refreshBackfillBtn}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={loadingAccounts || backfillBusy}
+                  onClick={() => void fetchRegisteredUsers()}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] px-3 py-1.5 text-xs font-semibold text-[#6B1118] hover:border-[#6B1118] disabled:opacity-50 cursor-pointer min-h-[36px]"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${loadingAccounts ? 'animate-spin' : ''}`} />
+                  <span>{t.profile.refreshAccountsBtn}</span>
+                </button>
+              </div>
             </div>
 
             <div className="relative">
@@ -2373,8 +2518,9 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                             )}
                           </div>
                           <p className="text-xs text-[#57534E] truncate">
-                            {u.email}
+                            {u.email || `#${u.id}`}
                             {u.grade ? ` · ${u.grade}` : ''}
+                            {(u.totalPoints ?? 0) > 0 ? ` · ${u.totalPoints} pts` : ''}
                             {typeof u.quizzesCompleted === 'number' && u.quizzesCompleted > 0
                               ? ` · ${u.quizzesCompleted} ${t.admin.quizzesCompleted} (${u.avgScorePercent ?? 0}%)`
                               : ''}

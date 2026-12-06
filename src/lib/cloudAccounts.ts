@@ -1,8 +1,11 @@
 import {
+  createUserWithEmailAndPassword,
   getRedirectResult,
   onAuthStateChanged,
+  signInWithEmailAndPassword,
   signInWithPopup,
   signOut as firebaseSignOut,
+  updateProfile,
   User as FirebaseUser,
 } from 'firebase/auth';
 import {
@@ -46,6 +49,33 @@ function recordCloudError(scope: string, err: unknown): void {
 
 function clearCloudError(scope: string): void {
   cloudSyncErrors.delete(scope);
+}
+
+function withCloudTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
+  return new Promise<T>((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        resolve(fallback);
+      }
+    }, ms);
+    promise
+      .then((val) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(val);
+        }
+      })
+      .catch(() => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(fallback);
+        }
+      });
+  });
 }
 
 export function getLastCloudSyncDiagnostics(): {
@@ -356,7 +386,13 @@ export interface SocialAuthIdentity {
 }
 
 export function isTrustedCloudAuthUser(fbUser: FirebaseUser | null): fbUser is FirebaseUser {
-  return Boolean(fbUser && fbUser.emailVerified);
+  if (!fbUser) return false;
+  if (fbUser.emailVerified) return true;
+  const isFacebook = fbUser.providerData?.some((p) => p.providerId === 'facebook.com');
+  if (isFacebook) return true;
+  const email = (fbUser.email || '').trim().toLowerCase();
+  const isPassword = fbUser.providerData?.some((p) => p.providerId === 'password');
+  return Boolean(isPassword && email && email !== MAIN_ADMIN_EMAIL);
 }
 
 async function isCurrentUserCloudAdmin(): Promise<boolean> {
@@ -383,12 +419,67 @@ async function isCurrentUserCloudAdmin(): Promise<boolean> {
 async function isCurrentUserCloudAdminOrTeacher(): Promise<boolean> {
   if (await isCurrentUserCloudAdmin()) return true;
   const fbUser = auth.currentUser;
-  if (!isTrustedCloudAuthUser(fbUser) || !VALID_ID_REGEX.test(fbUser.uid)) return false;
+  if (!fbUser || !fbUser.emailVerified || !VALID_ID_REGEX.test(fbUser.uid)) return false;
   try {
     const userDoc = await getDoc(doc(db, 'users', fbUser.uid));
     return userDoc.exists() && userDoc.data()?.role === 'teacher';
   } catch {
     return false;
+  }
+}
+
+export async function ensureFirebaseStudentEmailAuth(
+  email: string,
+  password: string,
+  displayName?: string,
+  rememberMe = true
+): Promise<FirebaseUser | null> {
+  const normEmail = clampStr(email, 180).toLowerCase();
+  if (!normEmail || normEmail === MAIN_ADMIN_EMAIL || !password) return null;
+  try {
+    await applyFirebaseAuthPersistence(rememberMe);
+    const current = auth.currentUser;
+    if (current && (current.email || '').trim().toLowerCase() === normEmail) {
+      if (displayName && !current.displayName && displayName.trim().length >= 2) {
+        await updateProfile(current, { displayName: displayName.trim().slice(0, 120) }).catch(() => {});
+      }
+      return current;
+    }
+    if (current && (current.email || '').trim().toLowerCase() !== normEmail) {
+      await firebaseSignOut(auth).catch(() => {});
+    }
+
+    let signedUser: FirebaseUser | null = null;
+    try {
+      const cred = await signInWithEmailAndPassword(auth, normEmail, password);
+      signedUser = cred.user;
+    } catch (signInErr) {
+      const code =
+        typeof (signInErr as { code?: unknown })?.code === 'string'
+          ? (signInErr as { code: string }).code
+          : '';
+      if (
+        code === 'auth/user-not-found' ||
+        code === 'auth/invalid-credential' ||
+        code === 'auth/invalid-login-credentials'
+      ) {
+        try {
+          const created = await createUserWithEmailAndPassword(auth, normEmail, password);
+          signedUser = created.user;
+        } catch {
+          return null;
+        }
+      } else {
+        return null;
+      }
+    }
+
+    if (signedUser && displayName && !signedUser.displayName && displayName.trim().length >= 2) {
+      await updateProfile(signedUser, { displayName: displayName.trim().slice(0, 120) }).catch(() => {});
+    }
+    return signedUser;
+  } catch {
+    return null;
   }
 }
 
@@ -1030,14 +1121,11 @@ export async function syncCurrentUserToFirestore(
   let docExists = false;
 
   try {
-    let snap;
-    try {
-      snap = await getDocFromServer(userRef);
-    } catch (serverErr) {
-      if (isPermissionDeniedError(serverErr)) throw serverErr;
-      snap = await getDoc(userRef);
+    let snap = await withCloudTimeout(getDocFromServer(userRef), 6000, null);
+    if (!snap) {
+      snap = await withCloudTimeout(getDoc(userRef), 3000, null);
     }
-    if (snap.exists()) {
+    if (snap && snap.exists()) {
       docExists = true;
       const d = snap.data();
       existingPoints = Math.max(
@@ -1456,47 +1544,330 @@ function mapUserDocToCloudRegisteredAccount(
   };
 }
 
+export interface AdminBackfillSummary {
+  totalMerged: number;
+  usersCreated: number;
+  usersUpdated: number;
+  leaderboardSynced: number;
+  peersSynced: number;
+}
+
 let lastLeaderboardBackfillAt = 0;
 
-export async function backfillMissingLeaderboardEntriesAsAdmin(
-  accounts: CloudRegisteredAccount[],
+export async function reconcileAndBackfillAllAccountsAsAdmin(
+  accounts: CloudRegisteredAccount[] = [],
   force = false
-): Promise<number> {
-  if (!(await isCurrentUserCloudAdmin())) return 0;
+): Promise<AdminBackfillSummary> {
+  const emptySummary: AdminBackfillSummary = {
+    totalMerged: 0,
+    usersCreated: 0,
+    usersUpdated: 0,
+    leaderboardSynced: 0,
+    peersSynced: 0,
+  };
+  if (!(await isCurrentUserCloudAdmin())) return emptySummary;
   const now = Date.now();
   if (!force && now - lastLeaderboardBackfillAt < 20_000) {
-    return 0;
+    return emptySummary;
   }
   lastLeaderboardBackfillAt = now;
 
-  const existingByUid = new Map<string, Record<string, unknown>>();
-  try {
-    const q = query(collection(db, 'leaderboard_entries'), where('role', '==', 'student'));
-    const snaps = await getDocs(q);
-    snaps.forEach((s) => existingByUid.set(s.id, s.data() as Record<string, unknown>));
-    clearCloudError('admin_leaderboard_read');
-  } catch (err) {
-    recordCloudError('admin_leaderboard_read', err);
-  }
-
+  const existingUsersByUid = new Map<string, Record<string, unknown>>();
+  const emailToUserUid = new Map<string, string>();
+  const existingSchoolByEmail = new Map<string, Record<string, unknown>>();
+  const existingLbByUid = new Map<string, Record<string, unknown>>();
   const existingPeerByUid = new Map<string, Record<string, unknown>>();
-  try {
-    const qPeers = query(
-      collection(db, 'peer_presence'),
-      where('role', 'in', ['student', 'teacher'])
-    );
-    const peerSnaps = await getDocs(qPeers);
-    peerSnaps.forEach((s) => existingPeerByUid.set(s.id, s.data() as Record<string, unknown>));
-    clearCloudError('admin_peer_read');
-  } catch (err) {
-    recordCloudError('admin_peer_read', err);
+
+  await Promise.all([
+    withCloudTimeout(
+      (async () => {
+        const qUsers = query(
+          collection(db, 'users'),
+          where('role', 'in', ['student', 'teacher'])
+        );
+        const snaps = force
+          ? await getDocsFromServer(qUsers).catch(() => getDocs(qUsers))
+          : await getDocs(qUsers);
+        snaps.forEach((s) => {
+          const data = s.data() as Record<string, unknown>;
+          existingUsersByUid.set(s.id, data);
+          const em = clampStr(data.email || '', 180).toLowerCase();
+          if (em) emailToUserUid.set(em, s.id);
+        });
+        clearCloudError('admin_users_backfill_read');
+      })(),
+      8000,
+      undefined
+    ).catch((err) => {
+      recordCloudError('admin_users_backfill_read', err);
+    }),
+    withCloudTimeout(
+      (async () => {
+        const qSchool = query(
+          collection(db, 'school_accounts'),
+          where('role', 'in', ['student', 'teacher'])
+        );
+        const snaps = force
+          ? await getDocsFromServer(qSchool).catch(() => getDocs(qSchool))
+          : await getDocs(qSchool);
+        snaps.forEach((s) => {
+          const data = s.data() as Record<string, unknown>;
+          const em = clampStr(data.email || '', 180).toLowerCase();
+          if (em) existingSchoolByEmail.set(em, { ...data, accountKey: data.accountKey || s.id });
+        });
+      })(),
+      8000,
+      undefined
+    ).catch(() => {}),
+    withCloudTimeout(
+      (async () => {
+        const q = query(collection(db, 'leaderboard_entries'), where('role', '==', 'student'));
+        const snaps = force ? await getDocsFromServer(q).catch(() => getDocs(q)) : await getDocs(q);
+        snaps.forEach((s) => existingLbByUid.set(s.id, s.data() as Record<string, unknown>));
+        clearCloudError('admin_leaderboard_read');
+      })(),
+      8000,
+      undefined
+    ).catch((err) => {
+      recordCloudError('admin_leaderboard_read', err);
+    }),
+    withCloudTimeout(
+      (async () => {
+        const qPeers = query(
+          collection(db, 'peer_presence'),
+          where('role', 'in', ['student', 'teacher'])
+        );
+        const peerSnaps = force
+          ? await getDocsFromServer(qPeers).catch(() => getDocs(qPeers))
+          : await getDocs(qPeers);
+        peerSnaps.forEach((s) => existingPeerByUid.set(s.id, s.data() as Record<string, unknown>));
+        clearCloudError('admin_peer_read');
+      })(),
+      8000,
+      undefined
+    ).catch((err) => {
+      recordCloudError('admin_peer_read', err);
+    }),
+  ]);
+
+  // Build unified canonical account pool from passed accounts + /users + /school_accounts + /leaderboard_entries + /peer_presence
+  const mergedByKey = new Map<string, CloudRegisteredAccount>();
+  const emailToMergeKey = new Map<string, string>();
+  const uidToMergeKey = new Map<string, string>();
+
+  const upsertIntoPool = (acct: CloudRegisteredAccount) => {
+    const email = clampStr(acct.email || '', 180).toLowerCase();
+    const uid = clampStr(acct.uid || '', 128);
+    const accountKey = clampStr(acct.accountKey || '', 128);
+    const key =
+      (email && emailToMergeKey.get(email)) ||
+      (uid && uidToMergeKey.get(uid)) ||
+      (accountKey && uidToMergeKey.get(accountKey)) ||
+      (email ? `email:${email}` : uid ? `uid:${uid}` : accountKey ? `acct:${accountKey}` : '');
+    if (!key) return;
+
+    const prev = mergedByKey.get(key);
+    if (!prev) {
+      mergedByKey.set(key, {
+        ...acct,
+        email,
+        uid: uid || undefined,
+        accountKey: accountKey || undefined,
+      });
+    } else {
+      const mergedTotal = Math.max(
+        clampNonNegInt(prev.totalPoints, 1000000),
+        clampNonNegInt(prev.total_points_v2, 1000000),
+        clampNonNegInt(acct.totalPoints, 1000000),
+        clampNonNegInt(acct.total_points_v2, 1000000)
+      );
+      const mergedQuizPts = Math.max(
+        clampNonNegInt(prev.quizPoints, 1000000),
+        clampNonNegInt(prev.quiz_points_v2, 1000000),
+        clampNonNegInt(acct.quizPoints, 1000000),
+        clampNonNegInt(acct.quiz_points_v2, 1000000)
+      );
+      const mergedActPts = Math.max(
+        clampNonNegInt(prev.activityPoints, 1000000),
+        clampNonNegInt(prev.activity_points_v2, 1000000),
+        clampNonNegInt(acct.activityPoints, 1000000),
+        clampNonNegInt(acct.activity_points_v2, 1000000)
+      );
+      const mergedQuizzes = Math.max(prev.quizzesCompleted || 0, acct.quizzesCompleted || 0);
+      const mergedCorrect = Math.max(prev.correctAnswers || 0, acct.correctAnswers || 0);
+      const mergedAnswered = Math.max(
+        prev.questionsAnswered || 0,
+        acct.questionsAnswered || 0,
+        mergedCorrect
+      );
+      const isMain = email === MAIN_ADMIN_EMAIL || prev.email === MAIN_ADMIN_EMAIL;
+      const safeName =
+        acct.name && acct.name !== 'Grade 9 Student' && acct.name.length >= (prev.name?.length || 0)
+          ? acct.name
+          : prev.name || acct.name || 'Grade 9 Student';
+
+      mergedByKey.set(key, {
+        ...prev,
+        uid: prev.uid || uid || undefined,
+        accountKey: prev.accountKey || accountKey || undefined,
+        numericId: acct.numericId || prev.numericId,
+        name: safeName,
+        email: email || prev.email,
+        role: isMain || prev.role === 'teacher' || acct.role === 'teacher' ? 'teacher' : 'student',
+        isAdmin: isMain || Boolean(prev.isAdmin || acct.isAdmin),
+        grade: prev.grade || acct.grade || 'Grade 9',
+        bio: prev.bio || acct.bio || '',
+        birthday: prev.birthday || acct.birthday || '',
+        avatarUrl: prev.avatarUrl || acct.avatarUrl || '',
+        isRestricted: !isMain && Boolean(prev.isRestricted || acct.isRestricted),
+        restrictionReason: prev.restrictionReason || acct.restrictionReason || '',
+        totalPoints: Math.max(mergedTotal, mergedQuizPts + mergedActPts),
+        quizPoints: mergedQuizPts,
+        activityPoints: mergedActPts,
+        quizzesCompleted: mergedQuizzes,
+        correctAnswers: mergedCorrect,
+        questionsAnswered: mergedAnswered,
+        avgScorePercent: Math.max(prev.avgScorePercent || 0, acct.avgScorePercent || 0),
+        bestScorePercent: Math.max(prev.bestScorePercent || 0, acct.bestScorePercent || 0),
+        fairScore: Math.max(prev.fairScore || 0, acct.fairScore || 0),
+        activityScore: Math.max(prev.activityScore || 0, acct.activityScore || 0),
+        state_version_v2: Math.max(prev.state_version_v2 || 1, acct.state_version_v2 || 1),
+        updated_at_ms: Math.max(prev.updated_at_ms || 0, acct.updated_at_ms || 0),
+        lastLoginAt: acct.lastLoginAt || prev.lastLoginAt || '',
+        lastActiveAt: acct.lastActiveAt || prev.lastActiveAt || '',
+        createdAtIso: prev.createdAtIso || acct.createdAtIso || new Date().toISOString(),
+      });
+    }
+
+    if (email) emailToMergeKey.set(email, key);
+    if (uid) uidToMergeKey.set(uid, key);
+    if (accountKey) uidToMergeKey.set(accountKey, key);
+  };
+
+  for (const [docId, uData] of existingUsersByUid.entries()) {
+    const mapped = mapUserDocToCloudRegisteredAccount(docId, uData);
+    if (mapped) upsertIntoPool(mapped);
+  }
+  for (const [, sData] of existingSchoolByEmail.entries()) {
+    const email = clampStr(sData.email, 180).toLowerCase();
+    if (!email) continue;
+    const isMain = email === MAIN_ADMIN_EMAIL;
+    upsertIntoPool({
+      accountKey: clampStr(sData.accountKey, 128),
+      uid: emailToUserUid.get(email),
+      name: clampStr(sData.name || 'Grade 9 Student', 120) || 'Grade 9 Student',
+      email,
+      role: isMain || sData.role === 'teacher' ? 'teacher' : 'student',
+      isAdmin: isMain || Boolean(sData.isAdmin),
+      grade: clampStr(sData.grade || 'Grade 9', 40),
+      bio: clampStr(sData.bio || '', 500),
+      birthday: clampStr(sData.birthday || '', 20),
+      avatarUrl: sanitizeAvatarForFirestore(sData.avatarUrl),
+      isRestricted: false,
+      restrictionReason: '',
+      totalPoints: 0,
+      quizPoints: 0,
+      activityPoints: 0,
+      quizzesCompleted: 0,
+      correctAnswers: 0,
+      questionsAnswered: 0,
+      avgScorePercent: 0,
+      bestScorePercent: 0,
+      fairScore: 0,
+      activityScore: 0,
+      state_version_v2: 1,
+      updated_at_ms: parseTimestampMs(sData.updatedAt) || Date.now(),
+      lastLoginAt: '',
+      lastActiveAt: toIsoFromTimestampOrString(sData.updatedAt),
+      createdAtIso: clampStr(sData.createdAtIso || '', 64) || new Date().toISOString(),
+    });
+  }
+  for (const acct of accounts) {
+    upsertIntoPool(acct);
+  }
+  for (const [lbUid, lbData] of existingLbByUid.entries()) {
+    const row = mapDocToCloudLeaderboardRow(lbUid, lbData);
+    upsertIntoPool({
+      uid: row.uid,
+      name: row.name,
+      email: '',
+      role: 'student',
+      isAdmin: false,
+      grade: row.grade,
+      bio: '',
+      birthday: '',
+      avatarUrl: row.avatarUrl,
+      isRestricted: false,
+      restrictionReason: '',
+      totalPoints: row.totalPoints,
+      quizPoints: row.quizPoints,
+      activityPoints: row.activityPoints,
+      quizzesCompleted: row.quizzesCompleted,
+      correctAnswers: row.correctAnswers,
+      questionsAnswered: row.questionsAnswered,
+      avgScorePercent: row.avgScorePercent,
+      bestScorePercent: row.bestScorePercent,
+      fairScore: row.fairScore,
+      activityScore: row.activityScore,
+      total_points_v2: row.total_points_v2,
+      quiz_points_v2: row.quiz_points_v2,
+      activity_points_v2: row.activity_points_v2,
+      quiz_attempt_count_v2: row.quiz_attempt_count_v2,
+      questions_answered_v2: row.questions_answered_v2,
+      correct_answers_v2: row.correct_answers_v2,
+      avg_score_percent_v2: row.avg_score_percent_v2,
+      best_score_percent_v2: row.best_score_percent_v2,
+      fair_score_v2: row.fair_score_v2,
+      activity_score_v2: row.activity_score_v2,
+      state_version_v2: row.state_version_v2,
+      updated_at_ms: row.updated_at_ms,
+      lastLoginAt: '',
+      lastActiveAt: row.lastActiveAt,
+      createdAtIso: row.lastActiveAt || new Date().toISOString(),
+    });
+  }
+  for (const [peerUid, peerData] of existingPeerByUid.entries()) {
+    upsertIntoPool({
+      uid: peerUid,
+      numericId: Number(peerData.numericId) || undefined,
+      name: clampStr(peerData.name || 'Grade 9 Student', 120) || 'Grade 9 Student',
+      email: '',
+      role: peerData.role === 'teacher' ? 'teacher' : 'student',
+      isAdmin: Boolean(peerData.isAdmin),
+      grade: clampStr(peerData.grade || 'Grade 9', 40),
+      bio: clampStr(peerData.bio || '', 500),
+      birthday: '',
+      avatarUrl: sanitizeAvatarForFirestore(peerData.avatarUrl),
+      isRestricted: Boolean(peerData.isRestricted),
+      restrictionReason: '',
+      totalPoints: 0,
+      quizPoints: 0,
+      activityPoints: 0,
+      quizzesCompleted: 0,
+      correctAnswers: 0,
+      questionsAnswered: 0,
+      avgScorePercent: 0,
+      bestScorePercent: 0,
+      fairScore: 0,
+      activityScore: 0,
+      lastLoginAt: '',
+      lastActiveAt: clampStr(peerData.lastActiveAtIso || '', 64) || toIsoFromTimestampOrString(peerData.updatedAt),
+      createdAtIso: toIsoFromTimestampOrString(peerData.updatedAt) || new Date().toISOString(),
+    });
   }
 
-  let updated = 0;
-  for (const acct of accounts) {
+  let usersCreated = 0;
+  let usersUpdated = 0;
+  let leaderboardSynced = 0;
+  let peersSynced = 0;
+
+  for (const acct of mergedByKey.values()) {
     const email = clampStr(acct.email || '', 180).toLowerCase();
     const isMain = email === MAIN_ADMIN_EMAIL;
-    let docId = clampStr(acct.uid || acct.accountKey || '', 128);
+    let docId = clampStr(
+      (email && emailToUserUid.get(email)) || acct.uid || acct.accountKey || '',
+      128
+    );
     if ((!docId || !VALID_ID_REGEX.test(docId)) && email) {
       docId = await sha256AccountKey(email);
     }
@@ -1511,92 +1882,205 @@ export async function backfillMissingLeaderboardEntriesAsAdmin(
     const safeGrade = clampStr(acct.grade || '', 40);
     const safeAvatar = sanitizeAvatarForFirestore(acct.avatarUrl);
     const safeBio = clampStr(acct.bio || '', 500);
+    const safeBirthday = clampStr(acct.birthday || '', 20);
     const resolvedLastActive = clampStr(
       acct.lastActiveAt || acct.lastLoginAt || acct.createdAtIso || new Date().toISOString(),
       64
     );
 
-    if (safeRole === 'student' && !safeAdmin) {
-      const existing = existingByUid.get(docId);
-      const existingPoints = clampNonNegInt(existing?.totalPoints, 1000000);
-      const existingQuizzes = clampNonNegInt(existing?.quizzesCompleted, 100000);
-      const existingAnswered = clampNonNegInt(existing?.questionsAnswered, 1000000);
-      const existingCorrect = clampNonNegInt(existing?.correctAnswers, 1000000);
-      const existingFair = clampPercent(existing?.fairScore);
-      const nextPoints = Math.max(existingPoints, clampNonNegInt(acct.totalPoints, 1000000));
-      const nextQuizPts = Math.max(
-        clampNonNegInt(existing?.quizPoints, 1000000),
-        clampNonNegInt(acct.quizPoints, 1000000)
-      );
-      const nextActPts = Math.max(
-        clampNonNegInt(existing?.activityPoints, 1000000),
-        clampNonNegInt(acct.activityPoints, 1000000)
-      );
-      const nextQuizzes = Math.max(existingQuizzes, clampNonNegInt(acct.quizzesCompleted, 100000));
-      const nextCorrect = Math.max(existingCorrect, clampNonNegInt(acct.correctAnswers, 1000000));
-      const nextAnswered = Math.max(
-        existingAnswered,
-        clampNonNegInt(acct.questionsAnswered, 1000000),
-        nextCorrect
-      );
-      const nextAvg =
-        nextQuizzes > existingQuizzes || nextAnswered > existingAnswered
-          ? clampPercent(acct.avgScorePercent)
-          : Math.max(clampPercent(existing?.avgScorePercent), clampPercent(acct.avgScorePercent));
-      const nextBest = Math.max(
-        clampPercent(existing?.bestScorePercent),
-        clampPercent(acct.bestScorePercent),
-        nextAvg
-      );
-      const computed = computeStudentFairMetrics({
-        correctAnswers: nextCorrect,
-        questionsAnswered: nextAnswered,
-        quizzesCompleted: nextQuizzes,
-        avgScorePercent: nextAvg,
-        bestScorePercent: nextBest,
-        activityPoints: nextActPts,
-      });
-      const nextFair = Math.max(existingFair, clampPercent(acct.fairScore), computed.fairScore);
-      const nextActScore = Math.max(
-        clampNonNegInt(existing?.activityScore, 10000000),
-        clampNonNegInt(acct.activityScore, 10000000),
-        computed.activityScore
-      );
+    const existingUser = existingUsersByUid.get(docId);
+    const existingLb = existingLbByUid.get(docId);
 
-      const needsCreate = !existing;
+    const existingPoints = Math.max(
+      clampNonNegInt(existingUser?.totalPoints, 1000000),
+      clampNonNegInt(existingUser?.total_points_v2, 1000000),
+      clampNonNegInt(existingLb?.totalPoints, 1000000),
+      clampNonNegInt(existingLb?.total_points_v2, 1000000)
+    );
+    const nextPoints = Math.max(existingPoints, clampNonNegInt(acct.totalPoints, 1000000));
+    const nextQuizPts = Math.max(
+      clampNonNegInt(existingUser?.quizPoints, 1000000),
+      clampNonNegInt(existingLb?.quizPoints, 1000000),
+      clampNonNegInt(acct.quizPoints, 1000000)
+    );
+    const nextActPts = Math.max(
+      clampNonNegInt(existingUser?.activityPoints, 1000000),
+      clampNonNegInt(existingLb?.activityPoints, 1000000),
+      clampNonNegInt(acct.activityPoints, 1000000)
+    );
+    const existingQuizzes = Math.max(
+      clampNonNegInt(existingUser?.quizzesCompleted, 100000),
+      clampNonNegInt(existingLb?.quizzesCompleted, 100000)
+    );
+    const nextQuizzes = Math.max(existingQuizzes, clampNonNegInt(acct.quizzesCompleted, 100000));
+    const existingCorrect = Math.max(
+      clampNonNegInt(existingUser?.correctAnswers, 1000000),
+      clampNonNegInt(existingLb?.correctAnswers, 1000000)
+    );
+    const nextCorrect = Math.max(existingCorrect, clampNonNegInt(acct.correctAnswers, 1000000));
+    const existingAnswered = Math.max(
+      clampNonNegInt(existingUser?.questionsAnswered, 1000000),
+      clampNonNegInt(existingLb?.questionsAnswered, 1000000)
+    );
+    const nextAnswered = Math.max(
+      existingAnswered,
+      clampNonNegInt(acct.questionsAnswered, 1000000),
+      nextCorrect
+    );
+    const nextAvg =
+      nextQuizzes > existingQuizzes || nextAnswered > existingAnswered
+        ? clampPercent(acct.avgScorePercent)
+        : Math.max(
+            clampPercent(existingUser?.avgScorePercent),
+            clampPercent(existingLb?.avgScorePercent),
+            clampPercent(acct.avgScorePercent)
+          );
+    const nextBest = Math.max(
+      clampPercent(existingUser?.bestScorePercent),
+      clampPercent(existingLb?.bestScorePercent),
+      clampPercent(acct.bestScorePercent),
+      nextAvg
+    );
+    const computed = computeStudentFairMetrics({
+      correctAnswers: nextCorrect,
+      questionsAnswered: nextAnswered,
+      quizzesCompleted: nextQuizzes,
+      avgScorePercent: nextAvg,
+      bestScorePercent: nextBest,
+      activityPoints: nextActPts,
+    });
+    const nextFair = Math.max(
+      clampPercent(existingUser?.fairScore),
+      clampPercent(existingLb?.fairScore),
+      clampPercent(acct.fairScore),
+      computed.fairScore
+    );
+    const nextActScore = Math.max(
+      clampNonNegInt(existingUser?.activityScore, 10000000),
+      clampNonNegInt(existingLb?.activityScore, 10000000),
+      clampNonNegInt(acct.activityScore, 10000000),
+      computed.activityScore
+    );
+    const totalResolved = Math.max(nextPoints, nextQuizPts + nextActPts);
+    const stateVersionV2 = Math.max(
+      clampNonNegInt(existingUser?.state_version_v2, 100000000),
+      clampNonNegInt(existingLb?.state_version_v2, 100000000),
+      clampNonNegInt(acct.state_version_v2, 100000000),
+      totalResolved + nextQuizzes + nextAnswered,
+      1
+    );
+    const updatedAtMs = Math.max(
+      Number(existingUser?.updated_at_ms || 0),
+      Number(existingLb?.updated_at_ms || 0),
+      Number(acct.updated_at_ms || 0),
+      parseTimestampMs(resolvedLastActive),
+      Date.now()
+    );
+
+    // 1. Backfill / reconcile /users/{docId} when email >= 3 chars is available
+    if (email.length >= 3) {
+      const userMissing = !existingUser;
+      const existingUserPts = Math.max(
+        clampNonNegInt(existingUser?.totalPoints, 1000000),
+        clampNonNegInt(existingUser?.total_points_v2, 1000000)
+      );
+      const userNeedsSync =
+        userMissing ||
+        totalResolved > existingUserPts ||
+        nextQuizzes > clampNonNegInt(existingUser?.quizzesCompleted, 100000) ||
+        nextAnswered > clampNonNegInt(existingUser?.questionsAnswered, 1000000) ||
+        existingUser?.state_version_v2 === undefined;
+
+      if (userNeedsSync) {
+        try {
+          const userRef = doc(db, 'users', docId);
+          const sharedFields = {
+            name: validName,
+            grade: safeGrade || clampStr(existingUser?.grade || '', 40),
+            bio: safeBio || clampStr(existingUser?.bio || '', 500),
+            birthday: safeBirthday || clampStr(existingUser?.birthday || '', 20),
+            avatarUrl: safeAvatar || sanitizeAvatarForFirestore(existingUser?.avatarUrl),
+            notificationsEnabled: existingUser?.notificationsEnabled !== false,
+            notifPromptStatus: sanitizeNotifStatus(existingUser?.notifPromptStatus),
+            totalPoints: totalResolved,
+            quizPoints: nextQuizPts,
+            activityPoints: nextActPts,
+            quizzesCompleted: nextQuizzes,
+            correctAnswers: nextCorrect,
+            questionsAnswered: nextAnswered,
+            avgScorePercent: computed.avgScorePercent,
+            bestScorePercent: computed.bestScorePercent,
+            fairScore: nextFair,
+            activityScore: nextActScore,
+            total_points_v2: totalResolved,
+            quiz_points_v2: nextQuizPts,
+            activity_points_v2: nextActPts,
+            quiz_attempt_count_v2: nextQuizzes,
+            questions_answered_v2: nextAnswered,
+            correct_answers_v2: nextCorrect,
+            avg_score_percent_v2: computed.avgScorePercent,
+            best_score_percent_v2: computed.bestScorePercent,
+            fair_score_v2: nextFair,
+            activity_score_v2: nextActScore,
+            state_version_v2: stateVersionV2,
+            updated_at_ms: updatedAtMs,
+            lastLoginAt: clampStr(acct.lastLoginAt || existingUser?.lastLoginAt || '', 64),
+            lastActiveAt: resolvedLastActive,
+            updatedAt: serverTimestamp(),
+          };
+          if (userMissing) {
+            await setDoc(userRef, {
+              uid: docId,
+              email,
+              role: safeRole,
+              isAdmin: safeAdmin,
+              isRestricted: safeRestricted,
+              restrictionReason: clampStr(acct.restrictionReason || '', 300),
+              createdAt: serverTimestamp(),
+              ...sharedFields,
+            });
+            usersCreated += 1;
+          } else {
+            await setDoc(userRef, sharedFields, { merge: true });
+            usersUpdated += 1;
+          }
+          clearCloudError('admin_users_backfill');
+        } catch (err) {
+          recordCloudError('admin_users_backfill', err);
+        }
+      }
+    }
+
+    // 2. Backfill / reconcile /leaderboard_entries/{docId} for students
+    if (safeRole === 'student' && !safeAdmin) {
+      const lbPoints = clampNonNegInt(existingLb?.totalPoints, 1000000);
+      const lbQuizzes = clampNonNegInt(existingLb?.quizzesCompleted, 100000);
+      const lbAnswered = clampNonNegInt(existingLb?.questionsAnswered, 1000000);
+      const lbCorrect = clampNonNegInt(existingLb?.correctAnswers, 1000000);
+      const lbFair = clampPercent(existingLb?.fairScore);
+
+      const needsCreate = !existingLb;
       const profileChanged =
-        Boolean(existing) &&
-        (String(existing?.name || '') !== validName ||
-          String(existing?.grade || '') !== safeGrade ||
-          (!existing?.avatarUrl && Boolean(safeAvatar)));
+        Boolean(existingLb) &&
+        (String(existingLb?.name || '') !== validName ||
+          String(existingLb?.grade || '') !== safeGrade ||
+          (!existingLb?.avatarUrl && Boolean(safeAvatar)));
       const needsSync =
         needsCreate ||
         profileChanged ||
-        nextPoints > existingPoints ||
-        nextQuizzes > existingQuizzes ||
-        nextAnswered > existingAnswered ||
-        nextCorrect > existingCorrect ||
-        nextFair > existingFair ||
-        (existing?.questionsAnswered === undefined && nextAnswered > 0);
+        totalResolved > lbPoints ||
+        nextQuizzes > lbQuizzes ||
+        nextAnswered > lbAnswered ||
+        nextCorrect > lbCorrect ||
+        nextFair > lbFair ||
+        existingLb?.state_version_v2 === undefined ||
+        (existingLb?.questionsAnswered === undefined && nextAnswered > 0);
 
       if (needsSync) {
-        const totalResolved = Math.max(nextPoints, nextQuizPts + nextActPts);
-        const stateVersionV2 = Math.max(
-          clampNonNegInt(existing?.state_version_v2, 100000000),
-          clampNonNegInt(acct.state_version_v2, 100000000),
-          totalResolved + nextQuizzes + nextAnswered,
-          1
-        );
-        const updatedAtMs = Math.max(
-          Number(existing?.updated_at_ms || 0),
-          Number(acct.updated_at_ms || 0),
-          parseTimestampMs(resolvedLastActive),
-          Date.now()
-        );
         const metrics = {
           name: validName,
-          grade: safeGrade,
-          avatarUrl: safeAvatar || sanitizeAvatarForFirestore(existing?.avatarUrl),
+          grade: safeGrade || clampStr(existingLb?.grade || '', 40),
+          avatarUrl: safeAvatar || sanitizeAvatarForFirestore(existingLb?.avatarUrl),
           totalPoints: totalResolved,
           quizPoints: nextQuizPts,
           activityPoints: nextActPts,
@@ -1635,14 +2119,14 @@ export async function backfillMissingLeaderboardEntriesAsAdmin(
             await setDoc(lbRef, metrics, { merge: true });
           }
           clearCloudError('admin_leaderboard_backfill');
-          updated += 1;
+          leaderboardSynced += 1;
         } catch (err) {
           recordCloudError('admin_leaderboard_backfill', err);
         }
       }
     }
 
-    // Also ensure EVERY account has a peer_presence doc so all classmates appear in Community & Peer lists
+    // 3. Ensure EVERY account has a /peer_presence/{docId} doc
     const existingPeer = existingPeerByUid.get(docId);
     const targetNumericId =
       acct.numericId && Number.isInteger(acct.numericId) && acct.numericId > 0
@@ -1695,12 +2179,28 @@ export async function backfillMissingLeaderboardEntriesAsAdmin(
           );
         }
         clearCloudError('admin_peer_backfill');
+        peersSynced += 1;
       } catch (err) {
         recordCloudError('admin_peer_backfill', err);
       }
     }
   }
-  return updated;
+
+  return {
+    totalMerged: mergedByKey.size,
+    usersCreated,
+    usersUpdated,
+    leaderboardSynced,
+    peersSynced,
+  };
+}
+
+export async function backfillMissingLeaderboardEntriesAsAdmin(
+  accounts: CloudRegisteredAccount[],
+  force = false
+): Promise<number> {
+  const summary = await reconcileAndBackfillAllAccountsAsAdmin(accounts, force);
+  return summary.usersCreated + summary.usersUpdated + summary.leaderboardSynced;
 }
 
 export async function fetchCloudRegisteredUsersAsAdminFromServer(): Promise<

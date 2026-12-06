@@ -53,6 +53,7 @@ import {
   getCachedLeaderboard,
   getQueuedPointEvents,
   getQueuedPointsSummary,
+  removeSyncedPointEvents,
   saveCachedLeaderboard,
 } from './competitionQueue';
 import {
@@ -70,6 +71,33 @@ const LS_USER_STATS_KEY = 'grade9hub_ds_user_stats_v2';
 const LS_ADMIN_SNAPSHOT_KEY = 'grade9hub_ds_admin_snapshot_v2';
 const LS_PENDING_MUTATIONS_KEY = 'grade9hub_ds_pending_mutations_v2';
 const LS_SYNC_META_KEY = 'grade9hub_ds_sync_meta_v2';
+
+function withTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
+  return new Promise<T>((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        resolve(fallback);
+      }
+    }, ms);
+    promise
+      .then((value) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(value);
+        }
+      })
+      .catch(() => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(fallback);
+        }
+      });
+  });
+}
 
 export interface StoredUserStatsRecord {
   userId: number;
@@ -1251,101 +1279,179 @@ export async function flushPendingMutationsWithBackoff(user: User): Promise<void
   if (inFlight) return inFlight;
 
   const runner = (async () => {
-    const mutations = await getPendingMutationsForUser(user.id);
-    const legacyQueued = await getQueuedPointEvents(user.id).catch(() => []);
-    if (mutations.length === 0 && legacyQueued.length === 0) {
-      await refreshPendingStatus(user.id);
-      return;
-    }
-
-    updateAndEmitStatus(user.id, { phase: 'syncing' });
-
-    // 1. Flush legacy competitionQueue point events to /api/competition/sync
-    if (legacyQueued.length > 0) {
-      const legacyRes = await flushCompetitionQueue(user.id).catch(() => null);
-      if (legacyRes?.snapshot) {
-        const local = await getLocalCompetitionSnapshot(user.id);
-        const merged = mergeCompetitionSnapshots(local?.snapshot || null, legacyRes.snapshot, user);
-        await writeLocalCompetitionSnapshot(user.id, merged);
-      }
-    }
-
-    // 2. Process pending v2 mutations (quiz attempts & Firestore canonical sync)
-    const nowMs = Date.now();
-    const completedIds: string[] = [];
-    let failedCount = 0;
-    let maxAttempt = 0;
-    let denied = false;
-    let lastError: string | null = null;
-
-    for (const m of mutations) {
-      if (m.nextRetryAtMs > nowMs && m.attemptCount > 0) continue;
-
-      let ok = false;
-      if (m.kind === 'quiz_outcome' && m.payload.quizAttempt) {
-        const res = await recordQuizAttemptToCloud(
-          m.payload.quizAttempt,
-          buildCloudPayloadFromCanonical(m.payload.canonical),
-          user
-        ).catch(() => ({ ok: false, permissionDenied: false }));
-        ok = res.ok;
-        if (res.permissionDenied) denied = true;
-      } else {
-        const res = await syncCurrentUserToFirestore(
-          user,
-          buildCloudPayloadFromCanonical(m.payload.canonical)
-        ).catch((err) => ({
-          ok: false,
-          permissionDenied: isPermissionDeniedError(err),
-          error: err instanceof Error ? err.message : String(err),
-        }));
-        ok = res.ok;
-        if (res.permissionDenied) denied = true;
-        if (res.error) lastError = res.error;
+    try {
+      const mutations = await getPendingMutationsForUser(user.id);
+      const legacyQueued = await getQueuedPointEvents(user.id).catch(() => []);
+      if (mutations.length === 0 && legacyQueued.length === 0) {
+        await refreshPendingStatus(user.id);
+        return;
       }
 
-      if (ok || !isTrustedCloudAuthUser(auth.currentUser)) {
-        // Also ensure backend /api/competition/leaderboard stays up-to-date when not cloud-signed-in
-        completedIds.push(m.mutationId);
-      } else {
+      updateAndEmitStatus(user.id, { phase: 'syncing' });
+
+      // 1. Flush legacy competitionQueue point events to /api/competition/sync
+      if (legacyQueued.length > 0) {
+        const legacyRes = await withTimeout(
+          flushCompetitionQueue(user.id).catch(() => null),
+          9000,
+          null
+        );
+        if (legacyRes?.snapshot) {
+          const local = await getLocalCompetitionSnapshot(user.id);
+          const merged = mergeCompetitionSnapshots(local?.snapshot || null, legacyRes.snapshot, user);
+          await writeLocalCompetitionSnapshot(user.id, merged);
+        }
+      }
+
+      await auth.authStateReady().catch(() => {});
+      const trustedCloudNow = isTrustedCloudAuthUser(auth.currentUser);
+
+      // 2. Process pending v2 mutations (quiz attempts & Firestore canonical sync)
+      const nowMs = Date.now();
+      const completedIds: string[] = [];
+      let failedCount = 0;
+      let maxAttempt = 0;
+      let denied = false;
+      let firestoreSyncedCanonical = false;
+      let lastError: string | null = null;
+
+      for (const m of mutations) {
+        if (m.nextRetryAtMs > nowMs && m.attemptCount > 0) continue;
+
+        let ok = false;
+        let resultError: string | undefined;
+        if (m.kind === 'quiz_outcome' && m.payload.quizAttempt) {
+          const res = await withTimeout(
+            recordQuizAttemptToCloud(
+              m.payload.quizAttempt,
+              buildCloudPayloadFromCanonical(m.payload.canonical),
+              user
+            ).catch((err) => ({
+              ok: false,
+              permissionDenied: isPermissionDeniedError(err),
+              error: err instanceof Error ? err.message : String(err),
+            })),
+            8000,
+            { ok: false, permissionDenied: false, error: 'Cloud quiz sync timed out' }
+          );
+          ok = res.ok;
+          if (res.permissionDenied) denied = true;
+          if ('error' in res && res.error) resultError = String(res.error);
+        } else {
+          const res = await withTimeout(
+            syncCurrentUserToFirestore(
+              user,
+              buildCloudPayloadFromCanonical(m.payload.canonical)
+            ).catch((err) => ({
+              ok: false,
+              permissionDenied: isPermissionDeniedError(err),
+              error: err instanceof Error ? err.message : String(err),
+            })),
+            8000,
+            { ok: false, permissionDenied: false, error: 'Cloud profile sync timed out' }
+          );
+          ok = res.ok;
+          if (res.permissionDenied) denied = true;
+          if (res.error) resultError = res.error;
+        }
+
+        if (ok) {
+          firestoreSyncedCanonical = true;
+        }
+        if (resultError) {
+          lastError = resultError;
+        }
+
+        if (ok || !trustedCloudNow) {
+          completedIds.push(m.mutationId);
+        } else {
+          failedCount += 1;
+          const nextAttempt = m.attemptCount + 1;
+          maxAttempt = Math.max(maxAttempt, nextAttempt);
+          await putPendingMutation({
+            ...m,
+            attemptCount: nextAttempt,
+            nextRetryAtMs: Date.now() + Math.min(60_000, 1_500 * Math.pow(2, nextAttempt)),
+            lastError: denied ? 'PERMISSION_DENIED' : lastError || 'Transient network sync error',
+          });
+        }
+      }
+
+      if (completedIds.length > 0) {
+        await deletePendingMutations(completedIds);
+      }
+
+      // 3. Reconcile any remaining legacyQueued items if canonical stats were already persisted to Firestore
+      // (prevents stuck "Syncing queued points..." banner when /api/competition/sync fails on static/iOS cookie blocks)
+      const remainingLegacy = await getQueuedPointEvents(user.id).catch(() => []);
+      if (remainingLegacy.length > 0 && trustedCloudNow) {
+        if (!firestoreSyncedCanonical) {
+          const localSnap = await getLocalCompetitionSnapshot(user.id);
+          if (localSnap?.canonical) {
+            const directSync = await withTimeout(
+              syncCurrentUserToFirestore(
+                user,
+                buildCloudPayloadFromCanonical(localSnap.canonical)
+              ).catch((err) => ({
+                ok: false,
+                permissionDenied: isPermissionDeniedError(err),
+                error: err instanceof Error ? err.message : String(err),
+              })),
+              8000,
+              { ok: false, permissionDenied: false, error: 'Direct canonical sync timed out' }
+            );
+            if (directSync.ok) {
+              firestoreSyncedCanonical = true;
+            } else {
+              if (directSync.permissionDenied) denied = true;
+              if (directSync.error) lastError = directSync.error;
+            }
+          }
+        }
+
+        if (firestoreSyncedCanonical) {
+          await removeSyncedPointEvents(
+            user.id,
+            remainingLegacy.map((ev) => ev.eventKey)
+          ).catch(() => {});
+        } else {
+          failedCount += 1;
+          maxAttempt = Math.max(maxAttempt, 1);
+        }
+      } else if (remainingLegacy.length > 0 && !trustedCloudNow) {
         failedCount += 1;
-        const nextAttempt = m.attemptCount + 1;
-        maxAttempt = Math.max(maxAttempt, nextAttempt);
-        await putPendingMutation({
-          ...m,
-          attemptCount: nextAttempt,
-          nextRetryAtMs: Date.now() + Math.min(60_000, 1_500 * Math.pow(2, nextAttempt)),
-          lastError: denied ? 'PERMISSION_DENIED' : lastError || 'Transient network sync error',
+        maxAttempt = Math.max(maxAttempt, 1);
+      }
+
+      await refreshPendingStatus(user.id);
+
+      if (denied) {
+        const prevScopes = defaultStatus(user.id).permissionDeniedScopes;
+        updateAndEmitStatus(user.id, {
+          phase: 'degraded',
+          permissionDeniedScopes: Array.from(new Set([...prevScopes, 'firestore_write'])),
+          lastError: 'Cloud sync restricted (PERMISSION_DENIED); data saved safely in local cache.',
+        });
+      } else if (failedCount > 0) {
+        updateAndEmitStatus(user.id, {
+          phase: 'degraded',
+          lastError: lastError || 'Queued updates will retry automatically.',
+        });
+        scheduleBackoffRetry(user, maxAttempt);
+      } else {
+        updateAndEmitStatus(user.id, {
+          phase: 'idle',
+          backoffAttempt: 0,
+          nextRetryAtMs: 0,
+          lastError: null,
+          lastServerSyncMs: Date.now(),
         });
       }
-    }
-
-    if (completedIds.length > 0) {
-      await deletePendingMutations(completedIds);
-    }
-
-    await refreshPendingStatus(user.id);
-
-    if (denied) {
-      const prevScopes = defaultStatus(user.id).permissionDeniedScopes;
+    } catch (err) {
+      await refreshPendingStatus(user.id).catch(() => {});
       updateAndEmitStatus(user.id, {
         phase: 'degraded',
-        permissionDeniedScopes: Array.from(new Set([...prevScopes, 'firestore_write'])),
-        lastError: 'Cloud sync restricted (PERMISSION_DENIED); data saved safely in local cache.',
-      });
-    } else if (failedCount > 0) {
-      updateAndEmitStatus(user.id, {
-        phase: 'degraded',
-        lastError: lastError || 'Queued updates will retry automatically.',
-      });
-      scheduleBackoffRetry(user, maxAttempt);
-    } else {
-      updateAndEmitStatus(user.id, {
-        phase: 'idle',
-        backoffAttempt: 0,
-        nextRetryAtMs: 0,
-        lastError: null,
-        lastServerSyncMs: Date.now(),
+        lastError: err instanceof Error ? err.message : 'Sync interrupted; cached safely offline.',
       });
     }
   })();
@@ -1844,144 +1950,183 @@ export async function syncUserStatsHybrid(
 
     updateAndEmitStatus(user.id, { phase: 'syncing' });
 
-    if (opts?.flushPending !== false) {
-      await flushPendingMutationsWithBackoff(user).catch(() => {});
-    }
-
-    await auth.authStateReady().catch(() => {});
-    const fbUser = auth.currentUser;
-    const hasTrustedCloud = Boolean(
-      fbUser &&
-        (fbUser.emailVerified ||
-          fbUser.providerData?.some((provider) => provider.providerId === 'facebook.com'))
-    );
-    const isPrivileged = hasTrustedCloud && (user.role === 'teacher' || Boolean(user.isAdmin));
-
-    const permissionDeniedScopes = new Set(defaultStatus(user.id).permissionDeniedScopes);
-    let hadTransientError = false;
-
-    const [
-      apiRes,
-      cloudLbRes,
-      cloudPeersRes,
-      cloudUsersRes,
-      cloudProfileRes,
-      viewerAcctKey,
-    ] = await Promise.all([
-      apiFetch<CompetitionLeaderboardResponse>('/api/competition/leaderboard')
-        .then((res) => ({ ok: true as const, data: res }))
-        .catch(() => {
-          hadTransientError = true;
-          return { ok: false as const, data: null };
-        }),
-      hasTrustedCloud
-        ? fetchFirestoreLeaderboardFromServer()
-        : Promise.resolve({
-            ok: false,
-            data: [],
-            fromServer: false,
-            permissionDenied: false,
-          }),
-      hasTrustedCloud
-        ? fetchAllPeerPresenceFromServer()
-        : Promise.resolve({
-            ok: false,
-            data: [],
-            fromServer: false,
-            permissionDenied: false,
-          }),
-      isPrivileged
-        ? fetchCloudRegisteredUsersAsAdminFromServer()
-        : Promise.resolve({
-            ok: false,
-            data: [],
-            fromServer: false,
-            permissionDenied: false,
-          }),
-      hasTrustedCloud && fbUser?.uid
-        ? fetchUserStatsFromServer(fbUser.uid)
-        : Promise.resolve({
-            ok: false,
-            data: { profile: null, attempts: [] },
-            fromServer: false,
-            permissionDenied: false,
-          }),
-      user.email ? sha256AccountKey(user.email).catch(() => '') : Promise.resolve(''),
-    ]);
-
-    if (cloudLbRes.permissionDenied) permissionDeniedScopes.add('leaderboard_entries');
-    if (cloudPeersRes.permissionDenied) permissionDeniedScopes.add('peer_presence');
-    if (cloudUsersRes.permissionDenied) permissionDeniedScopes.add('admin_users');
-    if (cloudProfileRes.permissionDenied) permissionDeniedScopes.add('users_profile');
-
-    const latestLocal = await getLocalCompetitionSnapshot(user.id);
-    const remoteApiSnap = apiRes.ok ? apiRes.data : null;
-
-    // Incorporate user's own cloud profile stats if higher than API / local
-    let mergedSnap = mergeCompetitionSnapshots(
-      latestLocal?.snapshot || null,
-      remoteApiSnap,
-      user,
-      {
-        cloudRows: cloudLbRes.data,
-        cloudPeers: cloudPeersRes.data,
-        cloudAdminUsers: cloudUsersRes.data,
-        viewerAcctKey,
-        viewerFbUid: fbUser?.uid || '',
+    try {
+      if (opts?.flushPending !== false) {
+        await withTimeout(
+          flushPendingMutationsWithBackoff(user).catch(() => {}),
+          10_000,
+          undefined
+        );
       }
-    );
 
-    if (cloudProfileRes.data.profile) {
-      const pCanon = extractCanonicalStats(cloudProfileRes.data.profile);
-      const curCanon = extractCanonicalStats(mergedSnap.myStats);
-      const resolvedCanon = resolveMonotonicStats(curCanon, pCanon);
-      mergedSnap = applyLocalCanonicalDeltaToSnapshot(
+      await auth.authStateReady().catch(() => {});
+      const fbUser = auth.currentUser;
+      const hasTrustedCloud = isTrustedCloudAuthUser(fbUser);
+      const isPrivileged =
+        Boolean(fbUser?.emailVerified) && (user.role === 'teacher' || Boolean(user.isAdmin));
+
+      const permissionDeniedScopes = new Set(defaultStatus(user.id).permissionDeniedScopes);
+      let hadTransientError = false;
+
+      const [
+        apiRes,
+        cloudLbRes,
+        cloudPeersRes,
+        cloudUsersRes,
+        cloudProfileRes,
+        viewerAcctKey,
+      ] = await Promise.all([
+        withTimeout(
+          apiFetch<CompetitionLeaderboardResponse>('/api/competition/leaderboard')
+            .then((res) => ({ ok: true as const, data: res }))
+            .catch(() => {
+              hadTransientError = true;
+              return { ok: false as const, data: null };
+            }),
+          8000,
+          (() => {
+            hadTransientError = true;
+            return { ok: false as const, data: null };
+          })()
+        ),
+        hasTrustedCloud
+          ? withTimeout(fetchFirestoreLeaderboardFromServer(), 8000, {
+              ok: false,
+              data: [],
+              fromServer: false,
+              permissionDenied: false,
+            })
+          : Promise.resolve({
+              ok: false,
+              data: [],
+              fromServer: false,
+              permissionDenied: false,
+            }),
+        hasTrustedCloud
+          ? withTimeout(fetchAllPeerPresenceFromServer(), 8000, {
+              ok: false,
+              data: [],
+              fromServer: false,
+              permissionDenied: false,
+            })
+          : Promise.resolve({
+              ok: false,
+              data: [],
+              fromServer: false,
+              permissionDenied: false,
+            }),
+        isPrivileged
+          ? withTimeout(fetchCloudRegisteredUsersAsAdminFromServer(), 8000, {
+              ok: false,
+              data: [],
+              fromServer: false,
+              permissionDenied: false,
+            })
+          : Promise.resolve({
+              ok: false,
+              data: [],
+              fromServer: false,
+              permissionDenied: false,
+            }),
+        hasTrustedCloud && fbUser?.uid
+          ? withTimeout(fetchUserStatsFromServer(fbUser.uid), 8000, {
+              ok: false,
+              data: { profile: null, attempts: [] },
+              fromServer: false,
+              permissionDenied: false,
+            })
+          : Promise.resolve({
+              ok: false,
+              data: { profile: null, attempts: [] },
+              fromServer: false,
+              permissionDenied: false,
+            }),
+        user.email ? sha256AccountKey(user.email).catch(() => '') : Promise.resolve(''),
+      ]);
+
+      if (cloudLbRes.permissionDenied) permissionDeniedScopes.add('leaderboard_entries');
+      if (cloudPeersRes.permissionDenied) permissionDeniedScopes.add('peer_presence');
+      if (cloudUsersRes.permissionDenied) permissionDeniedScopes.add('admin_users');
+      if (cloudProfileRes.permissionDenied) permissionDeniedScopes.add('users_profile');
+
+      const latestLocal = await getLocalCompetitionSnapshot(user.id);
+      const remoteApiSnap = apiRes.ok ? apiRes.data : null;
+
+      // Incorporate user's own cloud profile stats if higher than API / local
+      let mergedSnap = mergeCompetitionSnapshots(
+        latestLocal?.snapshot || null,
+        remoteApiSnap,
         user,
         {
-          userId: user.id,
-          snapshot: mergedSnap,
-          canonical: curCanon,
-          updatedAtMs: Date.now(),
-        },
-        resolvedCanon
+          cloudRows: cloudLbRes.data,
+          cloudPeers: cloudPeersRes.data,
+          cloudAdminUsers: cloudUsersRes.data,
+          viewerAcctKey,
+          viewerFbUid: fbUser?.uid || '',
+        }
       );
-    }
 
-    const stored = await writeLocalCompetitionSnapshot(user.id, mergedSnap);
-
-    // Consistency check: if local canonical is strictly higher than Firestore server profile, push async
-    if (hasTrustedCloud && cloudProfileRes.ok && cloudProfileRes.data.profile) {
-      const serverCanon = extractCanonicalStats(cloudProfileRes.data.profile);
-      if (
-        stored.canonical.total_points_v2 > serverCanon.total_points_v2 ||
-        stored.canonical.quiz_attempt_count_v2 > serverCanon.quiz_attempt_count_v2 ||
-        stored.canonical.questions_answered_v2 > serverCanon.questions_answered_v2
-      ) {
-        void syncCurrentUserToFirestore(
+      if (cloudProfileRes.data.profile) {
+        const pCanon = extractCanonicalStats(cloudProfileRes.data.profile);
+        const curCanon = extractCanonicalStats(mergedSnap.myStats);
+        const resolvedCanon = resolveMonotonicStats(curCanon, pCanon);
+        mergedSnap = applyLocalCanonicalDeltaToSnapshot(
           user,
-          buildCloudPayloadFromCanonical(stored.canonical)
-        ).catch(() => {});
+          {
+            userId: user.id,
+            snapshot: mergedSnap,
+            canonical: curCanon,
+            updatedAtMs: Date.now(),
+          },
+          resolvedCanon
+        );
       }
+
+      const stored = await writeLocalCompetitionSnapshot(user.id, mergedSnap);
+
+      // Consistency check: if cloud profile is missing OR local canonical is strictly higher than Firestore server profile, push async
+      if (hasTrustedCloud && cloudProfileRes.ok) {
+        const serverCanon = cloudProfileRes.data.profile
+          ? extractCanonicalStats(cloudProfileRes.data.profile)
+          : null;
+        if (
+          !serverCanon ||
+          stored.canonical.total_points_v2 > serverCanon.total_points_v2 ||
+          stored.canonical.quiz_attempt_count_v2 > serverCanon.quiz_attempt_count_v2 ||
+          stored.canonical.questions_answered_v2 > serverCanon.questions_answered_v2
+        ) {
+          void syncCurrentUserToFirestore(
+            user,
+            buildCloudPayloadFromCanonical(stored.canonical)
+          ).catch(() => {});
+        }
+      }
+
+      const deniedList = Array.from(permissionDeniedScopes);
+      const nextPhase: DataSyncStatePhase =
+        deniedList.length > 0 || hadTransientError ? 'degraded' : 'idle';
+
+      updateAndEmitStatus(user.id, {
+        phase: nextPhase,
+        lastServerSyncMs: Date.now(),
+        permissionDeniedScopes: deniedList,
+        lastError:
+          deniedList.length > 0
+            ? 'Some cloud permissions are restricted; local cache preserved.'
+            : hadTransientError
+            ? 'Showing cached data while reconnecting to server.'
+            : null,
+      });
+
+      await refreshPendingStatus(user.id);
+      return stored;
+    } catch (err) {
+      updateAndEmitStatus(user.id, {
+        phase: 'degraded',
+        lastError: err instanceof Error ? err.message : 'Sync interrupted; using cached stats.',
+      });
+      return localRec;
     }
-
-    const deniedList = Array.from(permissionDeniedScopes);
-    const nextPhase: DataSyncStatePhase =
-      deniedList.length > 0 || hadTransientError ? 'degraded' : 'idle';
-
-    updateAndEmitStatus(user.id, {
-      phase: nextPhase,
-      lastServerSyncMs: Date.now(),
-      permissionDeniedScopes: deniedList,
-      lastError:
-        deniedList.length > 0
-          ? 'Some cloud permissions are restricted; local cache preserved.'
-          : hadTransientError
-          ? 'Showing cached data while reconnecting to server.'
-          : null,
-    });
-
-    await refreshPendingStatus(user.id);
-    return stored;
   })();
 
   activeHybridSyncs.set(user.id, runner);
@@ -2241,13 +2386,44 @@ export async function syncAdminStatsHybrid(
     return localAdmin;
   }
 
-  const [dashRes, usersRes, cloudUsersRes, cloudPeersRes, cloudLbRes] = await Promise.all([
-    apiFetch<AdminDashboardSnapshot>('/api/admin/dashboard').catch(() => null),
-    apiFetch<AdminUserRecord[]>('/api/admin/users').catch(() => null),
-    fetchCloudRegisteredUsersAsAdminFromServer(),
-    fetchAllPeerPresenceFromServer(),
-    fetchFirestoreLeaderboardFromServer(),
+  const [dashRes, usersPayload, cloudUsersRes, cloudPeersRes, cloudLbRes] = await Promise.all([
+    withTimeout(
+      apiFetch<AdminDashboardSnapshot>('/api/admin/dashboard').catch(() => null),
+      8000,
+      null
+    ),
+    withTimeout(
+      apiFetch<{ users?: AdminUserRecord[] } | AdminUserRecord[]>('/api/admin/users').catch(
+        () => null
+      ),
+      8000,
+      null
+    ),
+    withTimeout(fetchCloudRegisteredUsersAsAdminFromServer(), 8000, {
+      ok: false,
+      data: [],
+      fromServer: false,
+      permissionDenied: false,
+    }),
+    withTimeout(fetchAllPeerPresenceFromServer(), 8000, {
+      ok: false,
+      data: [],
+      fromServer: false,
+      permissionDenied: false,
+    }),
+    withTimeout(fetchFirestoreLeaderboardFromServer(), 8000, {
+      ok: false,
+      data: [],
+      fromServer: false,
+      permissionDenied: false,
+    }),
   ]);
+
+  const extractedApiUsers: AdminUserRecord[] = Array.isArray(usersPayload)
+    ? usersPayload
+    : Array.isArray(usersPayload?.users)
+    ? usersPayload.users
+    : [];
 
   const baseDash = dashRes || localAdmin?.snapshot || initialSnapshot;
   const mergedStudents = mergeAdminStudents(
@@ -2301,35 +2477,60 @@ export async function syncAdminStatsHybrid(
     },
   };
 
-  // Merge full admin directory (teachers + students)
-  const dirByEmail = new Map<string, AdminUserRecord>();
-  for (const u of [...(localAdmin?.allUsers || []), ...(usersRes || [])]) {
-    const key = (u.email || String(u.id)).trim().toLowerCase();
-    dirByEmail.set(key, u);
-  }
-  for (const cu of cloudUsersRes.data) {
-    const key = cu.email.trim().toLowerCase();
-    const prev = dirByEmail.get(key);
+  // Merge full admin directory (teachers + students across local cache, API, Firestore users, leaderboard & presence)
+  const dirByKey = new Map<string, AdminUserRecord>();
+  const emailToDirKey = new Map<string, string>();
+  const uidToDirKey = new Map<string, string>();
+  const idToDirKey = new Map<number, string>();
+
+  const upsertDirUser = (
+    incoming: Partial<AdminUserRecord> & { name?: string },
+    sourceHint: AdminUserRecord['source'] = 'local'
+  ) => {
+    const cleanEmail = (incoming.email || '').trim().toLowerCase();
+    const uid = (incoming.cloudUid || incoming.accountKey || '').trim();
+    const numericId =
+      Number(incoming.id) ||
+      (uid ? stableNumericId(uid) : cleanEmail ? stableNumericId(cleanEmail) : stableNumericId(incoming.name || 'student'));
+
+    const key =
+      (cleanEmail && emailToDirKey.get(cleanEmail)) ||
+      (uid && uidToDirKey.get(uid)) ||
+      idToDirKey.get(numericId) ||
+      (cleanEmail ? `email:${cleanEmail}` : uid ? `uid:${uid}` : `id:${numericId}`);
+
+    const prev = dirByKey.get(key);
     const canon = resolveMonotonicStats(
       extractCanonicalStats(prev),
-      extractCanonicalStats(cu)
+      extractCanonicalStats(incoming)
     );
-    dirByEmail.set(key, {
-      id: prev?.id || (cu.uid ? stableNumericId(cu.uid) : stableNumericId(cu.email)),
-      name: cu.name || prev?.name || 'Grade 9 Student',
-      email: key,
-      role: cu.role,
-      isAdmin: cu.isAdmin,
-      grade: cu.grade || prev?.grade || 'Grade 9',
-      bio: cu.bio || prev?.bio || '',
-      birthday: cu.birthday || prev?.birthday || '',
-      avatar_url: cu.avatarUrl || prev?.avatar_url || '',
-      online: Boolean(prev?.online),
-      currentSection: prev?.currentSection || '',
-      isRestricted: cu.isRestricted,
-      restrictionReason: cu.restrictionReason || prev?.restrictionReason || '',
-      lastLoginAt: cu.lastLoginAt || prev?.lastLoginAt || '',
-      lastActiveAt: cu.lastActiveAt || prev?.lastActiveAt || '',
+    const resolvedEmail = cleanEmail || prev?.email || '';
+    const resolvedName = (incoming.name || prev?.name || 'Grade 9 Student').trim() || 'Grade 9 Student';
+
+    const mergedRecord: AdminUserRecord = {
+      id: prev?.id || numericId,
+      name: resolvedName.length >= (prev?.name?.length || 0) ? resolvedName : prev!.name,
+      email: resolvedEmail,
+      role: incoming.role || prev?.role || (resolvedEmail === MAIN_ADMIN_EMAIL ? 'teacher' : 'student'),
+      isAdmin: Boolean(incoming.isAdmin ?? prev?.isAdmin ?? resolvedEmail === MAIN_ADMIN_EMAIL),
+      grade: incoming.grade || prev?.grade || 'Grade 9',
+      bio: incoming.bio || prev?.bio || '',
+      birthday: incoming.birthday || prev?.birthday || '',
+      avatar_url: incoming.avatar_url || prev?.avatar_url || '',
+      online: Boolean(incoming.online ?? prev?.online),
+      currentSection: incoming.currentSection || prev?.currentSection || '',
+      isRestricted: Boolean(incoming.isRestricted ?? prev?.isRestricted ?? false),
+      restrictionReason: incoming.restrictionReason ?? prev?.restrictionReason ?? '',
+      lastLoginAt:
+        [incoming.lastLoginAt, prev?.lastLoginAt]
+          .filter((v): v is string => Boolean(v && v.trim()))
+          .sort()
+          .pop() || '',
+      lastActiveAt:
+        [incoming.lastActiveAt, prev?.lastActiveAt]
+          .filter((v): v is string => Boolean(v && v.trim()))
+          .sort()
+          .pop() || '',
       quizzesCompleted: canon.quiz_attempt_count_v2,
       questionsAnswered: canon.questions_answered_v2,
       correctAnswers: canon.correct_answers_v2,
@@ -2341,14 +2542,136 @@ export async function syncAdminStatsHybrid(
       fairScore: canon.fair_score_v2,
       activityScore: canon.activity_score_v2,
       ...canon,
-      source: 'cloud',
-      created_at: cu.createdAtIso || prev?.created_at || new Date().toISOString(),
-    });
+      cloudUid: incoming.cloudUid || prev?.cloudUid,
+      accountKey: incoming.accountKey || prev?.accountKey,
+      source: sourceHint === 'cloud' || prev?.source === 'cloud' ? 'cloud' : incoming.source || prev?.source || sourceHint,
+      created_at: incoming.created_at || prev?.created_at || new Date().toISOString(),
+    };
+
+    dirByKey.set(key, mergedRecord);
+    if (resolvedEmail) emailToDirKey.set(resolvedEmail, key);
+    if (uid) uidToDirKey.set(uid, key);
+    idToDirKey.set(mergedRecord.id, key);
+  };
+
+  for (const u of [...(localAdmin?.allUsers || []), ...extractedApiUsers]) {
+    upsertDirUser(u, u.source || 'local');
+  }
+  for (const cu of cloudUsersRes.data) {
+    upsertDirUser(
+      {
+        id: cu.uid ? stableNumericId(cu.uid) : stableNumericId(cu.email),
+        cloudUid: cu.uid,
+        accountKey: cu.accountKey,
+        name: cu.name,
+        email: cu.email,
+        role: cu.role,
+        isAdmin: cu.isAdmin,
+        grade: cu.grade || 'Grade 9',
+        bio: cu.bio,
+        birthday: cu.birthday,
+        avatar_url: cu.avatarUrl,
+        isRestricted: cu.isRestricted,
+        restrictionReason: cu.restrictionReason,
+        lastLoginAt: cu.lastLoginAt,
+        lastActiveAt: cu.lastActiveAt,
+        totalPoints: cu.totalPoints,
+        quizPoints: cu.quizPoints,
+        activityPoints: cu.activityPoints,
+        quizzesCompleted: cu.quizzesCompleted,
+        correctAnswers: cu.correctAnswers,
+        questionsAnswered: cu.questionsAnswered,
+        avgScorePercent: cu.avgScorePercent,
+        bestScorePercent: cu.bestScorePercent,
+        fairScore: cu.fairScore,
+        activityScore: cu.activityScore,
+        state_version_v2: cu.state_version_v2,
+        updated_at_ms: cu.updated_at_ms,
+        created_at: cu.createdAtIso,
+      },
+      'cloud'
+    );
+  }
+  for (const st of mergedStudents) {
+    upsertDirUser(
+      {
+        id: st.id,
+        name: st.name,
+        email: st.email,
+        role: 'student',
+        isAdmin: false,
+        grade: st.grade || 'Grade 9',
+        avatar_url: st.avatar_url,
+        online: st.online,
+        currentSection: st.currentSection,
+        isRestricted: st.isRestricted,
+        restrictionReason: st.restrictionReason,
+        lastLoginAt: st.lastLoginAt,
+        lastActiveAt: st.lastActiveAt,
+        totalPoints: st.totalPoints,
+        quizPoints: st.quizPoints,
+        activityPoints: st.activityPoints,
+        quizzesCompleted: st.quizzesCompleted,
+        correctAnswers: st.correctAnswers,
+        questionsAnswered: st.questionsAnswered,
+        avgScorePercent: st.avgScorePercent,
+        bestScorePercent: st.bestScorePercent,
+        fairScore: st.fairScore,
+        activityScore: st.activityScore,
+        state_version_v2: st.state_version_v2,
+        updated_at_ms: st.updated_at_ms,
+      },
+      'cloud'
+    );
+  }
+  for (const cp of cloudPeersRes.data) {
+    upsertDirUser(
+      {
+        id: cp.numericId || stableNumericId(cp.uid),
+        cloudUid: cp.uid,
+        name: cp.name,
+        role: cp.role,
+        isAdmin: cp.isAdmin,
+        grade: cp.grade || 'Grade 9',
+        avatar_url: cp.avatarUrl,
+        online: cp.online,
+        currentSection: cp.currentSection,
+        lastActiveAt: cp.lastActiveAtIso,
+      },
+      'cloud'
+    );
+  }
+  for (const lb of cloudLbRes.data) {
+    upsertDirUser(
+      {
+        id: stableNumericId(lb.uid),
+        cloudUid: lb.uid,
+        name: lb.name,
+        role: 'student',
+        isAdmin: false,
+        grade: lb.grade || 'Grade 9',
+        avatar_url: lb.avatarUrl,
+        lastActiveAt: lb.lastActiveAt,
+        totalPoints: lb.totalPoints,
+        quizPoints: lb.quizPoints,
+        activityPoints: lb.activityPoints,
+        quizzesCompleted: lb.quizzesCompleted,
+        correctAnswers: lb.correctAnswers,
+        questionsAnswered: lb.questionsAnswered,
+        avgScorePercent: lb.avgScorePercent,
+        bestScorePercent: lb.bestScorePercent,
+        fairScore: lb.fairScore,
+        activityScore: lb.activityScore,
+        state_version_v2: lb.state_version_v2,
+        updated_at_ms: lb.updated_at_ms,
+      },
+      'cloud'
+    );
   }
 
   return writeLocalAdminSnapshot(
     nextSnapshot,
-    Array.from(dirByEmail.values()).sort(
+    Array.from(dirByKey.values()).sort(
       (a, b) =>
         Number(Boolean(b.isAdmin)) - Number(Boolean(a.isAdmin)) ||
         a.name.localeCompare(b.name)
@@ -2454,19 +2777,21 @@ export async function runConsistencyCheckNow(
   const beforeQuizzes = localBefore?.canonical.quiz_attempt_count_v2 ?? 0;
 
   // Flush any pending offline mutations first
-  await flushPendingMutationsWithBackoff(user).catch(() => {});
+  await withTimeout(flushPendingMutationsWithBackoff(user).catch(() => {}), 9000, undefined);
 
   // Check server state directly (bypassing SDK cache)
   await auth.authStateReady().catch(() => {});
   const fbUser = auth.currentUser;
-  const serverProfileRes =
+  const [serverProfileRes, apiLb] = await Promise.all([
     fbUser?.uid && isTrustedCloudAuthUser(fbUser)
-      ? await fetchUserStatsFromServer(fbUser.uid)
-      : null;
-
-  const apiLb = await apiFetch<CompetitionLeaderboardResponse>('/api/competition/leaderboard').catch(
-    () => null
-  );
+      ? withTimeout(fetchUserStatsFromServer(fbUser.uid), 8000, null)
+      : Promise.resolve(null),
+    withTimeout(
+      apiFetch<CompetitionLeaderboardResponse>('/api/competition/leaderboard').catch(() => null),
+      8000,
+      null
+    ),
+  ]);
 
   let mismatchDetected = false;
   if (serverProfileRes?.ok && serverProfileRes.data.profile) {

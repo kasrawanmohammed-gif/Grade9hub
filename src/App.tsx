@@ -109,7 +109,6 @@ import {
   saveLocalHeroSlides,
 } from './lib/heroSlidesStore';
 import {
-  backfillMissingLeaderboardEntriesAsAdmin,
   CloudRegisteredAccount,
   fetchCloudHeroBanners,
   fetchCloudRegisteredUsersAsAdmin,
@@ -118,6 +117,7 @@ import {
   pullAllSchoolAccountsAsAdmin,
   pullCloudUserProfile,
   pushSchoolAccountsAsAdmin,
+  reconcileAndBackfillAllAccountsAsAdmin,
   SchoolAccountMirrorRow,
   signOutFirebaseCloud,
   syncCurrentUserToFirestore,
@@ -602,10 +602,12 @@ export default function App() {
         }
       }
 
-      const backfilledCount = await backfillMissingLeaderboardEntriesAsAdmin(
+      const summary = await reconcileAndBackfillAllAccountsAsAdmin(
         Array.from(mergedByEmail.values()),
         true
       );
+      const backfilledCount =
+        summary.usersCreated + summary.usersUpdated + summary.leaderboardSynced + summary.peersSynced;
 
       if ((syncRes.restoredCount || 0) > 0 || backfilledCount > 0) {
         void fetchAdminDashboard();
@@ -633,7 +635,10 @@ export default function App() {
   const vaultDirtyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const resumeFirebaseSignedInUser = useCallback(async (fbUser: FirebaseUser): Promise<User | null> => {
-    if (!fbUser || !fbUser.emailVerified || explicitSignOutRef.current) {
+    if (!isTrustedCloudAuthUser(fbUser) || explicitSignOutRef.current) {
+      return null;
+    }
+    if ((fbUser.email || '').trim().toLowerCase() === MAIN_ADMIN_EMAIL && !fbUser.emailVerified) {
       return null;
     }
     if (firebaseResumeInFlightRef.current) {
@@ -683,7 +688,7 @@ export default function App() {
 
     const unsubscribeAuth = onAuthStateChanged(auth, (fbUser) => {
       if (cancelled || explicitSignOutRef.current) return;
-      if (fbUser && fbUser.emailVerified && !userRef.current) {
+      if (isTrustedCloudAuthUser(fbUser) && !userRef.current) {
         void resumeFirebaseSignedInUser(fbUser).then((restoredUser) => {
           if (!cancelled && restoredUser && !explicitSignOutRef.current) {
             setUser(restoredUser);
@@ -793,7 +798,7 @@ export default function App() {
           // ignore authStateReady error
         }
         const currentFbUser = auth.currentUser;
-        if (currentFbUser && currentFbUser.emailVerified && !cancelled) {
+        if (isTrustedCloudAuthUser(currentFbUser) && !cancelled) {
           const restoredFbUser = await resumeFirebaseSignedInUser(currentFbUser);
           if (!cancelled && restoredFbUser) {
             setUser(restoredFbUser);
@@ -898,10 +903,12 @@ export default function App() {
     if (!user) return;
     const unsub = onAuthStateChanged(auth, (fbUser) => {
       if (
-        !fbUser ||
-        !fbUser.emailVerified ||
+        !isTrustedCloudAuthUser(fbUser) ||
         (fbUser.email || '').trim().toLowerCase() !== user.email.trim().toLowerCase()
       ) {
+        return;
+      }
+      if ((user.role === 'teacher' || user.isAdmin) && !fbUser.emailVerified) {
         return;
       }
       void (async () => {
@@ -925,7 +932,7 @@ export default function App() {
       })();
     });
     return () => unsub();
-  }, [user?.id, user?.email, user?.role, user?.isAdmin, isPrivileged, leaderboardVersion, syncCloudSchoolMirrorNow]);
+  }, [user?.id, user?.email, user?.role, user?.isAdmin, isPrivileged, syncCloudSchoolMirrorNow]);
 
   // Real-time WebSocket for student presence & live Admin Dashboard rankings
   useEffect(() => {
