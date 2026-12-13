@@ -42,6 +42,11 @@ import { UserAvatar } from './UserAvatar';
 import { HeroImageSlider } from './HeroImageSlider';
 import { HeroBannerManagerModal } from './HeroBannerManagerModal';
 import { formatUtcDate } from '../utils/dateFormat';
+import {
+  PdfViewerShellFallback,
+  PreviewErrorBoundary,
+  PreviewLoadingOverlay,
+} from './PreviewModalShell';
 
 const TextbookPdfViewerModal = lazy(() =>
   import('./TextbookPdfViewerModal').then((m) => ({ default: m.TextbookPdfViewerModal }))
@@ -833,16 +838,46 @@ export const HomeView: React.FC<HomeViewProps> = ({
       )}
 
       {showTextbookPreview && (
-        <Suspense fallback={null}>
-          <TextbookPdfViewerModal
-            url={OFFICIAL_BOOK_PDF_URL}
-            title={t.textbooks.officialBookTitle}
-            fileName={OFFICIAL_BOOK_FILENAME}
-            initialPage={1}
-            isOfficialBook={true}
-            onClose={() => setShowTextbookPreview(false)}
-          />
-        </Suspense>
+        <PreviewErrorBoundary
+          resetKey={OFFICIAL_BOOK_PDF_URL}
+          fallback={
+            <PdfViewerShellFallback
+              url={OFFICIAL_BOOK_PDF_URL}
+              downloadHref={getAttachmentDownloadHref(
+                OFFICIAL_BOOK_PDF_URL,
+                OFFICIAL_BOOK_FILENAME
+              )}
+              title={t.textbooks.officialBookTitle}
+              fileName={OFFICIAL_BOOK_FILENAME}
+              closeLabel={t.textbooks.closeReaderBtn}
+              openLabel={t.textbooks.openNewTabBtn}
+              downloadLabel={t.textbooks.downloadBtn}
+              dir={dir}
+              onClose={() => setShowTextbookPreview(false)}
+            />
+          }
+        >
+          <Suspense
+            fallback={
+              <PreviewLoadingOverlay
+                title={t.textbooks.officialBookTitle}
+                loadingText={t.textbooks.loadingPageMsg}
+                closeLabel={t.textbooks.closeReaderBtn}
+                dir={dir}
+                onClose={() => setShowTextbookPreview(false)}
+              />
+            }
+          >
+            <TextbookPdfViewerModal
+              url={OFFICIAL_BOOK_PDF_URL}
+              title={t.textbooks.officialBookTitle}
+              fileName={OFFICIAL_BOOK_FILENAME}
+              initialPage={1}
+              isOfficialBook={true}
+              onClose={() => setShowTextbookPreview(false)}
+            />
+          </Suspense>
+        </PreviewErrorBoundary>
       )}
     </div>
   );

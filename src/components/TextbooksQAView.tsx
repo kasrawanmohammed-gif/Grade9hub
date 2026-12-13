@@ -46,6 +46,11 @@ import {
   User,
 } from '../types';
 import { ScientificText } from './ScientificText';
+import {
+  PdfViewerShellFallback,
+  PreviewErrorBoundary,
+  PreviewLoadingOverlay,
+} from './PreviewModalShell';
 
 const TextbookPdfViewerModal = lazy(() =>
   import('./TextbookPdfViewerModal').then((m) => ({ default: m.TextbookPdfViewerModal }))
@@ -1524,16 +1529,46 @@ export const TextbooksQAView: React.FC<TextbooksQAViewProps> = ({
       )}
 
       {readerConfig && (
-        <Suspense fallback={null}>
-          <TextbookPdfViewerModal
-            url={readerConfig.url}
-            title={readerConfig.title}
-            fileName={readerConfig.fileName}
-            initialPage={readerConfig.initialPage}
-            isOfficialBook={readerConfig.isOfficialBook}
-            onClose={() => setReaderConfig(null)}
-          />
-        </Suspense>
+        <PreviewErrorBoundary
+          resetKey={readerConfig.url}
+          fallback={
+            <PdfViewerShellFallback
+              url={readerConfig.url}
+              downloadHref={getAttachmentDownloadHref(
+                readerConfig.url,
+                readerConfig.fileName || 'Science_9_Book.pdf'
+              )}
+              title={readerConfig.title}
+              fileName={readerConfig.fileName || 'Science_9_Book.pdf'}
+              closeLabel={t.textbooks.closeReaderBtn}
+              openLabel={t.textbooks.openNewTabBtn}
+              downloadLabel={t.textbooks.downloadBtn}
+              dir={dir}
+              onClose={() => setReaderConfig(null)}
+            />
+          }
+        >
+          <Suspense
+            fallback={
+              <PreviewLoadingOverlay
+                title={readerConfig.title}
+                loadingText={t.textbooks.loadingPageMsg}
+                closeLabel={t.textbooks.closeReaderBtn}
+                dir={dir}
+                onClose={() => setReaderConfig(null)}
+              />
+            }
+          >
+            <TextbookPdfViewerModal
+              url={readerConfig.url}
+              title={readerConfig.title}
+              fileName={readerConfig.fileName}
+              initialPage={readerConfig.initialPage}
+              isOfficialBook={readerConfig.isOfficialBook}
+              onClose={() => setReaderConfig(null)}
+            />
+          </Suspense>
+        </PreviewErrorBoundary>
       )}
     </div>
   );

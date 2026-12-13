@@ -40,11 +40,17 @@ import {
 import {
   OFFICIAL_BOOK_FILENAME,
   OFFICIAL_BOOK_PDF_URL,
+  getAttachmentDownloadHref,
   getOfficialBookChapterMeta,
   getOfficialBookChapterPage,
   getOfficialBookChapterTitle,
 } from '../lib/textbookCatalog';
 import { ScientificText } from './ScientificText';
+import {
+  PdfViewerShellFallback,
+  PreviewErrorBoundary,
+  PreviewLoadingOverlay,
+} from './PreviewModalShell';
 
 const TextbookPdfViewerModal = lazy(() =>
   import('./TextbookPdfViewerModal').then((m) => ({ default: m.TextbookPdfViewerModal }))
@@ -994,16 +1000,46 @@ export const MultipleChoiceView: React.FC<MultipleChoiceViewProps> = ({
         </div>
 
         {readerConfig && (
-          <Suspense fallback={null}>
-            <TextbookPdfViewerModal
-              url={OFFICIAL_BOOK_PDF_URL}
-              title={readerConfig.title}
-              fileName={OFFICIAL_BOOK_FILENAME}
-              initialPage={readerConfig.initialPage}
-              isOfficialBook={true}
-              onClose={() => setReaderConfig(null)}
-            />
-          </Suspense>
+          <PreviewErrorBoundary
+            resetKey={`${OFFICIAL_BOOK_PDF_URL}-${readerConfig.initialPage}`}
+            fallback={
+              <PdfViewerShellFallback
+                url={OFFICIAL_BOOK_PDF_URL}
+                downloadHref={getAttachmentDownloadHref(
+                  OFFICIAL_BOOK_PDF_URL,
+                  OFFICIAL_BOOK_FILENAME
+                )}
+                title={readerConfig.title}
+                fileName={OFFICIAL_BOOK_FILENAME}
+                closeLabel={t.textbooks.closeReaderBtn}
+                openLabel={t.textbooks.openNewTabBtn}
+                downloadLabel={t.textbooks.downloadBtn}
+                dir={dir}
+                onClose={() => setReaderConfig(null)}
+              />
+            }
+          >
+            <Suspense
+              fallback={
+                <PreviewLoadingOverlay
+                  title={readerConfig.title}
+                  loadingText={t.textbooks.loadingPageMsg}
+                  closeLabel={t.textbooks.closeReaderBtn}
+                  dir={dir}
+                  onClose={() => setReaderConfig(null)}
+                />
+              }
+            >
+              <TextbookPdfViewerModal
+                url={OFFICIAL_BOOK_PDF_URL}
+                title={readerConfig.title}
+                fileName={OFFICIAL_BOOK_FILENAME}
+                initialPage={readerConfig.initialPage}
+                isOfficialBook={true}
+                onClose={() => setReaderConfig(null)}
+              />
+            </Suspense>
+          </PreviewErrorBoundary>
         )}
       </div>
     );
@@ -1604,16 +1640,46 @@ export const MultipleChoiceView: React.FC<MultipleChoiceViewProps> = ({
         </div>
       )}
       {readerConfig && (
-        <Suspense fallback={null}>
-          <TextbookPdfViewerModal
-            url={OFFICIAL_BOOK_PDF_URL}
-            title={readerConfig.title}
-            fileName={OFFICIAL_BOOK_FILENAME}
-            initialPage={readerConfig.initialPage}
-            isOfficialBook={true}
-            onClose={() => setReaderConfig(null)}
-          />
-        </Suspense>
+        <PreviewErrorBoundary
+          resetKey={`${OFFICIAL_BOOK_PDF_URL}-${readerConfig.initialPage}`}
+          fallback={
+            <PdfViewerShellFallback
+              url={OFFICIAL_BOOK_PDF_URL}
+              downloadHref={getAttachmentDownloadHref(
+                OFFICIAL_BOOK_PDF_URL,
+                OFFICIAL_BOOK_FILENAME
+              )}
+              title={readerConfig.title}
+              fileName={OFFICIAL_BOOK_FILENAME}
+              closeLabel={t.textbooks.closeReaderBtn}
+              openLabel={t.textbooks.openNewTabBtn}
+              downloadLabel={t.textbooks.downloadBtn}
+              dir={dir}
+              onClose={() => setReaderConfig(null)}
+            />
+          }
+        >
+          <Suspense
+            fallback={
+              <PreviewLoadingOverlay
+                title={readerConfig.title}
+                loadingText={t.textbooks.loadingPageMsg}
+                closeLabel={t.textbooks.closeReaderBtn}
+                dir={dir}
+                onClose={() => setReaderConfig(null)}
+              />
+            }
+          >
+            <TextbookPdfViewerModal
+              url={OFFICIAL_BOOK_PDF_URL}
+              title={readerConfig.title}
+              fileName={OFFICIAL_BOOK_FILENAME}
+              initialPage={readerConfig.initialPage}
+              isOfficialBook={true}
+              onClose={() => setReaderConfig(null)}
+            />
+          </Suspense>
+        </PreviewErrorBoundary>
       )}
     </div>
   );

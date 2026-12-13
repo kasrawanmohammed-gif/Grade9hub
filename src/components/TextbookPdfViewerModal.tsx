@@ -14,12 +14,14 @@ import {
 import * as pdfjsLib from '../vendor/pdfjs/pdf.min.mjs';
 import pdfWorkerSrc from '../vendor/pdfjs/pdf.worker.min.mjs?url';
 import { useLanguage } from '../contexts/LanguageContext';
+import { useModalScrollLock } from '../lib/modalScrollLock';
 import {
   OFFICIAL_BOOK_CHAPTER_BOOKMARKS,
   OFFICIAL_BOOK_TOTAL_PAGES,
   getAttachmentDownloadHref,
   getOfficialBookChapterTitle,
 } from '../lib/textbookCatalog';
+import { PreviewPortal } from './PreviewModalShell';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerSrc;
 
@@ -121,14 +123,8 @@ export const TextbookPdfViewerModal: React.FC<TextbookPdfViewerModalProps> = ({
     [fileName, url]
   );
 
-  // Prevent background page scrolling while the reader overlay is open
-  useEffect(() => {
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
-    return () => {
-      document.body.style.overflow = prevOverflow;
-    };
-  }, []);
+  // Lock background page scrolling (including mobile touch scroll) while reader is open
+  useModalScrollLock(true);
 
   // Revoke any temporary Blob URL created for iframe fallback on data: URLs
   useEffect(() => {
@@ -441,61 +437,64 @@ export const TextbookPdfViewerModal: React.FC<TextbookPdfViewerModalProps> = ({
   const resolvedIframeSrc = iframeObjectUrl || url;
 
   return (
-    <div
-      className="fixed inset-0 z-50 h-dvh max-h-dvh overflow-hidden flex flex-col bg-[#1C1917]/95 backdrop-blur-sm"
-      role="dialog"
-      aria-modal="true"
-      aria-label={title}
-    >
-      {/* Compact Top Reader Toolbar */}
-      <header className="flex items-center justify-between gap-2 border-b border-white/10 bg-[#1C1917] px-3 py-2 sm:px-5 text-white shrink-0">
-        <div className="flex items-center gap-2.5 min-w-0 flex-1">
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label={t.textbooks.closeReaderBtn}
-            className="inline-flex items-center justify-center rounded-lg border border-white/15 bg-white/5 p-2 text-white hover:bg-white/15 transition-colors cursor-pointer min-h-[38px] min-w-[38px] shrink-0"
-          >
-            <X className="w-4 h-4 sm:w-5 sm:h-5" />
-          </button>
-          <div className="min-w-0">
-            <h3 className="text-sm sm:text-base font-bold truncate text-white">{title}</h3>
-            {!useIframeFallback && (
-              <p className="text-[11px] text-white/70 tabular-nums truncate">
-                {t.textbooks.pageLabel} {currentPage} {t.textbooks.ofPagesLabel} {numPages}
-                {activeBookmark?.chapterNumber ? (
-                  <span className="ms-1.5 text-[#E5B742] font-semibold">
-                    · {t.textbooks.chapterTabPrefix} {activeBookmark.chapterNumber}
-                    {activeChapterTitle ? ` — ${activeChapterTitle}` : ''}
-                  </span>
-                ) : null}
-              </p>
-            )}
+    <PreviewPortal>
+      <div
+        dir={dir}
+        className="fixed inset-0 z-[9999] h-dvh max-h-dvh w-full max-w-full overflow-hidden flex flex-col bg-[#1C1917]/95 backdrop-blur-sm overscroll-contain"
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
+      >
+        {/* Sticky Top Reader Toolbar */}
+        <header className="sticky top-0 z-20 w-full max-w-full flex items-center justify-between gap-2 border-b border-white/15 bg-[#1C1917] px-3 py-2 sm:px-5 text-white shrink-0 overflow-hidden">
+          <div className="flex items-center gap-2.5 min-w-0 flex-1">
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label={t.textbooks.closeReaderBtn}
+              title={t.textbooks.closeReaderBtn}
+              className="inline-flex items-center justify-center rounded-lg border border-white/25 bg-white/10 p-2 text-white hover:bg-white/20 active:bg-white/25 transition-colors cursor-pointer min-h-[44px] min-w-[44px] shrink-0"
+            >
+              <X className="w-5 h-5" />
+            </button>
+            <div className="min-w-0">
+              <h3 className="text-sm sm:text-base font-bold truncate text-white">{title}</h3>
+              {!useIframeFallback && (
+                <p className="text-[11px] text-white/70 tabular-nums truncate">
+                  {t.textbooks.pageLabel} {currentPage} {t.textbooks.ofPagesLabel} {numPages}
+                  {activeBookmark?.chapterNumber ? (
+                    <span className="ms-1.5 text-[#E5B742] font-semibold">
+                      · {t.textbooks.chapterTabPrefix} {activeBookmark.chapterNumber}
+                      {activeChapterTitle ? ` — ${activeChapterTitle}` : ''}
+                    </span>
+                  ) : null}
+                </p>
+              )}
+            </div>
           </div>
-        </div>
 
-        {/* File Actions */}
-        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-          <a
-            href={url}
-            target="_blank"
-            rel="noreferrer"
-            className="hidden md:inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-white/5 px-3 py-1.5 text-xs font-semibold text-white hover:bg-white/15 transition-colors whitespace-nowrap min-h-[38px]"
-          >
-            <ExternalLink className="w-3.5 h-3.5 text-[#E5B742]" />
-            <span>{t.textbooks.openNewTabBtn}</span>
-          </a>
+          {/* File Actions */}
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            <a
+              href={url}
+              target="_blank"
+              rel="noreferrer"
+              className="hidden md:inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-white/5 px-3 py-1.5 text-xs font-semibold text-white hover:bg-white/15 transition-colors whitespace-nowrap min-h-[40px]"
+            >
+              <ExternalLink className="w-3.5 h-3.5 text-[#E5B742]" />
+              <span>{t.textbooks.openNewTabBtn}</span>
+            </a>
 
-          <a
-            href={downloadHref}
-            download={fileName || 'Science_9_Book.pdf'}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-[#6B1118] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#82161E] transition-colors whitespace-nowrap min-h-[38px]"
-          >
-            <Download className="w-3.5 h-3.5 text-[#E5B742]" />
-            <span className="hidden xs:inline">{t.textbooks.downloadBtn}</span>
-          </a>
-        </div>
-      </header>
+            <a
+              href={downloadHref}
+              download={fileName || 'Science_9_Book.pdf'}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#6B1118] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#82161E] transition-colors whitespace-nowrap min-h-[40px]"
+            >
+              <Download className="w-3.5 h-3.5 text-[#E5B742]" />
+              <span className="hidden xs:inline">{t.textbooks.downloadBtn}</span>
+            </a>
+          </div>
+        </header>
 
       {/* Quick Chapter Navigation Strip for Official Grade 9 Science Book */}
       {isOfficialBook && !useIframeFallback && (
@@ -532,19 +531,19 @@ export const TextbookPdfViewerModal: React.FC<TextbookPdfViewerModalProps> = ({
         </div>
       )}
 
-      {/* Centered Viewport-Fit Stage */}
+      {/* Centered Viewport-Fit Stage with Confined Scroll */}
       <div
         ref={stageContainerRef}
-        className={`flex-1 min-h-0 w-full bg-[#24201E] ${
+        className={`flex-1 min-h-0 min-w-0 w-full max-w-full bg-[#24201E] overscroll-contain ${
           useIframeFallback
-            ? 'overflow-hidden p-2 sm:p-4 flex flex-col'
+            ? 'overflow-auto p-2 sm:p-4 flex flex-col'
             : isZoomedBeyondFit
-            ? 'overflow-auto flex items-start justify-center p-2 sm:p-4'
-            : 'overflow-hidden flex items-center justify-center p-2 sm:p-3'
+            ? 'overflow-auto flex p-2 sm:p-4'
+            : 'overflow-auto flex p-2 sm:p-3'
         }`}
       >
         {loadError ? (
-          <div className="my-auto max-w-md w-full rounded-2xl bg-[#FAF8F5] border border-[#E6DFD5] p-6 text-center space-y-4">
+          <div className="m-auto max-w-md w-full rounded-2xl bg-[#FAF8F5] border border-[#E6DFD5] p-6 text-center space-y-4">
             <p className="text-sm font-medium text-[#1C1917] leading-relaxed">
               {t.textbooks.pdfLoadErrorMsg}
             </p>
@@ -583,7 +582,7 @@ export const TextbookPdfViewerModal: React.FC<TextbookPdfViewerModalProps> = ({
             className="w-full flex-1 min-h-0 rounded-xl border border-white/10 bg-white"
           />
         ) : (
-          <div className="relative my-auto flex flex-col items-center justify-center min-h-[160px] min-w-[200px]">
+          <div className="relative m-auto flex flex-col items-center justify-center min-h-[160px] min-w-[200px]">
             {(docLoading || pageRendering) && (
               <div
                 className={`inline-flex items-center gap-2 rounded-lg bg-[#1C1917]/90 border border-white/15 px-3.5 py-2 text-xs font-medium text-white shadow-lg ${
@@ -607,19 +606,21 @@ export const TextbookPdfViewerModal: React.FC<TextbookPdfViewerModalProps> = ({
 
       {/* Pinned Bottom Page & Zoom Navigation Bar */}
       {!useIframeFallback && (
-        <footer className="border-t border-white/10 bg-[#1C1917] px-3 py-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] sm:px-5 flex items-center justify-between gap-2 text-white shrink-0">
-          <div className="flex items-center gap-1.5">
+        <footer className="w-full max-w-full border-t border-white/10 bg-[#1C1917] px-2.5 py-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] sm:px-5 flex items-center justify-between gap-1.5 sm:gap-2 text-white shrink-0 overflow-hidden">
+          <div className="flex items-center gap-1 sm:gap-1.5 min-w-0">
             <button
               type="button"
               disabled={currentPage <= 1}
               onClick={() => goToPage(currentPage - 1)}
-              className="inline-flex items-center gap-1 rounded-lg border border-white/15 bg-white/5 px-2.5 sm:px-3 py-1.5 text-xs font-semibold text-white hover:bg-white/15 disabled:opacity-40 cursor-pointer min-h-[40px] whitespace-nowrap"
+              aria-label={t.textbooks.prevPageBtn}
+              title={t.textbooks.prevPageBtn}
+              className="inline-flex items-center justify-center gap-1 rounded-lg border border-white/15 bg-white/5 px-2.5 sm:px-3 py-1.5 text-xs font-semibold text-white hover:bg-white/15 disabled:opacity-40 cursor-pointer min-h-[40px] min-w-[40px] whitespace-nowrap"
             >
               {dir === 'rtl' ? <ChevronRight className="w-4 h-4" /> : <ChevronLeft className="w-4 h-4" />}
-              <span>{t.textbooks.prevPageBtn}</span>
+              <span className="hidden sm:inline">{t.textbooks.prevPageBtn}</span>
             </button>
 
-            <form onSubmit={handlePageJumpSubmit} className="flex items-center gap-1.5">
+            <form onSubmit={handlePageJumpSubmit} className="flex items-center gap-1 shrink-0">
               <input
                 type="number"
                 min={1}
@@ -628,9 +629,9 @@ export const TextbookPdfViewerModal: React.FC<TextbookPdfViewerModalProps> = ({
                 onChange={(e) => setPageInput(e.target.value)}
                 onBlur={handlePageJumpSubmit}
                 aria-label={t.textbooks.pageLabel}
-                className="w-14 sm:w-16 rounded-lg border border-white/20 bg-white/10 px-2 py-1 text-center text-xs font-bold text-white tabular-nums focus:outline-none focus:border-[#E5B742] min-h-[38px]"
+                className="w-11 sm:w-16 rounded-lg border border-white/20 bg-white/10 px-1.5 sm:px-2 py-1 text-center text-xs font-bold text-white tabular-nums focus:outline-none focus:border-[#E5B742] min-h-[38px]"
               />
-              <span className="text-xs text-white/75 tabular-nums whitespace-nowrap">
+              <span className="text-[11px] sm:text-xs text-white/75 tabular-nums whitespace-nowrap">
                 / {numPages}
               </span>
             </form>
@@ -639,14 +640,16 @@ export const TextbookPdfViewerModal: React.FC<TextbookPdfViewerModalProps> = ({
               type="button"
               disabled={currentPage >= numPages}
               onClick={() => goToPage(currentPage + 1)}
-              className="inline-flex items-center gap-1 rounded-lg border border-white/15 bg-white/5 px-2.5 sm:px-3 py-1.5 text-xs font-semibold text-white hover:bg-white/15 disabled:opacity-40 cursor-pointer min-h-[40px] whitespace-nowrap"
+              aria-label={t.textbooks.nextPageBtn}
+              title={t.textbooks.nextPageBtn}
+              className="inline-flex items-center justify-center gap-1 rounded-lg border border-white/15 bg-white/5 px-2.5 sm:px-3 py-1.5 text-xs font-semibold text-white hover:bg-white/15 disabled:opacity-40 cursor-pointer min-h-[40px] min-w-[40px] whitespace-nowrap"
             >
-              <span>{t.textbooks.nextPageBtn}</span>
+              <span className="hidden sm:inline">{t.textbooks.nextPageBtn}</span>
               {dir === 'rtl' ? <ChevronLeft className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
             </button>
           </div>
 
-          {/* Unified Zoom Controls (always visible on mobile & desktop without scrolling) */}
+          {/* Unified Zoom Controls (always visible on mobile & desktop without overflowing) */}
           <div className="flex items-center gap-1 shrink-0">
             <button
               type="button"
@@ -661,12 +664,12 @@ export const TextbookPdfViewerModal: React.FC<TextbookPdfViewerModalProps> = ({
               onClick={() => setZoomScale(1)}
               title={t.textbooks.fitWidthBtn}
               aria-label={t.textbooks.fitWidthBtn}
-              className="px-2.5 py-1.5 rounded-lg border border-white/15 bg-white/5 hover:bg-white/15 text-xs font-semibold text-white tabular-nums min-h-[40px] flex items-center gap-1 cursor-pointer whitespace-nowrap"
+              className="px-2 sm:px-2.5 py-1.5 rounded-lg border border-white/15 bg-white/5 hover:bg-white/15 text-xs font-semibold text-white tabular-nums min-h-[40px] flex items-center gap-1 cursor-pointer whitespace-nowrap"
             >
               {zoomScale !== 1 ? (
-                <RotateCcw className="w-3.5 h-3.5 text-[#E5B742]" />
+                <RotateCcw className="hidden sm:inline w-3.5 h-3.5 text-[#E5B742]" />
               ) : (
-                <Maximize2 className="w-3.5 h-3.5 text-[#E5B742]" />
+                <Maximize2 className="hidden sm:inline w-3.5 h-3.5 text-[#E5B742]" />
               )}
               <span>{Math.round(zoomScale * 100)}%</span>
             </button>
@@ -681,7 +684,8 @@ export const TextbookPdfViewerModal: React.FC<TextbookPdfViewerModalProps> = ({
           </div>
         </footer>
       )}
-    </div>
+      </div>
+    </PreviewPortal>
   );
 };
 

@@ -1,4 +1,4 @@
-import React, { Component, Suspense, lazy, useCallback, useEffect, useMemo, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
@@ -41,6 +41,12 @@ import {
   User,
 } from '../types';
 import type { ImageViewerItem } from './ChapterQaImageViewerModal';
+import {
+  ImageViewerShellFallback,
+  PdfViewerShellFallback,
+  PreviewErrorBoundary,
+  PreviewLoadingOverlay,
+} from './PreviewModalShell';
 import { ScientificText } from './ScientificText';
 
 const TextbookPdfViewerModal = lazy(() =>
@@ -49,79 +55,6 @@ const TextbookPdfViewerModal = lazy(() =>
 const ChapterQaImageViewerModal = lazy(() =>
   import('./ChapterQaImageViewerModal').then((m) => ({ default: m.ChapterQaImageViewerModal }))
 );
-
-interface PreviewLoadingOverlayProps {
-  title: string;
-  loadingText: string;
-  closeLabel: string;
-  onClose: () => void;
-}
-
-const PreviewLoadingOverlay: React.FC<PreviewLoadingOverlayProps> = ({
-  title,
-  loadingText,
-  closeLabel,
-  onClose,
-}) => (
-  <div
-    className="fixed inset-0 z-50 h-dvh max-h-dvh overflow-hidden flex flex-col bg-[#1C1917]/95 backdrop-blur-sm"
-    role="dialog"
-    aria-modal="true"
-    aria-label={title}
-  >
-    <header className="flex items-center justify-between gap-2 border-b border-white/10 bg-[#1C1917] px-3 py-2 sm:px-5 text-white shrink-0">
-      <div className="flex items-center gap-2.5 min-w-0">
-        <button
-          type="button"
-          onClick={onClose}
-          aria-label={closeLabel}
-          className="inline-flex items-center justify-center rounded-lg border border-white/15 bg-white/5 p-2 text-white hover:bg-white/15 transition-colors cursor-pointer min-h-[38px] min-w-[38px]"
-        >
-          <X className="w-4 h-4 sm:w-5 sm:h-5" />
-        </button>
-        <h3 className="text-sm sm:text-base font-bold truncate text-white">{title}</h3>
-      </div>
-    </header>
-    <div className="flex-1 flex flex-col items-center justify-center gap-3 p-6 text-white">
-      <span className="w-7 h-7 rounded-full border-2 border-[#E5B742] border-t-transparent animate-spin" />
-      <p className="text-xs sm:text-sm text-white/80 font-medium">{loadingText}</p>
-    </div>
-  </div>
-);
-
-interface PreviewErrorBoundaryProps {
-  fallback: React.ReactNode;
-  resetKey: string;
-  children: React.ReactNode;
-}
-
-interface PreviewErrorBoundaryState {
-  hasError: boolean;
-}
-
-class PreviewErrorBoundary extends Component<
-  PreviewErrorBoundaryProps,
-  PreviewErrorBoundaryState
-> {
-  state: PreviewErrorBoundaryState = { hasError: false };
-
-  static getDerivedStateFromError(): PreviewErrorBoundaryState {
-    return { hasError: true };
-  }
-
-  componentDidUpdate(prevProps: PreviewErrorBoundaryProps): void {
-    if (prevProps.resetKey !== this.props.resetKey && this.state.hasError) {
-      this.setState({ hasError: false });
-    }
-  }
-
-  render(): React.ReactNode {
-    if (this.state.hasError) {
-      return this.props.fallback;
-    }
-    return this.props.children;
-  }
-}
 
 interface ChapterSectionQAViewProps {
   user: User;
@@ -1787,54 +1720,17 @@ export const ChapterSectionQAView: React.FC<ChapterSectionQAViewProps> = ({
         <PreviewErrorBoundary
           resetKey={activePdf.url}
           fallback={
-            <div
-              className="fixed inset-0 z-50 h-dvh max-h-dvh overflow-hidden flex flex-col bg-[#1C1917]/95"
-              role="dialog"
-              aria-modal="true"
-              aria-label={activePdf.title}
-            >
-              <header className="flex items-center justify-between gap-2 border-b border-white/10 bg-[#1C1917] px-3 py-2 sm:px-5 text-white shrink-0">
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <button
-                    type="button"
-                    onClick={() => setActivePdf(null)}
-                    aria-label={t.textbooks.closeReaderBtn}
-                    className="inline-flex items-center justify-center rounded-lg border border-white/15 bg-white/5 p-2 text-white hover:bg-white/15 min-h-[38px] min-w-[38px] cursor-pointer"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
-                  <h3 className="text-sm sm:text-base font-bold truncate text-white">
-                    {activePdf.title}
-                  </h3>
-                </div>
-                <div className="flex items-center gap-2 shrink-0">
-                  <a
-                    href={activePdf.url}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-white/5 px-3 py-1.5 text-xs font-semibold text-white hover:bg-white/15 min-h-[38px]"
-                  >
-                    <ExternalLink className="w-3.5 h-3.5 text-[#E5B742]" />
-                    <span>{t.chapterSectionQa.openFileBtn}</span>
-                  </a>
-                  <a
-                    href={getAttachmentDownloadHref(activePdf.url, activePdf.fileName)}
-                    download={activePdf.fileName}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#6B1118] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#82161E] min-h-[38px]"
-                  >
-                    <Download className="w-3.5 h-3.5 text-[#E5B742]" />
-                    <span>{t.chapterSectionQa.downloadFileBtn}</span>
-                  </a>
-                </div>
-              </header>
-              <div className="flex-1 min-h-0 p-2 sm:p-4 bg-[#24201E] flex flex-col">
-                <iframe
-                  src={activePdf.url}
-                  title={activePdf.title}
-                  className="w-full flex-1 min-h-0 rounded-xl border border-white/10 bg-white"
-                />
-              </div>
-            </div>
+            <PdfViewerShellFallback
+              url={activePdf.url}
+              downloadHref={getAttachmentDownloadHref(activePdf.url, activePdf.fileName)}
+              title={activePdf.title}
+              fileName={activePdf.fileName}
+              closeLabel={t.textbooks.closeReaderBtn}
+              openLabel={t.chapterSectionQa.openFileBtn}
+              downloadLabel={t.chapterSectionQa.downloadFileBtn}
+              dir={dir}
+              onClose={() => setActivePdf(null)}
+            />
           }
         >
           <Suspense
@@ -1843,6 +1739,7 @@ export const ChapterSectionQAView: React.FC<ChapterSectionQAViewProps> = ({
                 title={activePdf.title}
                 loadingText={t.textbooks.loadingPageMsg}
                 closeLabel={t.textbooks.closeReaderBtn}
+                dir={dir}
                 onClose={() => setActivePdf(null)}
               />
             }
@@ -1867,41 +1764,16 @@ export const ChapterSectionQAView: React.FC<ChapterSectionQAViewProps> = ({
               activeImageGallery.images[0];
             if (!imgItem) return null;
             return (
-              <div
-                className="fixed inset-0 z-50 h-dvh max-h-dvh overflow-hidden flex flex-col bg-[#1C1917]/95"
-                role="dialog"
-                aria-modal="true"
-                aria-label={imgItem.title}
-              >
-                <header className="flex items-center justify-between gap-2 border-b border-white/10 bg-[#1C1917] px-3 py-2 sm:px-5 text-white shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => setActiveImageGallery(null)}
-                    aria-label={t.chapterSectionQa.closeZoomBtn}
-                    className="inline-flex items-center justify-center rounded-lg border border-white/15 bg-white/5 p-2 text-white min-h-[38px] min-w-[38px] cursor-pointer"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
-                  <h3 className="text-sm sm:text-base font-bold truncate text-white flex-1">
-                    {imgItem.title}
-                  </h3>
-                  <a
-                    href={getAttachmentDownloadHref(imgItem.url, imgItem.fileName)}
-                    download={imgItem.fileName}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#6B1118] px-3 py-1.5 text-xs font-semibold text-white min-h-[38px]"
-                  >
-                    <Download className="w-3.5 h-3.5 text-[#E5B742]" />
-                    <span>{t.chapterSectionQa.downloadFileBtn}</span>
-                  </a>
-                </header>
-                <div className="flex-1 min-h-0 flex items-center justify-center p-4 bg-[#24201E]">
-                  <img
-                    src={imgItem.url}
-                    alt={imgItem.title}
-                    className="max-h-full max-w-full object-contain rounded-xl bg-white"
-                  />
-                </div>
-              </div>
+              <ImageViewerShellFallback
+                url={imgItem.url}
+                downloadHref={getAttachmentDownloadHref(imgItem.url, imgItem.fileName)}
+                title={imgItem.title}
+                fileName={imgItem.fileName}
+                closeLabel={t.chapterSectionQa.closeZoomBtn}
+                downloadLabel={t.chapterSectionQa.downloadFileBtn}
+                dir={dir}
+                onClose={() => setActiveImageGallery(null)}
+              />
             );
           })()}
         >
@@ -1914,6 +1786,7 @@ export const ChapterSectionQAView: React.FC<ChapterSectionQAViewProps> = ({
                 }
                 loadingText={t.chapterSectionQa.loadingMsg}
                 closeLabel={t.chapterSectionQa.closeZoomBtn}
+                dir={dir}
                 onClose={() => setActiveImageGallery(null)}
               />
             }
