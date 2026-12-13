@@ -37,10 +37,12 @@ import { onAuthStateChanged } from 'firebase/auth';
 import { ApiError, apiFetch, getStoredSessionToken, isStaticBackendActive } from '../lib/api';
 import { auth } from '../lib/firebase';
 import {
+  type CloudDiscoveryCounts,
   type CloudRegisteredAccount,
   createCloudAnnouncement,
   deleteCloudAnnouncement,
   deleteCloudUserAsAdmin,
+  getLastAdminDiscoveryCounts,
   getLastCloudSyncDiagnostics,
   MAIN_ADMIN_EMAIL,
   reconcileAndBackfillAllAccountsAsAdmin,
@@ -108,6 +110,25 @@ type MonitoringTab =
   | 'settings'
   | 'backups';
 
+interface BackfillDiagnosticReport {
+  discovery: CloudDiscoveryCounts;
+  sqliteUsersCount: number | null;
+  sqlitePushUsersCount: number | null;
+  mergedTotal: number;
+  usersCreated: number;
+  usersUpdated: number;
+  leaderboardSynced: number;
+  peersSynced: number;
+  permissionDeniedScopes: string[];
+  errors: string[];
+  updatedAtIso: string;
+}
+
+function isPlaceholderStudentLabel(name: string | undefined): boolean {
+  const n = (name || '').trim().toLowerCase();
+  return !n || n === 'grade 9 student' || n === 'student' || /^student\s+[a-z0-9_-]{4,8}$/.test(n);
+}
+
 function mergeAdminUserLists(
   baseUsers: AdminUserRecord[],
   extraUsers: AdminUserRecord[]
@@ -133,11 +154,26 @@ function mergeAdminUserLists(
     const acctKey = (c.accountKey || '').trim();
     const isMain = normEmail === MAIN_ADMIN_EMAIL;
 
-    const existingIdx =
+    let existingIdx =
       (normEmail ? keyToIdx.get(`email:${normEmail}`) : undefined) ??
       (uid ? keyToIdx.get(`uid:${uid}`) : undefined) ??
-      (acctKey ? keyToIdx.get(`acct:${acctKey}`) : undefined) ??
-      (c.id ? keyToIdx.get(`id:${c.id}`) : undefined);
+      (acctKey ? keyToIdx.get(`acct:${acctKey}`) : undefined);
+
+    if (existingIdx === undefined && c.id) {
+      const idIdx = keyToIdx.get(`id:${c.id}`);
+      if (idIdx !== undefined) {
+        const cand = merged[idIdx];
+        const candEmail = (cand.email || '').trim().toLowerCase();
+        const candUid = (cand.cloudUid || '').trim();
+        const candAcct = (cand.accountKey || '').trim();
+        const emailConflict = Boolean(normEmail && candEmail && normEmail !== candEmail);
+        const uidConflict = Boolean(uid && candUid && uid !== candUid);
+        const acctConflict = Boolean(acctKey && candAcct && acctKey !== candAcct);
+        if (!emailConflict && !uidConflict && !acctConflict) {
+          existingIdx = idIdx;
+        }
+      }
+    }
 
     if (existingIdx !== undefined) {
       const cur = merged[existingIdx];
@@ -160,11 +196,19 @@ function mergeAdminUserLists(
         nextQuizPts + nextActPts
       );
 
+      const safeName =
+        !isPlaceholderStudentLabel(c.name) && isPlaceholderStudentLabel(cur.name)
+          ? c.name
+          : cur.name || c.name || 'Grade 9 Student';
+
       merged[existingIdx] = {
         ...cur,
+        name: safeName,
         email: cur.email || normEmail || '',
         cloudUid: c.cloudUid || cur.cloudUid,
         accountKey: c.accountKey || cur.accountKey,
+        role: isMain || cur.role === 'teacher' || c.role === 'teacher' ? 'teacher' : 'student',
+        isAdmin: isMain || Boolean(cur.isAdmin || c.isAdmin),
         grade: cur.grade || c.grade || '',
         bio: cur.bio || c.bio || '',
         birthday: cur.birthday || c.birthday || '',
@@ -271,8 +315,11 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
 
   // Registered Accounts & Profile Edit State
   const [registeredUsers, setRegisteredUsers] = useState<AdminUserRecord[]>([]);
+  const registeredUsersRef = useRef<AdminUserRecord[]>([]);
+  registeredUsersRef.current = registeredUsers;
   const [loadingAccounts, setLoadingAccounts] = useState(false);
   const [backfillBusy, setBackfillBusy] = useState(false);
+  const [discoveryReport, setDiscoveryReport] = useState<BackfillDiagnosticReport | null>(null);
   const [accountsError, setAccountsError] = useState<string | null>(null);
   const [accountQuery, setAccountQuery] = useState('');
   const [accountFilter, setAccountFilter] = useState<
@@ -418,9 +465,27 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
         refreshAdminNow().catch(() => null),
       ]);
       const baseList = Array.isArray(data.users) ? data.users : [];
-      setRegisteredUsers((prev) =>
-        mergeAdminUserLists(mergeAdminUserLists(baseList, storeAdminUsers), prev)
+      const combined = mergeAdminUserLists(
+        mergeAdminUserLists(baseList, storeAdminUsers),
+        registeredUsersRef.current
       );
+      setRegisteredUsers(combined);
+      const diag = getLastCloudSyncDiagnostics();
+      const deniedFromDiag = diag.errors.filter((e) => e.includes('PERMISSION_DENIED'));
+      setDiscoveryReport((prev) => ({
+        discovery: diag.discovery || getLastAdminDiscoveryCounts(),
+        sqliteUsersCount: prev?.sqliteUsersCount ?? (!isStaticBackendActive() ? baseList.length : null),
+        sqlitePushUsersCount: prev?.sqlitePushUsersCount ?? null,
+        mergedTotal: Math.max(prev?.mergedTotal ?? 0, combined.length),
+        usersCreated: prev?.usersCreated ?? 0,
+        usersUpdated: prev?.usersUpdated ?? 0,
+        leaderboardSynced: prev?.leaderboardSynced ?? 0,
+        peersSynced: prev?.peersSynced ?? 0,
+        permissionDeniedScopes:
+          deniedFromDiag.length > 0 ? deniedFromDiag : prev?.permissionDeniedScopes ?? [],
+        errors: diag.errors,
+        updatedAtIso: new Date().toISOString(),
+      }));
     } catch (err) {
       if (storeAdminUsers.length > 0) {
         setRegisteredUsers(storeAdminUsers);
@@ -690,6 +755,8 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
       const syncPayloadAccounts = cloudAccountsSeed.filter((a) => a.email.length >= 3);
       const localSyncRes = await apiFetch<{
         ok?: boolean;
+        sqliteUsersCount?: number;
+        sqlitePushUsersCount?: number;
         allAccountsSnapshot?: CloudRegisteredAccount[];
         localAccounts?: CloudRegisteredAccount[];
       }>('/api/admin/cloud-sync', {
@@ -705,9 +772,60 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
       ];
       const bySeedKey = new Map<string, CloudRegisteredAccount>();
       for (const acct of [...cloudAccountsSeed, ...extraFromServer]) {
-        const k = (acct.email || acct.uid || acct.accountKey || acct.name).trim().toLowerCase();
+        const normEm = (acct.email || '').trim().toLowerCase();
+        const uId = (acct.uid || '').trim();
+        const aKey = (acct.accountKey || '').trim();
+        const k = normEm
+          ? `email:${normEm}`
+          : uId
+          ? `uid:${uId}`
+          : aKey
+          ? `acct:${aKey}`
+          : acct.numericId
+          ? `id:${acct.numericId}`
+          : '';
         if (!k) continue;
-        bySeedKey.set(k, acct);
+        const prev = bySeedKey.get(k);
+        if (!prev) {
+          bySeedKey.set(k, { ...acct, email: normEm });
+        } else {
+          const isMain = normEm === MAIN_ADMIN_EMAIL || prev.email === MAIN_ADMIN_EMAIL;
+          bySeedKey.set(k, {
+            ...prev,
+            ...acct,
+            uid: prev.uid || acct.uid,
+            accountKey: prev.accountKey || acct.accountKey,
+            numericId: prev.numericId || acct.numericId,
+            email: normEm || prev.email,
+            name:
+              acct.name && !isPlaceholderStudentLabel(acct.name)
+                ? acct.name
+                : prev.name || acct.name || 'Grade 9 Student',
+            role: isMain || prev.role === 'teacher' || acct.role === 'teacher' ? 'teacher' : 'student',
+            isAdmin: isMain || Boolean(prev.isAdmin || acct.isAdmin),
+            grade: prev.grade || acct.grade || 'Grade 9',
+            bio: prev.bio || acct.bio || '',
+            birthday: prev.birthday || acct.birthday || '',
+            avatarUrl: prev.avatarUrl || acct.avatarUrl || '',
+            isRestricted: !isMain && Boolean(prev.isRestricted || acct.isRestricted),
+            restrictionReason: prev.restrictionReason || acct.restrictionReason || '',
+            totalPoints: Math.max(prev.totalPoints || 0, acct.totalPoints || 0),
+            quizPoints: Math.max(prev.quizPoints || 0, acct.quizPoints || 0),
+            activityPoints: Math.max(prev.activityPoints || 0, acct.activityPoints || 0),
+            quizzesCompleted: Math.max(prev.quizzesCompleted || 0, acct.quizzesCompleted || 0),
+            correctAnswers: Math.max(prev.correctAnswers || 0, acct.correctAnswers || 0),
+            questionsAnswered: Math.max(prev.questionsAnswered || 0, acct.questionsAnswered || 0),
+            avgScorePercent: Math.max(prev.avgScorePercent || 0, acct.avgScorePercent || 0),
+            bestScorePercent: Math.max(prev.bestScorePercent || 0, acct.bestScorePercent || 0),
+            fairScore: Math.max(prev.fairScore || 0, acct.fairScore || 0),
+            activityScore: Math.max(prev.activityScore || 0, acct.activityScore || 0),
+            state_version_v2: Math.max(prev.state_version_v2 || 0, acct.state_version_v2 || 0),
+            updated_at_ms: Math.max(prev.updated_at_ms || 0, acct.updated_at_ms || 0),
+            lastLoginAt: acct.lastLoginAt || prev.lastLoginAt || '',
+            lastActiveAt: acct.lastActiveAt || prev.lastActiveAt || '',
+            createdAtIso: prev.createdAtIso || acct.createdAtIso || '',
+          });
+        }
       }
 
       const summary = await reconcileAndBackfillAllAccountsAsAdmin(
@@ -720,6 +838,25 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
         refreshAdminNow().catch(() => null),
         fetchRegisteredUsers(),
       ]);
+
+      const diag = getLastCloudSyncDiagnostics();
+      setDiscoveryReport({
+        discovery: summary.discovery || diag.discovery,
+        sqliteUsersCount:
+          typeof localSyncRes?.sqliteUsersCount === 'number' ? localSyncRes.sqliteUsersCount : null,
+        sqlitePushUsersCount:
+          typeof localSyncRes?.sqlitePushUsersCount === 'number'
+            ? localSyncRes.sqlitePushUsersCount
+            : null,
+        mergedTotal: summary.totalMerged,
+        usersCreated: summary.usersCreated,
+        usersUpdated: summary.usersUpdated,
+        leaderboardSynced: summary.leaderboardSynced,
+        peersSynced: summary.peersSynced,
+        permissionDeniedScopes: summary.permissionDeniedScopes || [],
+        errors: summary.errors?.length ? summary.errors : diag.errors,
+        updatedAtIso: new Date().toISOString(),
+      });
 
       setAccountActionMsg(
         formatMsg(t.admin.backfillSuccessMsg, {
@@ -768,8 +905,8 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
     }
   };
 
-  const isProtectedUser = (target: { id: number; email: string }) =>
-    target.id === currentUser.id || target.email.trim().toLowerCase() === MAIN_ADMIN_EMAIL;
+  const isProtectedUser = (target: { id: number; email?: string }) =>
+    target.id === currentUser.id || (target.email || '').trim().toLowerCase() === MAIN_ADMIN_EMAIL;
 
   const openEditUserModal = async (target: AdminUserRecord) => {
     setEditUserTarget(target);
@@ -990,7 +1127,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
       setAccountActionError(t.admin.cannotDeleteSelf);
       return;
     }
-    if (target.email.trim().toLowerCase() === MAIN_ADMIN_EMAIL) {
+    if ((target.email || '').trim().toLowerCase() === MAIN_ADMIN_EMAIL) {
       setAccountActionError(t.admin.cannotDeleteMainAdmin);
       return;
     }
@@ -1004,7 +1141,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
       setDeleteTarget(null);
       return;
     }
-    if (deleteTarget.email.trim().toLowerCase() === MAIN_ADMIN_EMAIL) {
+    if ((deleteTarget.email || '').trim().toLowerCase() === MAIN_ADMIN_EMAIL) {
       setAccountActionError(t.admin.cannotDeleteMainAdmin);
       setDeleteTarget(null);
       return;
@@ -1308,7 +1445,9 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   const allStudents = useMemo<AdminStudentPerformance[]>(() => {
     const baseStudents = effectiveSnapshot?.students || [];
     const merged: AdminStudentPerformance[] = baseStudents.map((s) => ({ ...s }));
+    const mergedUids: string[] = merged.map(() => '');
     const idxByEmail = new Map<string, number>();
+    const idxByUid = new Map<string, number>();
     const idxById = new Map<number, number>();
 
     merged.forEach((s, idx) => {
@@ -1319,10 +1458,26 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
 
     for (const u of registeredUsers) {
       const normEmail = (u.email || '').trim().toLowerCase();
+      const uid = (u.cloudUid || '').trim();
       if (u.role === 'teacher' || u.isAdmin || normEmail === MAIN_ADMIN_EMAIL) continue;
 
-      const existingIdx =
-        (normEmail ? idxByEmail.get(normEmail) : undefined) ?? idxById.get(u.id);
+      let existingIdx =
+        (normEmail ? idxByEmail.get(normEmail) : undefined) ??
+        (uid ? idxByUid.get(uid) : undefined);
+
+      if (existingIdx === undefined) {
+        const idIdx = idxById.get(u.id);
+        if (idIdx !== undefined) {
+          const cand = merged[idIdx];
+          const candEmail = (cand.email || '').trim().toLowerCase();
+          const candUid = mergedUids[idIdx] || '';
+          const emailConflict = Boolean(normEmail && candEmail && normEmail !== candEmail);
+          const uidConflict = Boolean(uid && candUid && uid !== candUid);
+          if (!emailConflict && !uidConflict) {
+            existingIdx = idIdx;
+          }
+        }
+      }
 
       const metrics = computeStudentFairMetrics({
         correctAnswers: u.correctAnswers ?? 0,
@@ -1404,7 +1559,9 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
           activityScore: Math.max(u.activityScore ?? 0, metrics.activityScore),
         };
         if (normEmail) idxByEmail.set(normEmail, merged.length);
+        if (uid) idxByUid.set(uid, merged.length);
         idxById.set(entry.id, merged.length);
+        mergedUids.push(uid);
         merged.push(entry);
       }
     }
@@ -1490,8 +1647,8 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
     const q = accountQuery.trim().toLowerCase();
     if (q) {
       const hit =
-        u.name.toLowerCase().includes(q) ||
-        u.email.toLowerCase().includes(q) ||
+        (u.name || '').toLowerCase().includes(q) ||
+        (u.email || '').toLowerCase().includes(q) ||
         (u.grade || '').toLowerCase().includes(q);
       if (!hit) return false;
     }
@@ -2085,7 +2242,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
           <div className="divide-y divide-[#E6DFD5]">
             {allStudents.map((st, idx) => (
               <div
-                key={st.id}
+                key={`${st.id}-${st.email || ''}-${idx}`}
                 className="py-4 flex flex-wrap items-center justify-between gap-4"
               >
                 <div className="flex items-center gap-3 min-w-0">
@@ -2452,6 +2609,95 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
               ))}
             </div>
 
+            {discoveryReport && (
+              <div className="rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] p-4 space-y-3">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div>
+                    <h4 className="text-xs font-bold text-[#1C1917]">
+                      {t.admin.discoverySummaryTitle}
+                    </h4>
+                    <p className="text-[11px] text-[#57534E]">{t.admin.discoverySummarySub}</p>
+                  </div>
+                  <span className="text-[11px] font-semibold text-[#6B1118] bg-white border border-[#E6DFD5] rounded px-2 py-0.5 tabular-nums">
+                    {formatUtcDateTime(discoveryReport.updatedAtIso)}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2 text-xs">
+                  {[
+                    {
+                      label: t.admin.discoveryMergedLabel,
+                      value: Math.max(registeredUsers.length, discoveryReport.mergedTotal),
+                    },
+                    {
+                      label: t.admin.discoveryUsersLabel,
+                      value: discoveryReport.discovery.usersDocs,
+                    },
+                    {
+                      label: t.admin.discoverySchoolLabel,
+                      value: discoveryReport.discovery.schoolAccountsDocs,
+                    },
+                    {
+                      label: t.admin.discoveryLeaderboardLabel,
+                      value: discoveryReport.discovery.leaderboardDocs,
+                    },
+                    {
+                      label: t.admin.discoveryPresenceLabel,
+                      value: discoveryReport.discovery.peerPresenceDocs,
+                    },
+                    {
+                      label: t.admin.discoveryFcmLabel,
+                      value: discoveryReport.discovery.fcmTokenUids,
+                    },
+                    {
+                      label: t.admin.discoveryActivityLabel,
+                      value:
+                        discoveryReport.discovery.directMessageUids +
+                        discoveryReport.discovery.quizAttemptUids +
+                        discoveryReport.discovery.announcementUids,
+                    },
+                    {
+                      label: t.admin.discoveryOrphanedLabel,
+                      value: discoveryReport.discovery.orphanedUidsResolved,
+                    },
+                    {
+                      label: t.admin.discoveryServerLabel,
+                      value:
+                        discoveryReport.sqliteUsersCount !== null
+                          ? discoveryReport.sqliteUsersCount
+                          : '—',
+                    },
+                  ].map((item) => (
+                    <div
+                      key={item.label}
+                      className="rounded-lg border border-[#E6DFD5] bg-white px-2.5 py-2"
+                    >
+                      <p className="text-[11px] text-[#57534E] truncate">{item.label}</p>
+                      <p className="text-sm font-bold text-[#1C1917] tabular-nums">{item.value}</p>
+                    </div>
+                  ))}
+                </div>
+
+                {(discoveryReport.permissionDeniedScopes.length > 0 ||
+                  discoveryReport.errors.length > 0) && (
+                  <div className="rounded-lg border border-[#D9A62E]/40 bg-[#FBF4DF] px-3 py-2 text-[11px] text-[#78350F]">
+                    {formatMsg(t.admin.discoveryPermissionNote, {
+                      scopes: Array.from(
+                        new Set([
+                          ...discoveryReport.permissionDeniedScopes,
+                          ...discoveryReport.errors,
+                        ])
+                      ).join(', '),
+                    })}
+                  </div>
+                )}
+
+                <p className="text-[11px] text-[#57534E] leading-relaxed">
+                  {t.admin.discoveryAuthNote}
+                </p>
+              </div>
+            )}
+
             {accountsError && (
               <div className="rounded-xl border border-[#DC2626]/30 bg-[#FEF2F2] px-4 py-2.5 text-xs text-[#991B1B]">
                 {accountsError}
@@ -2464,12 +2710,12 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
               <p className="text-sm text-[#57534E] py-6 text-center">{t.profile.noAccounts}</p>
             ) : (
               <div className="border border-[#E6DFD5] rounded-xl divide-y divide-[#E6DFD5]">
-                {filteredRegisteredUsers.map((u) => {
-                  const isMain = u.email.trim().toLowerCase() === MAIN_ADMIN_EMAIL;
+                {filteredRegisteredUsers.map((u, idx) => {
+                  const isMain = (u.email || '').trim().toLowerCase() === MAIN_ADMIN_EMAIL;
                   const isSelf = u.id === currentUser.id;
                   return (
                     <div
-                      key={`${u.id}-${u.email}`}
+                      key={`${u.id}-${u.email || ''}-${u.cloudUid || u.accountKey || idx}`}
                       className="p-4 flex flex-wrap items-center justify-between gap-3"
                     >
                       <div className="flex items-center gap-3 min-w-0">

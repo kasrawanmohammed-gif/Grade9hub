@@ -78,12 +78,14 @@ import {
 import { registerCommunityRoutes, logStudentActivity } from './server/communityRoutes.ts';
 import { normalizeScientificUnits } from './server/unitSanitizer.ts';
 import { seedTextbooksIfNeeded } from './server/seedTextbooks.ts';
+import { seedChapterSectionQaIfNeeded } from './server/seedChapterSectionQA.ts';
 import { verifyFirebaseIdToken } from './server/firebaseVerify.ts';
 import {
   computeStudentFairMetrics,
   compareStudentsByFairRank,
   compareStudentsByActivity,
 } from './src/utils/studentScoring.ts';
+import { STATIC_CHAPTER_QA_ATTACHMENTS } from './src/lib/chapterQaAttachments.ts';
 
 function normalizeLang(raw: unknown): SupportedLang {
   if (raw === 'ku' || raw === 'ar') return raw;
@@ -991,7 +993,7 @@ function buildStudentPerformanceList() {
          GROUP BY user_id
        ) cp ON cp.user_id = u.id
        WHERE COALESCE(u.is_admin, 0) = 0
-         AND LOWER(TRIM(COALESCE(u.role, 'student'))) = 'student'`
+         AND LOWER(TRIM(COALESCE(NULLIF(u.role, ''), 'student'))) = 'student'`
     )
     .all() as StudentStatsRow[];
 
@@ -1762,6 +1764,7 @@ async function startServer() {
   populateTranslations4();
   populateTranslations5();
   seedTextbooksIfNeeded();
+  seedChapterSectionQaIfNeeded();
   await migrateDiskAvatarsToBase64();
   checkpointDatabase();
   writeRecoverySnapshotSync('startup-ready');
@@ -1826,10 +1829,30 @@ async function startServer() {
     next();
   });
 
-  // Serve uploaded attachments cleanly; never fall through to SPA HTML on missing upload files
-  app.use('/uploads', express.static(uploadsDir), (_req: Request, res: Response) => {
-    res.status(404).end();
-  });
+  // Serve uploaded attachments cleanly with explicit Accept-Ranges & safe MIME headers; never fall through to SPA HTML
+  app.use(
+    '/uploads',
+    express.static(uploadsDir, {
+      acceptRanges: true,
+      setHeaders: (res, filePath) => {
+        const ext = path.extname(filePath).toLowerCase();
+        res.setHeader('Accept-Ranges', 'bytes');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        if (ext === '.pdf') {
+          res.setHeader('Content-Type', 'application/pdf');
+        } else if (ext === '.png') {
+          res.setHeader('Content-Type', 'image/png');
+        } else if (ext === '.jpg' || ext === '.jpeg') {
+          res.setHeader('Content-Type', 'image/jpeg');
+        } else if (ext === '.webp') {
+          res.setHeader('Content-Type', 'image/webp');
+        }
+      },
+    }),
+    (_req: Request, res: Response) => {
+      res.status(404).end();
+    }
+  );
 
   // Download route forcing attachment disposition when requested
   app.get('/api/uploads/download/:filename', requireAuth, (req: AuthenticatedRequest, res: Response) => {
@@ -2103,6 +2126,8 @@ async function startServer() {
       user,
       sessionToken: token,
       accountPassport: buildAccountPassportForUser(userId),
+      isNewAccount: true,
+      firebaseLinked: false,
     });
   });
 
@@ -2142,6 +2167,7 @@ async function startServer() {
       email === TEACHER_EMAIL.toLowerCase() ||
       Boolean(row && (row.role === 'teacher' || row.is_admin));
 
+    let isNewAccount = false;
     if (isPrivilegedAccount) {
       if (!row || row.password_hash === BOOTSTRAP_PENDING_HASH) {
         // Universal client-side auto-recovery: if server DB lost this account across a container reset,
@@ -2200,6 +2226,7 @@ async function startServer() {
         }
       }
     } else if (!row || row.password_hash === BOOTSTRAP_PENDING_HASH) {
+      isNewAccount = true;
       // Instant student login: automatically initialize/create a student account on the fly
       const localPart = email.split('@')[0] || '';
       const cleanedName = localPart
@@ -2307,10 +2334,16 @@ async function startServer() {
       | { quizzes: number; correct: number; answered: number; avg_score: number; best_score: number }
       | undefined;
 
+    const fbLinkedRow = db
+      .prepare('SELECT firebase_uid FROM users WHERE id = ?')
+      .get(row.id) as { firebase_uid?: string } | undefined;
+
     res.json({
       user: serializeAuthUser(freshRow),
       sessionToken: token,
       accountPassport: buildAccountPassportForUser(row.id),
+      isNewAccount,
+      firebaseLinked: Boolean((fbLinkedRow?.firebase_uid || '').trim()),
       stats: {
         totalPoints: compTotal,
         quizPoints: Number(compBreakdown?.quiz_points || 0),
@@ -2541,6 +2574,12 @@ async function startServer() {
     ensureMainAdminPermissions();
     const { token, expiresAt } = createSessionForUser(userId);
     setSessionCookie(req, res, token, expiresAt, rememberMe);
+    if (identity.uid) {
+      db.prepare('UPDATE users SET firebase_uid = ? WHERE id = ?').run(
+        String(identity.uid).slice(0, 128),
+        userId
+      );
+    }
     const freshRow = db
       .prepare(`SELECT ${USER_SELECT_COLS} FROM users WHERE id = ?`)
       .get(userId) as DbUserRow;
@@ -2588,6 +2627,16 @@ async function startServer() {
         bestScorePercent: Number(quizStatsRow?.best_score || 0),
       },
     });
+  });
+
+  app.post('/api/auth/link-firebase', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const uid = String(req.body?.uid || '').trim();
+    if (!req.user || !/^[a-zA-Z0-9_-]{1,128}$/.test(uid)) {
+      res.status(400).json({ error: 'Valid Firebase UID is required.' });
+      return;
+    }
+    db.prepare('UPDATE users SET firebase_uid = ? WHERE id = ?').run(uid, req.user.id);
+    res.json({ ok: true });
   });
 
   app.post('/api/admin/cloud-sync', requireTeacher, (req: AuthenticatedRequest, res: Response) => {
@@ -2908,7 +2957,7 @@ async function startServer() {
         numericId: u.id,
         email: u.email.trim().toLowerCase(),
         name: u.name,
-        role: isMain || u.role === 'teacher' ? ('teacher' as const) : ('student' as const),
+        role: isMain || u.role === 'teacher' || Boolean(u.is_admin) ? ('teacher' as const) : ('student' as const),
         isAdmin: isMain || Boolean(u.is_admin),
         grade: u.grade || '',
         bio: u.bio || '',
@@ -2932,9 +2981,15 @@ async function startServer() {
       };
     });
 
+    const pushUserRow = db
+      .prepare('SELECT COUNT(DISTINCT user_id) AS cnt FROM push_subscriptions WHERE user_id IS NOT NULL')
+      .get() as { cnt: number } | undefined;
+
     res.json({
       ok: true,
       restoredCount,
+      sqliteUsersCount: allSqlUsers.length,
+      sqlitePushUsersCount: Number(pushUserRow?.cnt || 0),
       localAccounts: allUsers.map((u) => ({
         email: u.email,
         name: u.name,
@@ -3715,7 +3770,8 @@ async function startServer() {
     const mapped = rows
       .map((r) => {
         const isMain = r.email.toLowerCase() === TEACHER_EMAIL.toLowerCase();
-        const role: 'student' | 'teacher' = isMain ? 'teacher' : (r.role as 'student' | 'teacher');
+        const role: 'student' | 'teacher' =
+          isMain || r.role === 'teacher' || Boolean(r.is_admin) ? 'teacher' : 'student';
         const isAdmin = isMain || Boolean(r.is_admin);
         const online = isUserOnline(r.id);
         const perf = studentPerfById.get(r.id);
@@ -4379,7 +4435,22 @@ async function startServer() {
       .prepare("SELECT COUNT(*) AS count FROM questions WHERE scope = 'general'")
       .get() as { count: number };
 
-    res.json({ chapters, generalCount: generalCountRow.count });
+    const chapterSectionQaCountRow = db
+      .prepare('SELECT COUNT(*) AS count FROM chapter_section_qa')
+      .get() as { count: number };
+
+    const chapterQaAttachmentsCountRow = db
+      .prepare('SELECT COUNT(*) AS count FROM chapter_qa_attachments')
+      .get() as { count: number };
+
+    res.json({
+      chapters,
+      generalCount: generalCountRow.count,
+      chapterSectionQaCount:
+        chapterSectionQaCountRow.count +
+        STATIC_CHAPTER_QA_ATTACHMENTS.length +
+        chapterQaAttachmentsCountRow.count,
+    });
   });
 
   app.put('/api/chapters/:chapterNumber', requireTeacher, (req: AuthenticatedRequest, res: Response) => {
@@ -5617,6 +5688,602 @@ async function startServer() {
     res.json({ ok: true });
   });
 
+  // ---------------- CHAPTER & SECTION Q&A ----------------
+  interface RawChapterSectionQARow {
+    id: number;
+    chapter_id: number;
+    category: 'exercises' | 'section_review' | 'chapter_review';
+    section_id: string;
+    section_title: string;
+    section_title_ku: string;
+    section_title_ar: string;
+    question_text: string;
+    question_text_ku: string;
+    question_text_ar: string;
+    answer_text: string;
+    answer_text_ku: string;
+    answer_text_ar: string;
+    explanation_text: string;
+    explanation_text_ku: string;
+    explanation_text_ar: string;
+    source_label: string;
+    sort_order: number;
+    created_at: string;
+  }
+
+  const formatChapterSectionQARow = (
+    row: RawChapterSectionQARow,
+    lang: SupportedLang,
+    isPrivileged: boolean
+  ) => {
+    const locSectionTitle =
+      lang === 'ku'
+        ? (row.section_title_ku || '').trim() || row.section_title || ''
+        : lang === 'ar'
+        ? (row.section_title_ar || '').trim() || row.section_title || ''
+        : row.section_title || '';
+    const locQuestion =
+      lang === 'ku'
+        ? normalizeScientificUnits((row.question_text_ku || '').trim() || row.question_text)
+        : lang === 'ar'
+        ? normalizeScientificUnits((row.question_text_ar || '').trim() || row.question_text)
+        : row.question_text;
+    const locAnswer =
+      lang === 'ku'
+        ? normalizeScientificUnits((row.answer_text_ku || '').trim() || row.answer_text)
+        : lang === 'ar'
+        ? normalizeScientificUnits((row.answer_text_ar || '').trim() || row.answer_text)
+        : row.answer_text;
+    const locExplanation =
+      lang === 'ku'
+        ? normalizeScientificUnits((row.explanation_text_ku || '').trim() || row.explanation_text || '')
+        : lang === 'ar'
+        ? normalizeScientificUnits((row.explanation_text_ar || '').trim() || row.explanation_text || '')
+        : row.explanation_text || '';
+
+    return {
+      id: row.id,
+      chapterId: row.chapter_id,
+      category: row.category,
+      sectionId: row.section_id || '',
+      sectionTitle: locSectionTitle,
+      questionText: locQuestion,
+      answerText: locAnswer,
+      explanationText: locExplanation,
+      sourceLabel: row.source_label || '',
+      sortOrder: row.sort_order ?? 0,
+      createdAt: row.created_at,
+      ...(isPrivileged
+        ? {
+            raw_section_title: row.section_title || '',
+            raw_question_text: row.question_text,
+            raw_answer_text: row.answer_text,
+            raw_explanation_text: row.explanation_text || '',
+            section_title_ku: row.section_title_ku || '',
+            section_title_ar: row.section_title_ar || '',
+            question_text_ku: row.question_text_ku || '',
+            question_text_ar: row.question_text_ar || '',
+            answer_text_ku: row.answer_text_ku || '',
+            answer_text_ar: row.answer_text_ar || '',
+            explanation_text_ku: row.explanation_text_ku || '',
+            explanation_text_ar: row.explanation_text_ar || '',
+          }
+        : {}),
+    };
+  };
+
+  const VALID_CHAPTER_QA_CATEGORIES = new Set(['exercises', 'section_review', 'chapter_review']);
+
+  app.get('/api/chapter-section-qa', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const lang = normalizeLang(req.query.lang);
+    const isPrivileged = req.user!.role === 'teacher' || req.user!.isAdmin;
+    const rawChapterId = req.query.chapterId ? Number(req.query.chapterId) : null;
+    const rawCategory =
+      typeof req.query.category === 'string' && VALID_CHAPTER_QA_CATEGORIES.has(req.query.category)
+        ? req.query.category
+        : null;
+
+    const whereClauses: string[] = [];
+    const params: unknown[] = [];
+    if (rawChapterId !== null && Number.isInteger(rawChapterId) && rawChapterId >= 1 && rawChapterId <= 11) {
+      whereClauses.push('chapter_id = ?');
+      params.push(rawChapterId);
+    }
+    if (rawCategory) {
+      whereClauses.push('category = ?');
+      params.push(rawCategory);
+    }
+
+    const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
+    const rows = db
+      .prepare(
+        `SELECT id, chapter_id, category, section_id,
+                section_title, section_title_ku, section_title_ar,
+                question_text, question_text_ku, question_text_ar,
+                answer_text, answer_text_ku, answer_text_ar,
+                explanation_text, explanation_text_ku, explanation_text_ar,
+                source_label, sort_order, created_at
+         FROM chapter_section_qa
+         ${whereSql}
+         ORDER BY chapter_id ASC, sort_order ASC, id ASC`
+      )
+      .all(...params) as RawChapterSectionQARow[];
+
+    const items = rows.map((row) => formatChapterSectionQARow(row, lang, isPrivileged));
+
+    const countRows = db
+      .prepare(
+        `SELECT chapter_id, category, COUNT(*) AS cnt
+         FROM chapter_section_qa
+         GROUP BY chapter_id, category`
+      )
+      .all() as Array<{
+      chapter_id: number;
+      category: 'exercises' | 'section_review' | 'chapter_review';
+      cnt: number;
+    }>;
+
+    const countsMap = new Map<
+      number,
+      { chapterId: number; exercises: number; section_review: number; chapter_review: number; total: number }
+    >();
+    for (let ch = 1; ch <= 11; ch += 1) {
+      countsMap.set(ch, {
+        chapterId: ch,
+        exercises: 0,
+        section_review: 0,
+        chapter_review: 0,
+        total: 0,
+      });
+    }
+    let totalCount = 0;
+    for (const r of countRows) {
+      const bucket = countsMap.get(r.chapter_id);
+      if (!bucket) continue;
+      bucket[r.category] = r.cnt;
+      bucket.total += r.cnt;
+      totalCount += r.cnt;
+    }
+
+    const attWhereClauses: string[] = [];
+    const attParams: unknown[] = [];
+    if (rawChapterId !== null && Number.isInteger(rawChapterId) && rawChapterId >= 1 && rawChapterId <= 11) {
+      attWhereClauses.push('chapter_id = ?');
+      attParams.push(rawChapterId);
+    }
+    if (rawCategory) {
+      attWhereClauses.push('category = ?');
+      attParams.push(rawCategory);
+    }
+    const attWhereSql = attWhereClauses.length > 0 ? `WHERE ${attWhereClauses.join(' AND ')}` : '';
+    const attachmentRows = db
+      .prepare(
+        `SELECT id, chapter_id, category, section_id, section_title, title, description, page_range,
+                file_type, mime_type, file_name, file_url, size_bytes, sort_order, created_at
+         FROM chapter_qa_attachments
+         ${attWhereSql}
+         ORDER BY chapter_id ASC, sort_order ASC, id ASC`
+      )
+      .all(...attParams) as Array<{
+      id: number;
+      chapter_id: number;
+      category: 'exercises' | 'section_review' | 'chapter_review';
+      section_id: string;
+      section_title: string;
+      title: string;
+      description: string;
+      page_range: string;
+      file_type: 'pdf' | 'image';
+      mime_type: string;
+      file_name: string;
+      file_url: string;
+      size_bytes: number;
+      sort_order: number;
+      created_at: string;
+    }>;
+
+    const attachments = attachmentRows.map((a) => ({
+      id: `db-${a.id}`,
+      chapterId: a.chapter_id,
+      category: a.category,
+      sectionId: a.section_id || '',
+      sectionTitle: a.section_title || '',
+      title: a.title || a.file_name,
+      description: a.description || '',
+      pageRange: a.page_range || '',
+      fileType: a.file_type,
+      mimeType: a.mime_type || (a.file_type === 'pdf' ? 'application/pdf' : 'image/jpeg'),
+      url: a.file_url,
+      fileName: a.file_name,
+      sizeBytes: a.size_bytes || 0,
+      sortOrder: a.sort_order ?? 0,
+      source: 'teacher' as const,
+      createdAt: a.created_at,
+    }));
+
+    res.json({
+      items,
+      attachments,
+      countsByChapter: Array.from(countsMap.values()),
+      totalCount,
+    });
+  });
+
+  const ALLOWED_CHAPTER_QA_ATTACHMENT_EXTS = new Set(['.pdf', '.png', '.jpg', '.jpeg', '.webp']);
+  const ALLOWED_CHAPTER_QA_ATTACHMENT_MIMES = new Set([
+    'application/pdf',
+    'image/png',
+    'image/jpeg',
+    'image/jpg',
+    'image/webp',
+  ]);
+
+  app.post(
+    '/api/chapter-section-qa/attachments',
+    requireTeacher,
+    upload.array('files', 12),
+    (req: AuthenticatedRequest, res: Response) => {
+      const user = req.user!;
+      const files = Array.isArray(req.files) ? (req.files as Express.Multer.File[]) : [];
+      const cleanupUploaded = () => {
+        for (const f of files) {
+          try {
+            if (f.path && fs.existsSync(f.path)) fs.unlinkSync(f.path);
+          } catch {
+            // ignore cleanup errors
+          }
+        }
+      };
+
+      const chapterId = Number(req.body?.chapterId);
+      const category = String(req.body?.category || '').trim();
+      const sectionId = String(req.body?.sectionId || '').trim().slice(0, 40);
+      const sectionTitle = String(req.body?.sectionTitle || '').trim().slice(0, 160);
+      const customTitle = String(req.body?.title || '').trim().slice(0, 180);
+      const description = String(req.body?.description || '').trim().slice(0, 400);
+      const pageRange = String(req.body?.pageRange || '').trim().slice(0, 60);
+
+      if (!Number.isInteger(chapterId) || chapterId < 1 || chapterId > 11) {
+        cleanupUploaded();
+        res.status(400).json({ error: 'Chapter ID must be between 1 and 11.' });
+        return;
+      }
+      if (!VALID_CHAPTER_QA_CATEGORIES.has(category)) {
+        cleanupUploaded();
+        res.status(400).json({ error: 'Category must be exercises, section_review, or chapter_review.' });
+        return;
+      }
+      if (files.length === 0) {
+        res.status(400).json({ error: 'Please select one or more PDF, PNG, JPG, or WebP files.' });
+        return;
+      }
+
+      for (const f of files) {
+        const ext = path.extname(f.originalname || '').toLowerCase();
+        const mime = String(f.mimetype || '').toLowerCase();
+        if (
+          !ALLOWED_CHAPTER_QA_ATTACHMENT_EXTS.has(ext) &&
+          !ALLOWED_CHAPTER_QA_ATTACHMENT_MIMES.has(mime)
+        ) {
+          cleanupUploaded();
+          res.status(400).json({
+            error: 'Only PDF, PNG, JPG, and WebP answer files are supported.',
+          });
+          return;
+        }
+      }
+
+      const insertStmt = db.prepare(
+        `INSERT INTO chapter_qa_attachments
+         (chapter_id, category, section_id, section_title, title, description, page_range,
+          file_type, mime_type, file_name, file_url, size_bytes, sort_order, created_by)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+
+      const createdAttachments: Array<Record<string, unknown>> = [];
+      const insertAll = db.transaction(() => {
+        files.forEach((f, idx) => {
+          const ext = path.extname(f.originalname || '').toLowerCase();
+          const mime = String(f.mimetype || '').toLowerCase();
+          const isPdf = ext === '.pdf' || mime === 'application/pdf';
+          const resolvedMime = isPdf
+            ? 'application/pdf'
+            : mime && mime.startsWith('image/') && !mime.includes('svg')
+            ? mime
+            : ext === '.png'
+            ? 'image/png'
+            : ext === '.webp'
+            ? 'image/webp'
+            : 'image/jpeg';
+          const safeOriginal = path.basename(f.originalname || (isPdf ? 'answer.pdf' : 'answer.jpg'));
+          const baseTitle = safeOriginal.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim();
+          const resolvedTitle =
+            files.length === 1 && customTitle
+              ? customTitle
+              : customTitle
+              ? `${customTitle} (${idx + 1})`
+              : baseTitle || safeOriginal;
+          const fileUrl = `/uploads/${f.filename}`;
+
+          const info = insertStmt.run(
+            chapterId,
+            category,
+            category === 'chapter_review' ? '' : sectionId,
+            category === 'chapter_review' ? '' : sectionTitle,
+            resolvedTitle,
+            description,
+            pageRange,
+            isPdf ? 'pdf' : 'image',
+            resolvedMime,
+            safeOriginal,
+            fileUrl,
+            f.size || 0,
+            idx,
+            user.id
+          );
+
+          createdAttachments.push({
+            id: `db-${info.lastInsertRowid}`,
+            chapterId,
+            category,
+            sectionId: category === 'chapter_review' ? '' : sectionId,
+            sectionTitle: category === 'chapter_review' ? '' : sectionTitle,
+            title: resolvedTitle,
+            description,
+            pageRange,
+            fileType: isPdf ? 'pdf' : 'image',
+            mimeType: resolvedMime,
+            url: fileUrl,
+            fileName: safeOriginal,
+            sizeBytes: f.size || 0,
+            sortOrder: idx,
+            source: 'teacher',
+            createdAt: new Date().toISOString(),
+          });
+        });
+      });
+
+      insertAll();
+      checkpointDatabase();
+      writeRecoverySnapshotSync('chapter-qa-attachments-added');
+      res.status(201).json({ attachments: createdAttachments });
+    }
+  );
+
+  app.delete(
+    '/api/chapter-section-qa/attachments/:id',
+    requireTeacher,
+    (req: AuthenticatedRequest, res: Response) => {
+      const rawId = String(req.params.id || '').replace(/^db-/, '');
+      const id = Number(rawId);
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: 'Invalid attachment ID.' });
+        return;
+      }
+      const existing = db
+        .prepare('SELECT id, file_url FROM chapter_qa_attachments WHERE id = ?')
+        .get(id) as { id: number; file_url: string } | undefined;
+      if (!existing) {
+        res.status(404).json({ error: 'Attachment not found.' });
+        return;
+      }
+      db.prepare('DELETE FROM chapter_qa_attachments WHERE id = ?').run(id);
+      if (existing.file_url && existing.file_url.startsWith('/uploads/')) {
+        const filePath = path.join(uploadsDir, path.basename(existing.file_url));
+        try {
+          if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+        } catch {
+          // ignore disk unlink error
+        }
+      }
+      checkpointDatabase();
+      writeRecoverySnapshotSync('chapter-qa-attachment-deleted');
+      res.json({ ok: true });
+    }
+  );
+
+  app.post('/api/chapter-section-qa', requireTeacher, (req: AuthenticatedRequest, res: Response) => {
+    const user = req.user!;
+    const chapterId = Number(req.body?.chapterId);
+    const category = String(req.body?.category || '').trim();
+    const sectionId = String(req.body?.sectionId || '').trim().slice(0, 40);
+    const sectionTitle = String(req.body?.sectionTitle || '').trim().slice(0, 160);
+    const sectionTitleKu = String(req.body?.sectionTitleKu || '').trim().slice(0, 160);
+    const sectionTitleAr = String(req.body?.sectionTitleAr || '').trim().slice(0, 160);
+    const questionText = String(req.body?.questionText || '').trim();
+    const questionTextKu = String(req.body?.questionTextKu || '').trim();
+    const questionTextAr = String(req.body?.questionTextAr || '').trim();
+    const answerText = String(req.body?.answerText || '').trim();
+    const answerTextKu = String(req.body?.answerTextKu || '').trim();
+    const answerTextAr = String(req.body?.answerTextAr || '').trim();
+    const explanationText = String(req.body?.explanationText || '').trim();
+    const explanationTextKu = String(req.body?.explanationTextKu || '').trim();
+    const explanationTextAr = String(req.body?.explanationTextAr || '').trim();
+    const sourceLabel = String(req.body?.sourceLabel || '').trim().slice(0, 120);
+    const sortOrderRaw = Number(req.body?.sortOrder ?? 0);
+    const sortOrder = Number.isFinite(sortOrderRaw) ? Math.round(sortOrderRaw) : 0;
+
+    if (!Number.isInteger(chapterId) || chapterId < 1 || chapterId > 11) {
+      res.status(400).json({ error: 'Chapter ID must be between 1 and 11.' });
+      return;
+    }
+    if (!VALID_CHAPTER_QA_CATEGORIES.has(category)) {
+      res.status(400).json({ error: 'Category must be exercises, section_review, or chapter_review.' });
+      return;
+    }
+    if (!questionText || !answerText) {
+      res.status(400).json({ error: 'Both question and answer are required.' });
+      return;
+    }
+
+    const result = db
+      .prepare(
+        `INSERT INTO chapter_section_qa
+         (chapter_id, category, section_id,
+          section_title, section_title_ku, section_title_ar,
+          question_text, question_text_ku, question_text_ar,
+          answer_text, answer_text_ku, answer_text_ar,
+          explanation_text, explanation_text_ku, explanation_text_ar,
+          source_label, sort_order, created_by)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        chapterId,
+        category,
+        category === 'chapter_review' ? '' : sectionId,
+        category === 'chapter_review' ? '' : sectionTitle,
+        category === 'chapter_review' ? '' : sectionTitleKu,
+        category === 'chapter_review' ? '' : sectionTitleAr,
+        questionText,
+        questionTextKu,
+        questionTextAr,
+        answerText,
+        answerTextKu,
+        answerTextAr,
+        explanationText,
+        explanationTextKu,
+        explanationTextAr,
+        sourceLabel,
+        sortOrder,
+        user.id
+      );
+
+    checkpointDatabase();
+    writeRecoverySnapshotSync('chapter-section-qa-added');
+    const created = db
+      .prepare('SELECT * FROM chapter_section_qa WHERE id = ?')
+      .get(result.lastInsertRowid) as RawChapterSectionQARow;
+    res.status(201).json({
+      item: formatChapterSectionQARow(created, normalizeLang(req.query.lang), true),
+    });
+  });
+
+  app.put('/api/chapter-section-qa/:id', requireTeacher, (req: AuthenticatedRequest, res: Response) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid Q&A ID.' });
+      return;
+    }
+    const existing = db
+      .prepare('SELECT * FROM chapter_section_qa WHERE id = ?')
+      .get(id) as RawChapterSectionQARow | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Chapter Q&A item not found.' });
+      return;
+    }
+
+    const chapterId = Number(req.body?.chapterId ?? existing.chapter_id);
+    const category = String(req.body?.category ?? existing.category).trim();
+    const sectionId = String(req.body?.sectionId ?? existing.section_id).trim().slice(0, 40);
+    const sectionTitle = String(req.body?.sectionTitle ?? existing.section_title).trim().slice(0, 160);
+    const sectionTitleKu =
+      req.body?.sectionTitleKu !== undefined
+        ? String(req.body.sectionTitleKu || '').trim().slice(0, 160)
+        : existing.section_title_ku || '';
+    const sectionTitleAr =
+      req.body?.sectionTitleAr !== undefined
+        ? String(req.body.sectionTitleAr || '').trim().slice(0, 160)
+        : existing.section_title_ar || '';
+    const questionText = String(req.body?.questionText ?? existing.question_text).trim();
+    const questionTextKu =
+      req.body?.questionTextKu !== undefined
+        ? String(req.body.questionTextKu || '').trim()
+        : existing.question_text_ku || '';
+    const questionTextAr =
+      req.body?.questionTextAr !== undefined
+        ? String(req.body.questionTextAr || '').trim()
+        : existing.question_text_ar || '';
+    const answerText = String(req.body?.answerText ?? existing.answer_text).trim();
+    const answerTextKu =
+      req.body?.answerTextKu !== undefined
+        ? String(req.body.answerTextKu || '').trim()
+        : existing.answer_text_ku || '';
+    const answerTextAr =
+      req.body?.answerTextAr !== undefined
+        ? String(req.body.answerTextAr || '').trim()
+        : existing.answer_text_ar || '';
+    const explanationText = String(req.body?.explanationText ?? existing.explanation_text).trim();
+    const explanationTextKu =
+      req.body?.explanationTextKu !== undefined
+        ? String(req.body.explanationTextKu || '').trim()
+        : existing.explanation_text_ku || '';
+    const explanationTextAr =
+      req.body?.explanationTextAr !== undefined
+        ? String(req.body.explanationTextAr || '').trim()
+        : existing.explanation_text_ar || '';
+    const sourceLabel = String(req.body?.sourceLabel ?? existing.source_label).trim().slice(0, 120);
+    const sortOrderRaw = Number(req.body?.sortOrder ?? existing.sort_order ?? 0);
+    const sortOrder = Number.isFinite(sortOrderRaw) ? Math.round(sortOrderRaw) : 0;
+
+    if (!Number.isInteger(chapterId) || chapterId < 1 || chapterId > 11) {
+      res.status(400).json({ error: 'Chapter ID must be between 1 and 11.' });
+      return;
+    }
+    if (!VALID_CHAPTER_QA_CATEGORIES.has(category)) {
+      res.status(400).json({ error: 'Category must be exercises, section_review, or chapter_review.' });
+      return;
+    }
+    if (!questionText || !answerText) {
+      res.status(400).json({ error: 'Both question and answer are required.' });
+      return;
+    }
+
+    db.prepare(
+      `UPDATE chapter_section_qa
+       SET chapter_id = ?, category = ?, section_id = ?,
+           section_title = ?, section_title_ku = ?, section_title_ar = ?,
+           question_text = ?, question_text_ku = ?, question_text_ar = ?,
+           answer_text = ?, answer_text_ku = ?, answer_text_ar = ?,
+           explanation_text = ?, explanation_text_ku = ?, explanation_text_ar = ?,
+           source_label = ?, sort_order = ?, updated_at = datetime('now')
+       WHERE id = ?`
+    ).run(
+      chapterId,
+      category,
+      category === 'chapter_review' ? '' : sectionId,
+      category === 'chapter_review' ? '' : sectionTitle,
+      category === 'chapter_review' ? '' : sectionTitleKu,
+      category === 'chapter_review' ? '' : sectionTitleAr,
+      questionText,
+      questionTextKu,
+      questionTextAr,
+      answerText,
+      answerTextKu,
+      answerTextAr,
+      explanationText,
+      explanationTextKu,
+      explanationTextAr,
+      sourceLabel,
+      sortOrder,
+      id
+    );
+
+    checkpointDatabase();
+    writeRecoverySnapshotSync('chapter-section-qa-updated');
+    const updated = db
+      .prepare('SELECT * FROM chapter_section_qa WHERE id = ?')
+      .get(id) as RawChapterSectionQARow;
+    res.json({
+      item: formatChapterSectionQARow(updated, normalizeLang(req.query.lang), true),
+    });
+  });
+
+  app.delete('/api/chapter-section-qa/:id', requireTeacher, (req: AuthenticatedRequest, res: Response) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid Q&A ID.' });
+      return;
+    }
+    const result = db.prepare('DELETE FROM chapter_section_qa WHERE id = ?').run(id);
+    if (result.changes === 0) {
+      res.status(404).json({ error: 'Chapter Q&A item not found.' });
+      return;
+    }
+    checkpointDatabase();
+    writeRecoverySnapshotSync('chapter-section-qa-deleted');
+    res.json({ ok: true });
+  });
+
   // ---------------- ASK YOUR TEACHER MESSAGING ----------------
   app.get('/api/messages/threads', requireAuth, (req: AuthenticatedRequest, res: Response) => {
     const user = req.user!;
@@ -6677,6 +7344,34 @@ async function startServer() {
     res.sendFile(textbookPdfPath, { acceptRanges: true });
   });
 
+  // Serve Chapter & Section Q&A static PDFs/images directly BEFORE Vite/SPA fallback in BOTH dev and prod
+  const chapterQaPublicDir = path.resolve(process.cwd(), 'public/chapter-qa');
+  if (fs.existsSync(chapterQaPublicDir)) {
+    app.use(
+      '/chapter-qa',
+      express.static(chapterQaPublicDir, {
+        acceptRanges: true,
+        setHeaders: (res, filePath) => {
+          const ext = path.extname(filePath).toLowerCase();
+          res.setHeader('Accept-Ranges', 'bytes');
+          res.setHeader('Cache-Control', 'public, max-age=86400, stale-while-revalidate=604800');
+          if (ext === '.pdf') {
+            res.setHeader('Content-Type', 'application/pdf');
+          } else if (ext === '.png') {
+            res.setHeader('Content-Type', 'image/png');
+          } else if (ext === '.jpg' || ext === '.jpeg') {
+            res.setHeader('Content-Type', 'image/jpeg');
+          } else if (ext === '.webp') {
+            res.setHeader('Content-Type', 'image/webp');
+          }
+        },
+      }),
+      (_req: Request, res: Response) => {
+        res.status(404).end();
+      }
+    );
+  }
+
   app.use((req, res, next) => {
     if (req.path === '/sw.js' || req.path === '/manifest.webmanifest') {
       res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
@@ -6711,6 +7406,8 @@ async function startServer() {
           const baseName = path.basename(filePath);
           if (baseName === 'sw.js' || baseName === 'manifest.webmanifest' || baseName === 'index.html') {
             res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+          } else if (filePath.includes(`${path.sep}chapter-qa${path.sep}`)) {
+            res.setHeader('Cache-Control', 'public, max-age=86400, stale-while-revalidate=604800');
           }
           if (baseName === 'sw.js') {
             res.setHeader('Service-Worker-Allowed', '/');
@@ -6718,6 +7415,9 @@ async function startServer() {
         },
       })
     );
+    app.use('/chapter-qa', (_req: Request, res: Response) => {
+      res.status(404).end();
+    });
     app.get('*', (_req, res) => {
       res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
       res.sendFile(path.join(distDir, 'index.html'));

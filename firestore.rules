@@ -101,43 +101,43 @@ service cloud.firestore {
           'createdAt',
           'updatedAt'
         ]) &&
-        data.uid is string && data.uid == userId && isValidId(data.uid) &&
+        data.uid == userId &&
         data.name is string && data.name.size() >= 2 && data.name.size() <= 120 &&
         data.email is string && data.email.size() >= 3 && data.email.size() <= 180 &&
         data.role in ['student', 'teacher'] &&
         data.isAdmin is bool &&
-        (!data.keys().hasAny(['grade']) || (data.grade is string && data.grade.size() <= 40)) &&
-        (!data.keys().hasAny(['bio']) || (data.bio is string && data.bio.size() <= 500)) &&
-        (!data.keys().hasAny(['birthday']) || (data.birthday is string && data.birthday.size() <= 20)) &&
-        (!data.keys().hasAny(['avatarUrl']) || (data.avatarUrl is string && data.avatarUrl.size() <= 200000)) &&
-        (!data.keys().hasAny(['notificationsEnabled']) || data.notificationsEnabled is bool) &&
-        (!data.keys().hasAny(['notifPromptStatus']) || (data.notifPromptStatus is string && data.notifPromptStatus in ['', 'allowed', 'denied'])) &&
-        (!data.keys().hasAny(['totalPoints']) || (data.totalPoints is number && data.totalPoints >= 0 && data.totalPoints <= 1000000)) &&
-        (!data.keys().hasAny(['quizPoints']) || (data.quizPoints is number && data.quizPoints >= 0 && data.quizPoints <= 1000000)) &&
-        (!data.keys().hasAny(['activityPoints']) || (data.activityPoints is number && data.activityPoints >= 0 && data.activityPoints <= 1000000)) &&
-        (!data.keys().hasAny(['quizzesCompleted']) || (data.quizzesCompleted is number && data.quizzesCompleted >= 0 && data.quizzesCompleted <= 100000)) &&
-        (!data.keys().hasAny(['correctAnswers']) || (data.correctAnswers is number && data.correctAnswers >= 0 && data.correctAnswers <= 1000000)) &&
-        (!data.keys().hasAny(['questionsAnswered']) || (data.questionsAnswered is number && data.questionsAnswered >= 0 && data.questionsAnswered <= 1000000)) &&
-        (!data.keys().hasAny(['avgScorePercent']) || (data.avgScorePercent is number && data.avgScorePercent >= 0 && data.avgScorePercent <= 100)) &&
-        (!data.keys().hasAny(['bestScorePercent']) || (data.bestScorePercent is number && data.bestScorePercent >= 0 && data.bestScorePercent <= 100)) &&
-        (!data.keys().hasAny(['fairScore']) || (data.fairScore is number && data.fairScore >= 0 && data.fairScore <= 100)) &&
-        (!data.keys().hasAny(['activityScore']) || (data.activityScore is number && data.activityScore >= 0 && data.activityScore <= 10000000)) &&
-        (!data.keys().hasAny(['total_points_v2']) || (data.total_points_v2 is number && data.total_points_v2 >= 0 && data.total_points_v2 <= 1000000)) &&
-        (!data.keys().hasAny(['quiz_points_v2']) || (data.quiz_points_v2 is number && data.quiz_points_v2 >= 0 && data.quiz_points_v2 <= 1000000)) &&
-        (!data.keys().hasAny(['activity_points_v2']) || (data.activity_points_v2 is number && data.activity_points_v2 >= 0 && data.activity_points_v2 <= 1000000)) &&
-        (!data.keys().hasAny(['quiz_attempt_count_v2']) || (data.quiz_attempt_count_v2 is number && data.quiz_attempt_count_v2 >= 0 && data.quiz_attempt_count_v2 <= 100000)) &&
-        (!data.keys().hasAny(['questions_answered_v2']) || (data.questions_answered_v2 is number && data.questions_answered_v2 >= 0 && data.questions_answered_v2 <= 1000000)) &&
-        (!data.keys().hasAny(['correct_answers_v2']) || (data.correct_answers_v2 is number && data.correct_answers_v2 >= 0 && data.correct_answers_v2 <= 1000000)) &&
-        (!data.keys().hasAny(['avg_score_percent_v2']) || (data.avg_score_percent_v2 is number && data.avg_score_percent_v2 >= 0 && data.avg_score_percent_v2 <= 100)) &&
-        (!data.keys().hasAny(['best_score_percent_v2']) || (data.best_score_percent_v2 is number && data.best_score_percent_v2 >= 0 && data.best_score_percent_v2 <= 100)) &&
-        (!data.keys().hasAny(['fair_score_v2']) || (data.fair_score_v2 is number && data.fair_score_v2 >= 0 && data.fair_score_v2 <= 100)) &&
-        (!data.keys().hasAny(['activity_score_v2']) || (data.activity_score_v2 is number && data.activity_score_v2 >= 0 && data.activity_score_v2 <= 10000000)) &&
-        (!data.keys().hasAny(['state_version_v2']) || (data.state_version_v2 is number && data.state_version_v2 >= 0 && data.state_version_v2 <= 100000000)) &&
-        (!data.keys().hasAny(['updated_at_ms']) || (data.updated_at_ms is number && data.updated_at_ms >= 0 && data.updated_at_ms <= 9999999999999)) &&
-        (!data.keys().hasAny(['isRestricted']) || data.isRestricted is bool) &&
-        (!data.keys().hasAny(['restrictionReason']) || (data.restrictionReason is string && data.restrictionReason.size() <= 300)) &&
-        (!data.keys().hasAny(['lastLoginAt']) || (data.lastLoginAt is string && data.lastLoginAt.size() <= 64)) &&
-        (!data.keys().hasAny(['lastActiveAt']) || (data.lastActiveAt is string && data.lastActiveAt.size() <= 64)) &&
+        (!('grade' in data) || (data.grade is string && data.grade.size() <= 40)) &&
+        (!('bio' in data) || (data.bio is string && data.bio.size() <= 500)) &&
+        (!('birthday' in data) || (data.birthday is string && data.birthday.size() <= 20)) &&
+        (!('avatarUrl' in data) || (data.avatarUrl is string && data.avatarUrl.size() <= 200000)) &&
+        (!('notificationsEnabled' in data) || data.notificationsEnabled is bool) &&
+        (!('notifPromptStatus' in data) || (data.notifPromptStatus is string && data.notifPromptStatus in ['', 'allowed', 'denied'])) &&
+        (!('totalPoints' in data) || (data.totalPoints is number && data.totalPoints >= 0)) &&
+        (!('quizPoints' in data) || data.quizPoints is number) &&
+        (!('activityPoints' in data) || data.activityPoints is number) &&
+        (!('quizzesCompleted' in data) || (data.quizzesCompleted is number && data.quizzesCompleted >= 0)) &&
+        (!('correctAnswers' in data) || (data.correctAnswers is number && data.correctAnswers >= 0)) &&
+        (!('questionsAnswered' in data) || data.questionsAnswered is number) &&
+        (!('avgScorePercent' in data) || (data.avgScorePercent is number && data.avgScorePercent >= 0 && data.avgScorePercent <= 100)) &&
+        (!('bestScorePercent' in data) || (data.bestScorePercent is number && data.bestScorePercent >= 0 && data.bestScorePercent <= 100)) &&
+        (!('fairScore' in data) || (data.fairScore is number && data.fairScore >= 0 && data.fairScore <= 100)) &&
+        (!('activityScore' in data) || data.activityScore is number) &&
+        (!('total_points_v2' in data) || (data.total_points_v2 is number && data.total_points_v2 >= 0)) &&
+        (!('quiz_points_v2' in data) || data.quiz_points_v2 is number) &&
+        (!('activity_points_v2' in data) || data.activity_points_v2 is number) &&
+        (!('quiz_attempt_count_v2' in data) || data.quiz_attempt_count_v2 is number) &&
+        (!('questions_answered_v2' in data) || data.questions_answered_v2 is number) &&
+        (!('correct_answers_v2' in data) || data.correct_answers_v2 is number) &&
+        (!('avg_score_percent_v2' in data) || (data.avg_score_percent_v2 is number && data.avg_score_percent_v2 >= 0 && data.avg_score_percent_v2 <= 100)) &&
+        (!('best_score_percent_v2' in data) || (data.best_score_percent_v2 is number && data.best_score_percent_v2 >= 0 && data.best_score_percent_v2 <= 100)) &&
+        (!('fair_score_v2' in data) || (data.fair_score_v2 is number && data.fair_score_v2 >= 0 && data.fair_score_v2 <= 100)) &&
+        (!('activity_score_v2' in data) || data.activity_score_v2 is number) &&
+        (!('state_version_v2' in data) || data.state_version_v2 is number) &&
+        (!('updated_at_ms' in data) || data.updated_at_ms is number) &&
+        (!('isRestricted' in data) || data.isRestricted is bool) &&
+        (!('restrictionReason' in data) || (data.restrictionReason is string && data.restrictionReason.size() <= 300)) &&
+        (!('lastLoginAt' in data) || (data.lastLoginAt is string && data.lastLoginAt.size() <= 64)) &&
+        (!('lastActiveAt' in data) || (data.lastActiveAt is string && data.lastActiveAt.size() <= 64)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -214,34 +214,34 @@ service cloud.firestore {
           'lastActiveAt',
           'updatedAt'
         ]) &&
-        data.uid is string && data.uid == userId && isValidId(data.uid) &&
+        data.uid == userId &&
         data.name is string && data.name.size() >= 2 && data.name.size() <= 120 &&
-        (!data.keys().hasAny(['grade']) || (data.grade is string && data.grade.size() <= 40)) &&
-        (!data.keys().hasAny(['avatarUrl']) || (data.avatarUrl is string && data.avatarUrl.size() <= 200000)) &&
+        (!('grade' in data) || (data.grade is string && data.grade.size() <= 40)) &&
+        (!('avatarUrl' in data) || (data.avatarUrl is string && data.avatarUrl.size() <= 200000)) &&
         data.role == 'student' &&
-        data.totalPoints is number && data.totalPoints >= 0 && data.totalPoints <= 1000000 &&
-        (!data.keys().hasAny(['quizPoints']) || (data.quizPoints is number && data.quizPoints >= 0 && data.quizPoints <= 1000000)) &&
-        (!data.keys().hasAny(['activityPoints']) || (data.activityPoints is number && data.activityPoints >= 0 && data.activityPoints <= 1000000)) &&
-        data.quizzesCompleted is number && data.quizzesCompleted >= 0 && data.quizzesCompleted <= 100000 &&
-        data.correctAnswers is number && data.correctAnswers >= 0 && data.correctAnswers <= 1000000 &&
-        (!data.keys().hasAny(['questionsAnswered']) || (data.questionsAnswered is number && data.questionsAnswered >= 0 && data.questionsAnswered <= 1000000)) &&
-        (!data.keys().hasAny(['avgScorePercent']) || (data.avgScorePercent is number && data.avgScorePercent >= 0 && data.avgScorePercent <= 100)) &&
-        (!data.keys().hasAny(['bestScorePercent']) || (data.bestScorePercent is number && data.bestScorePercent >= 0 && data.bestScorePercent <= 100)) &&
-        (!data.keys().hasAny(['fairScore']) || (data.fairScore is number && data.fairScore >= 0 && data.fairScore <= 100)) &&
-        (!data.keys().hasAny(['activityScore']) || (data.activityScore is number && data.activityScore >= 0 && data.activityScore <= 10000000)) &&
-        (!data.keys().hasAny(['total_points_v2']) || (data.total_points_v2 is number && data.total_points_v2 >= 0 && data.total_points_v2 <= 1000000)) &&
-        (!data.keys().hasAny(['quiz_points_v2']) || (data.quiz_points_v2 is number && data.quiz_points_v2 >= 0 && data.quiz_points_v2 <= 1000000)) &&
-        (!data.keys().hasAny(['activity_points_v2']) || (data.activity_points_v2 is number && data.activity_points_v2 >= 0 && data.activity_points_v2 <= 1000000)) &&
-        (!data.keys().hasAny(['quiz_attempt_count_v2']) || (data.quiz_attempt_count_v2 is number && data.quiz_attempt_count_v2 >= 0 && data.quiz_attempt_count_v2 <= 100000)) &&
-        (!data.keys().hasAny(['questions_answered_v2']) || (data.questions_answered_v2 is number && data.questions_answered_v2 >= 0 && data.questions_answered_v2 <= 1000000)) &&
-        (!data.keys().hasAny(['correct_answers_v2']) || (data.correct_answers_v2 is number && data.correct_answers_v2 >= 0 && data.correct_answers_v2 <= 1000000)) &&
-        (!data.keys().hasAny(['avg_score_percent_v2']) || (data.avg_score_percent_v2 is number && data.avg_score_percent_v2 >= 0 && data.avg_score_percent_v2 <= 100)) &&
-        (!data.keys().hasAny(['best_score_percent_v2']) || (data.best_score_percent_v2 is number && data.best_score_percent_v2 >= 0 && data.best_score_percent_v2 <= 100)) &&
-        (!data.keys().hasAny(['fair_score_v2']) || (data.fair_score_v2 is number && data.fair_score_v2 >= 0 && data.fair_score_v2 <= 100)) &&
-        (!data.keys().hasAny(['activity_score_v2']) || (data.activity_score_v2 is number && data.activity_score_v2 >= 0 && data.activity_score_v2 <= 10000000)) &&
-        (!data.keys().hasAny(['state_version_v2']) || (data.state_version_v2 is number && data.state_version_v2 >= 0 && data.state_version_v2 <= 100000000)) &&
-        (!data.keys().hasAny(['updated_at_ms']) || (data.updated_at_ms is number && data.updated_at_ms >= 0 && data.updated_at_ms <= 9999999999999)) &&
-        (!data.keys().hasAny(['lastActiveAt']) || (data.lastActiveAt is string && data.lastActiveAt.size() <= 64)) &&
+        data.totalPoints is number && data.totalPoints >= 0 &&
+        (!('quizPoints' in data) || data.quizPoints is number) &&
+        (!('activityPoints' in data) || data.activityPoints is number) &&
+        data.quizzesCompleted is number && data.quizzesCompleted >= 0 &&
+        data.correctAnswers is number && data.correctAnswers >= 0 &&
+        (!('questionsAnswered' in data) || data.questionsAnswered is number) &&
+        (!('avgScorePercent' in data) || (data.avgScorePercent is number && data.avgScorePercent >= 0 && data.avgScorePercent <= 100)) &&
+        (!('bestScorePercent' in data) || (data.bestScorePercent is number && data.bestScorePercent >= 0 && data.bestScorePercent <= 100)) &&
+        (!('fairScore' in data) || (data.fairScore is number && data.fairScore >= 0 && data.fairScore <= 100)) &&
+        (!('activityScore' in data) || data.activityScore is number) &&
+        (!('total_points_v2' in data) || (data.total_points_v2 is number && data.total_points_v2 >= 0)) &&
+        (!('quiz_points_v2' in data) || data.quiz_points_v2 is number) &&
+        (!('activity_points_v2' in data) || data.activity_points_v2 is number) &&
+        (!('quiz_attempt_count_v2' in data) || data.quiz_attempt_count_v2 is number) &&
+        (!('questions_answered_v2' in data) || data.questions_answered_v2 is number) &&
+        (!('correct_answers_v2' in data) || data.correct_answers_v2 is number) &&
+        (!('avg_score_percent_v2' in data) || (data.avg_score_percent_v2 is number && data.avg_score_percent_v2 >= 0 && data.avg_score_percent_v2 <= 100)) &&
+        (!('best_score_percent_v2' in data) || (data.best_score_percent_v2 is number && data.best_score_percent_v2 >= 0 && data.best_score_percent_v2 <= 100)) &&
+        (!('fair_score_v2' in data) || (data.fair_score_v2 is number && data.fair_score_v2 >= 0 && data.fair_score_v2 <= 100)) &&
+        (!('activity_score_v2' in data) || data.activity_score_v2 is number) &&
+        (!('state_version_v2' in data) || data.state_version_v2 is number) &&
+        (!('updated_at_ms' in data) || data.updated_at_ms is number) &&
+        (!('lastActiveAt' in data) || (data.lastActiveAt is string && data.lastActiveAt.size() <= 64)) &&
         data.updatedAt is timestamp;
     }
 
@@ -279,19 +279,19 @@ service cloud.firestore {
           'createdAtIso',
           'updatedAt'
         ]) &&
-        data.accountKey is string && data.accountKey == accountKey && isValidId(data.accountKey) &&
+        data.accountKey == accountKey &&
         data.email is string && data.email.size() >= 3 && data.email.size() <= 180 &&
         data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
         data.role in ['student', 'teacher'] &&
         data.isAdmin is bool &&
         data.passwordHash is string && data.passwordHash.size() >= 1 && data.passwordHash.size() <= 200 &&
-        (!data.keys().hasAny(['grade']) || (data.grade is string && data.grade.size() <= 40)) &&
-        (!data.keys().hasAny(['bio']) || (data.bio is string && data.bio.size() <= 500)) &&
-        (!data.keys().hasAny(['birthday']) || (data.birthday is string && data.birthday.size() <= 20)) &&
-        (!data.keys().hasAny(['avatarUrl']) || (data.avatarUrl is string && data.avatarUrl.size() <= 200000)) &&
-        (!data.keys().hasAny(['notifPromptStatus']) || (data.notifPromptStatus is string && data.notifPromptStatus in ['', 'allowed', 'denied'])) &&
-        (!data.keys().hasAny(['notificationsEnabled']) || data.notificationsEnabled is bool) &&
-        (!data.keys().hasAny(['createdAtIso']) || (data.createdAtIso is string && data.createdAtIso.size() <= 64)) &&
+        (!('grade' in data) || (data.grade is string && data.grade.size() <= 40)) &&
+        (!('bio' in data) || (data.bio is string && data.bio.size() <= 500)) &&
+        (!('birthday' in data) || (data.birthday is string && data.birthday.size() <= 20)) &&
+        (!('avatarUrl' in data) || (data.avatarUrl is string && data.avatarUrl.size() <= 200000)) &&
+        (!('notifPromptStatus' in data) || (data.notifPromptStatus is string && data.notifPromptStatus in ['', 'allowed', 'denied'])) &&
+        (!('notificationsEnabled' in data) || data.notificationsEnabled is bool) &&
+        (!('createdAtIso' in data) || (data.createdAtIso is string && data.createdAtIso.size() <= 64)) &&
         data.updatedAt is timestamp;
     }
 
@@ -312,18 +312,18 @@ service cloud.firestore {
           'lastActiveAtIso',
           'updatedAt'
         ]) &&
-        data.uid is string && data.uid == userId && isValidId(data.uid) &&
-        (!data.keys().hasAny(['numericId']) || data.numericId is number) &&
+        data.uid == userId &&
+        (!('numericId' in data) || data.numericId is number) &&
         data.name is string && data.name.size() >= 2 && data.name.size() <= 120 &&
         data.role in ['student', 'teacher'] &&
         data.isAdmin is bool &&
-        (!data.keys().hasAny(['grade']) || (data.grade is string && data.grade.size() <= 40)) &&
-        (!data.keys().hasAny(['avatarUrl']) || (data.avatarUrl is string && data.avatarUrl.size() <= 200000)) &&
-        (!data.keys().hasAny(['bio']) || (data.bio is string && data.bio.size() <= 500)) &&
+        (!('grade' in data) || (data.grade is string && data.grade.size() <= 40)) &&
+        (!('avatarUrl' in data) || (data.avatarUrl is string && data.avatarUrl.size() <= 200000)) &&
+        (!('bio' in data) || (data.bio is string && data.bio.size() <= 500)) &&
         data.online is bool &&
-        (!data.keys().hasAny(['currentSection']) || (data.currentSection is string && data.currentSection.size() <= 40)) &&
-        (!data.keys().hasAny(['isRestricted']) || data.isRestricted is bool) &&
-        (!data.keys().hasAny(['lastActiveAtIso']) || (data.lastActiveAtIso is string && data.lastActiveAtIso.size() <= 64)) &&
+        (!('currentSection' in data) || (data.currentSection is string && data.currentSection.size() <= 40)) &&
+        (!('isRestricted' in data) || data.isRestricted is bool) &&
+        (!('lastActiveAtIso' in data) || (data.lastActiveAtIso is string && data.lastActiveAtIso.size() <= 64)) &&
         data.updatedAt is timestamp;
     }
 
@@ -381,21 +381,21 @@ service cloud.firestore {
           'objectPosition',
           'updatedAt'
         ]) &&
-        data.bannerId is string && data.bannerId == bannerId && isValidId(data.bannerId) &&
+        data.bannerId == bannerId &&
         data.sortOrder is number && data.sortOrder >= 0 && data.sortOrder <= 50 &&
         data.scope == 'public' &&
         data.src is string && data.src.size() >= 1 && data.src.size() <= 280000 &&
         data.alt is string && data.alt.size() >= 1 && data.alt.size() <= 180 &&
-        (!data.keys().hasAny(['altKu']) || (data.altKu is string && data.altKu.size() <= 180)) &&
-        (!data.keys().hasAny(['altAr']) || (data.altAr is string && data.altAr.size() <= 180)) &&
-        (!data.keys().hasAny(['caption']) || (data.caption is string && data.caption.size() <= 140)) &&
-        (!data.keys().hasAny(['captionKu']) || (data.captionKu is string && data.captionKu.size() <= 140)) &&
-        (!data.keys().hasAny(['captionAr']) || (data.captionAr is string && data.captionAr.size() <= 140)) &&
-        (!data.keys().hasAny(['subtitle']) || (data.subtitle is string && data.subtitle.size() <= 160)) &&
-        (!data.keys().hasAny(['subtitleKu']) || (data.subtitleKu is string && data.subtitleKu.size() <= 160)) &&
-        (!data.keys().hasAny(['subtitleAr']) || (data.subtitleAr is string && data.subtitleAr.size() <= 160)) &&
-        (!data.keys().hasAny(['link']) || (data.link is string && data.link.size() <= 500)) &&
-        (!data.keys().hasAny(['objectPosition']) || (data.objectPosition is string && data.objectPosition.size() <= 40)) &&
+        (!('altKu' in data) || (data.altKu is string && data.altKu.size() <= 180)) &&
+        (!('altAr' in data) || (data.altAr is string && data.altAr.size() <= 180)) &&
+        (!('caption' in data) || (data.caption is string && data.caption.size() <= 140)) &&
+        (!('captionKu' in data) || (data.captionKu is string && data.captionKu.size() <= 140)) &&
+        (!('captionAr' in data) || (data.captionAr is string && data.captionAr.size() <= 140)) &&
+        (!('subtitle' in data) || (data.subtitle is string && data.subtitle.size() <= 160)) &&
+        (!('subtitleKu' in data) || (data.subtitleKu is string && data.subtitleKu.size() <= 160)) &&
+        (!('subtitleAr' in data) || (data.subtitleAr is string && data.subtitleAr.size() <= 160)) &&
+        (!('link' in data) || (data.link is string && data.link.size() <= 500)) &&
+        (!('objectPosition' in data) || (data.objectPosition is string && data.objectPosition.size() <= 40)) &&
         data.updatedAt is timestamp;
     }
 
@@ -408,9 +408,9 @@ service cloud.firestore {
           'reason',
           'revokedAt'
         ]) &&
-        data.revocationKey is string && data.revocationKey == revocationKey && isValidId(data.revocationKey) &&
-        (!data.keys().hasAny(['targetUid']) || (data.targetUid is string && data.targetUid.size() <= 128)) &&
-        (!data.keys().hasAny(['accountKey']) || (data.accountKey is string && data.accountKey.size() <= 128)) &&
+        data.revocationKey == revocationKey &&
+        (!('targetUid' in data) || (data.targetUid is string && data.targetUid.size() <= 128)) &&
+        (!('accountKey' in data) || (data.accountKey is string && data.accountKey.size() <= 128)) &&
         data.reason in ['account_deleted', 'account_disabled'] &&
         data.revokedAt is timestamp;
     }
@@ -442,18 +442,18 @@ service cloud.firestore {
           'createdAtIso',
           'createdAt'
         ]) &&
-        data.announcementId is string && data.announcementId == announcementId && isValidId(data.announcementId) &&
+        data.announcementId == announcementId &&
         data.numericId is number && data.numericId >= 1 &&
         data.scope == 'school' &&
         data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
         data.content is string && data.content.size() >= 1 && data.content.size() <= 8000 &&
         data.type in ['announcement', 'material'] &&
-        data.authorUid is string && isValidId(data.authorUid) &&
+        isValidId(data.authorUid) &&
         data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 120 &&
-        (!data.keys().hasAny(['attachmentName']) || (data.attachmentName is string && data.attachmentName.size() <= 200)) &&
-        (!data.keys().hasAny(['attachmentUrl']) || (data.attachmentUrl is string && data.attachmentUrl.size() <= 260000)) &&
-        (!data.keys().hasAny(['attachmentMime']) || (data.attachmentMime is string && data.attachmentMime.size() <= 120)) &&
-        (!data.keys().hasAny(['createdAtIso']) || (data.createdAtIso is string && data.createdAtIso.size() <= 64)) &&
+        (!('attachmentName' in data) || (data.attachmentName is string && data.attachmentName.size() <= 200)) &&
+        (!('attachmentUrl' in data) || (data.attachmentUrl is string && data.attachmentUrl.size() <= 260000)) &&
+        (!('attachmentMime' in data) || (data.attachmentMime is string && data.attachmentMime.size() <= 120)) &&
+        (!('createdAtIso' in data) || (data.createdAtIso is string && data.createdAtIso.size() <= 64)) &&
         data.createdAt is timestamp;
     }
 
@@ -491,10 +491,10 @@ service cloud.firestore {
           'createdAtIso',
           'createdAt'
         ]) &&
-        data.messageId is string && data.messageId == messageId && isValidId(data.messageId) &&
+        data.messageId == messageId &&
         data.numericId is number && data.numericId >= 1 &&
-        data.senderUid is string && isValidId(data.senderUid) &&
-        data.recipientUid is string && isValidId(data.recipientUid) &&
+        isValidId(data.senderUid) &&
+        isValidId(data.recipientUid) &&
         data.participants is list &&
         data.participants.size() == 2 &&
         data.participants[0] is string &&
@@ -504,17 +504,17 @@ service cloud.firestore {
         data.senderNumericId is number && data.senderNumericId >= 1 &&
         data.recipientNumericId is number && data.recipientNumericId >= 1 &&
         data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 120 &&
-        (!data.keys().hasAny(['senderAvatarUrl']) || (data.senderAvatarUrl is string && data.senderAvatarUrl.size() <= 200000)) &&
+        (!('senderAvatarUrl' in data) || (data.senderAvatarUrl is string && data.senderAvatarUrl.size() <= 200000)) &&
         data.senderRole in ['student', 'teacher'] &&
         data.recipientName is string && data.recipientName.size() >= 1 && data.recipientName.size() <= 120 &&
         data.messageText is string && data.messageText.size() <= 4000 &&
-        (!data.keys().hasAny(['attachmentName']) || (data.attachmentName is string && data.attachmentName.size() <= 200)) &&
-        (!data.keys().hasAny(['attachmentUrl']) || (data.attachmentUrl is string && data.attachmentUrl.size() <= 260000)) &&
-        (!data.keys().hasAny(['attachmentMime']) || (data.attachmentMime is string && data.attachmentMime.size() <= 120)) &&
-        (!data.keys().hasAny(['createdAtIso']) || (data.createdAtIso is string && data.createdAtIso.size() <= 64)) &&
+        (!('attachmentName' in data) || (data.attachmentName is string && data.attachmentName.size() <= 200)) &&
+        (!('attachmentUrl' in data) || (data.attachmentUrl is string && data.attachmentUrl.size() <= 260000)) &&
+        (!('attachmentMime' in data) || (data.attachmentMime is string && data.attachmentMime.size() <= 120)) &&
+        (!('createdAtIso' in data) || (data.createdAtIso is string && data.createdAtIso.size() <= 64)) &&
         (
           data.messageText.size() > 0 ||
-          (data.keys().hasAny(['attachmentUrl']) && data.attachmentUrl is string && data.attachmentUrl.size() > 0)
+          ('attachmentUrl' in data && data.attachmentUrl is string && data.attachmentUrl.size() > 0)
         ) &&
         data.createdAt is timestamp;
     }
@@ -543,12 +543,12 @@ service cloud.firestore {
           'createdAt',
           'updatedAt'
         ]) &&
-        data.tokenHash is string && data.tokenHash == tokenHash && isValidId(data.tokenHash) &&
-        data.uid is string && isValidId(data.uid) &&
+        data.tokenHash == tokenHash &&
+        isValidId(data.uid) &&
         data.token is string && data.token.size() >= 16 && data.token.size() <= 512 &&
         data.role in ['student', 'teacher'] &&
         data.lang in ['en', 'ku', 'ar'] &&
-        (!data.keys().hasAny(['platform']) || (data.platform is string && data.platform.size() <= 40)) &&
+        (!('platform' in data) || (data.platform is string && data.platform.size() <= 40)) &&
         data.notificationsEnabled is bool &&
         data.updatedAtMs is number && data.updatedAtMs >= 0 && data.updatedAtMs <= 9999999999999 &&
         data.createdAt is timestamp &&
@@ -558,51 +558,51 @@ service cloud.firestore {
     // 1. Private User Accounts (/users/{userId}) - PII isolated to Owner or Admin
     match /users/{userId} {
       allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
-      allow list: if isAdmin() && resource.data.role in ['student', 'teacher'];
+      allow list: if isAdmin();
 
       allow create: if isValidId(userId) &&
-        isValidUserAccount(incoming(), userId) &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time &&
+        isValidUserAccount(request.resource.data, userId) &&
+        request.resource.data.createdAt == request.time &&
+        request.resource.data.updatedAt == request.time &&
         (
           (
             isOwner(userId) &&
             request.auth.token.email is string &&
-            incoming().email.lower() == request.auth.token.email.lower() &&
+            request.resource.data.email.lower() == request.auth.token.email.lower() &&
             (
               isMainAdminEmail()
-                ? (incoming().role == 'teacher' && incoming().isAdmin == true)
-                : (incoming().role == 'student' && incoming().isAdmin == false && incoming().email.lower() != 'mohamdm791@gmail.com')
+                ? (request.resource.data.role == 'teacher' && request.resource.data.isAdmin == true)
+                : (request.resource.data.role == 'student' && request.resource.data.isAdmin == false && request.resource.data.email.lower() != 'mohamdm791@gmail.com')
             )
           ) ||
           isAdmin()
         );
 
       allow update: if isValidId(userId) &&
-        isValidUserAccount(incoming(), userId) &&
-        incoming().uid == existing().uid &&
-        incoming().email == existing().email &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time &&
+        isValidUserAccount(request.resource.data, userId) &&
+        (!('uid' in resource.data) || request.resource.data.uid == resource.data.uid) &&
+        (!('email' in resource.data) || request.resource.data.email == resource.data.email) &&
+        (!('createdAt' in resource.data) || request.resource.data.createdAt == resource.data.createdAt) &&
+        request.resource.data.updatedAt == request.time &&
         (
           (
             isAdmin() &&
             (
-              existing().email != 'mohamdm791@gmail.com' ||
+              !('email' in resource.data) ||
+              resource.data.email != 'mohamdm791@gmail.com' ||
               (
-                incoming().role == 'teacher' &&
-                incoming().isAdmin == true &&
-                (!incoming().keys().hasAny(['isRestricted']) || incoming().isRestricted == false)
+                request.resource.data.role == 'teacher' &&
+                request.resource.data.isAdmin == true &&
+                (!('isRestricted' in request.resource.data) || request.resource.data.isRestricted == false)
               )
             )
           ) ||
           (
             isOwner(userId) &&
-            incoming().role == existing().role &&
-            incoming().isAdmin == existing().isAdmin &&
-            (!incoming().keys().hasAny(['isRestricted']) || (existing().keys().hasAny(['isRestricted']) && incoming().isRestricted == existing().isRestricted) || incoming().isRestricted == false) &&
-            (!incoming().keys().hasAny(['restrictionReason']) || (existing().keys().hasAny(['restrictionReason']) && incoming().restrictionReason == existing().restrictionReason) || incoming().restrictionReason == '') &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
+            resource.data.keys().hasAll(['uid', 'email', 'createdAt']) &&
+            request.resource.data.role == resource.data.role &&
+            request.resource.data.isAdmin == resource.data.isAdmin &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
               'name',
               'grade',
               'bio',
@@ -647,8 +647,11 @@ service cloud.firestore {
       match /quiz_attempts/{attemptId} {
         allow get: if isValidId(userId) && isValidId(attemptId) && (isOwner(userId) || isAdmin()) &&
           get(/databases/$(database)/documents/users/$(userId)).data.uid == userId;
-        allow list: if isSignedIn() && resource.data.userId is string &&
-          (resource.data.userId == request.auth.uid || isAdmin());
+        allow list: if isValidId(userId) && (
+          isOwner(userId) ||
+          isAdmin() ||
+          (isSignedIn() && resource.data.userId is string && resource.data.userId == request.auth.uid)
+        );
 
         allow create: if isValidId(userId) && isValidId(attemptId) &&
           (isOwner(userId) || isAdmin()) &&
@@ -661,10 +664,15 @@ service cloud.firestore {
       }
     }
 
+    // Admin CollectionGroup Read for Orphaned Quiz Attempts
+    match /{path=**}/quiz_attempts/{attemptId} {
+      allow get, list: if isAdmin();
+    }
+
     // 2. PII-Free Public Student Leaderboard (/leaderboard_entries/{userId})
     match /leaderboard_entries/{userId} {
       allow get: if isValidId(userId) && isSignedIn();
-      allow list: if isSignedIn() && resource.data.role == 'student';
+      allow list: if isAdmin() || (isSignedIn() && resource.data.role == 'student');
 
       allow create: if isValidId(userId) &&
         (isOwner(userId) || isAdmin()) &&
@@ -673,11 +681,13 @@ service cloud.firestore {
 
       allow update: if isValidId(userId) &&
         (isOwner(userId) || isAdmin()) &&
-        isValidLeaderboardEntry(incoming(), userId) &&
-        incoming().uid == existing().uid &&
-        incoming().role == existing().role &&
-        incoming().updatedAt == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly([
+        isValidLeaderboardEntry(request.resource.data, userId) &&
+        (!('uid' in resource.data) || request.resource.data.uid == resource.data.uid) &&
+        (!('role' in resource.data) || request.resource.data.role == resource.data.role) &&
+        request.resource.data.updatedAt == request.time &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'uid',
+          'role',
           'name',
           'grade',
           'avatarUrl',
@@ -713,7 +723,7 @@ service cloud.firestore {
     // 3. Verified Admins Registry (/admins/{userId})
     match /admins/{userId} {
       allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
-      allow list: if isAdmin() && resource.data.email is string;
+      allow list: if isAdmin();
       allow create, update: if isValidId(userId) &&
         isMainAdminEmail() &&
         isValidAdminEntry(incoming(), userId) &&
@@ -726,7 +736,7 @@ service cloud.firestore {
     // 4. Admin-Only School Account Mirror (/school_accounts/{accountKey})
     match /school_accounts/{accountKey} {
       allow get: if isValidId(accountKey) && isAdmin();
-      allow list: if isAdmin() && resource.data.role in ['student', 'teacher'];
+      allow list: if isAdmin();
       allow create: if isValidId(accountKey) &&
         isAdmin() &&
         isValidSchoolAccountSync(incoming(), accountKey) &&
@@ -759,11 +769,11 @@ service cloud.firestore {
     // 5. PII-Free Live Online/Offline Presence & Community Peers (/peer_presence/{userId})
     match /peer_presence/{userId} {
       allow get: if isValidId(userId) && isSignedIn();
-      allow list: if isSignedIn() && resource.data.role in ['student', 'teacher'];
+      allow list: if isAdmin() || (isSignedIn() && resource.data.role in ['student', 'teacher']);
 
       allow create: if isValidId(userId) &&
-        isValidPeerPresence(incoming(), userId) &&
-        incoming().updatedAt == request.time &&
+        isValidPeerPresence(request.resource.data, userId) &&
+        request.resource.data.updatedAt == request.time &&
         (
           (
             isOwner(userId) &&
@@ -771,14 +781,14 @@ service cloud.firestore {
               isMainAdminEmail() ||
               (
                 isTeacherUser() &&
-                incoming().role == 'teacher' &&
-                incoming().isAdmin == false &&
-                (!incoming().keys().hasAny(['isRestricted']) || incoming().isRestricted == false)
+                request.resource.data.role == 'teacher' &&
+                request.resource.data.isAdmin == false &&
+                (!('isRestricted' in request.resource.data) || request.resource.data.isRestricted == false)
               ) ||
               (
-                incoming().role == 'student' &&
-                incoming().isAdmin == false &&
-                (!incoming().keys().hasAny(['isRestricted']) || incoming().isRestricted == false)
+                request.resource.data.role == 'student' &&
+                request.resource.data.isAdmin == false &&
+                (!('isRestricted' in request.resource.data) || request.resource.data.isRestricted == false)
               )
             )
           ) ||
@@ -786,17 +796,17 @@ service cloud.firestore {
         );
 
       allow update: if isValidId(userId) &&
-        isValidPeerPresence(incoming(), userId) &&
-        incoming().uid == existing().uid &&
-        incoming().updatedAt == request.time &&
+        isValidPeerPresence(request.resource.data, userId) &&
+        request.resource.data.uid == resource.data.uid &&
+        request.resource.data.updatedAt == request.time &&
         (
           isAdmin() ||
           (
             isOwner(userId) &&
-            incoming().role == existing().role &&
-            incoming().isAdmin == existing().isAdmin &&
-            (!incoming().keys().hasAny(['isRestricted']) || (existing().keys().hasAny(['isRestricted']) && incoming().isRestricted == existing().isRestricted) || incoming().isRestricted == false) &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
+            request.resource.data.role == resource.data.role &&
+            request.resource.data.isAdmin == resource.data.isAdmin &&
+            (!('isRestricted' in request.resource.data) || (('isRestricted' in resource.data) && request.resource.data.isRestricted == resource.data.isRestricted) || request.resource.data.isRestricted == false) &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
               'numericId',
               'name',
               'grade',
@@ -828,7 +838,7 @@ service cloud.firestore {
     // 7. Account Revocations (/account_revocations/{revocationKey}) - Cross-device immediate sign-out
     match /account_revocations/{revocationKey} {
       allow get: if isValidId(revocationKey) && isSignedIn();
-      allow list: if isAdmin() && resource.data.reason in ['account_deleted', 'account_disabled'];
+      allow list: if isAdmin();
       allow create, update: if isValidId(revocationKey) &&
         isAdmin() &&
         isValidAccountRevocation(incoming(), revocationKey) &&
@@ -839,7 +849,7 @@ service cloud.firestore {
     // 8. School Announcements & Materials (/announcements/{announcementId})
     match /announcements/{announcementId} {
       allow get: if isValidId(announcementId) && isSignedIn();
-      allow list: if isSignedIn() && resource.data.scope == 'school';
+      allow list: if isAdmin() || (isSignedIn() && resource.data.scope == 'school');
       allow create: if isValidId(announcementId) &&
         (isAdmin() || isTeacherUser()) &&
         isValidAnnouncementDoc(incoming(), announcementId) &&
@@ -856,8 +866,7 @@ service cloud.firestore {
         isSignedIn() &&
         (request.auth.uid in existing().participants || isAdmin());
       allow list: if isSignedIn() &&
-        resource.data.participants is list &&
-        request.auth.uid in resource.data.participants;
+        (isAdmin() || (resource.data.participants is list && request.auth.uid in resource.data.participants));
       allow create: if isValidId(messageId) &&
         isSignedIn() &&
         isValidDirectMessage(incoming(), messageId) &&
@@ -886,8 +895,7 @@ service cloud.firestore {
       allow get: if isValidId(tokenHash) &&
         isSignedIn() &&
         (existing().uid == request.auth.uid || isAdmin());
-      allow list: if isSignedIn() &&
-        (resource.data.uid == request.auth.uid || isAdmin());
+      allow list: if isAdmin() || (isSignedIn() && resource.data.uid == request.auth.uid);
       allow create: if isValidId(tokenHash) &&
         isSignedIn() &&
         isValidFcmToken(incoming(), tokenHash) &&

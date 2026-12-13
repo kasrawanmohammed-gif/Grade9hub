@@ -729,6 +729,74 @@ export interface TextbooksQAResponse {
   materials: Announcement[];
 }
 
+export type ChapterSectionQACategory = 'exercises' | 'section_review' | 'chapter_review';
+
+export interface ChapterSectionQA {
+  id: number;
+  chapterId: number;
+  category: ChapterSectionQACategory;
+  sectionId: string;
+  sectionTitle: string;
+  questionText: string;
+  answerText: string;
+  explanationText: string;
+  sourceLabel: string;
+  sortOrder: number;
+  createdAt: string;
+  raw_section_title?: string;
+  raw_question_text?: string;
+  raw_answer_text?: string;
+  raw_explanation_text?: string;
+  section_title_ku?: string;
+  section_title_ar?: string;
+  question_text_ku?: string;
+  question_text_ar?: string;
+  answer_text_ku?: string;
+  answer_text_ar?: string;
+  explanation_text_ku?: string;
+  explanation_text_ar?: string;
+}
+
+export interface ChapterQaAttachment {
+  id: string;
+  chapterId: number;
+  category: ChapterSectionQACategory;
+  sectionId?: string;
+  sectionTitle?: string;
+  sectionTitleKu?: string;
+  sectionTitleAr?: string;
+  title: string;
+  titleKu?: string;
+  titleAr?: string;
+  description?: string;
+  descriptionKu?: string;
+  descriptionAr?: string;
+  pageRange?: string;
+  fileType: 'pdf' | 'image';
+  mimeType: string;
+  url: string;
+  fileName: string;
+  sizeBytes?: number;
+  sortOrder?: number;
+  source: 'static' | 'teacher';
+  createdAt?: string;
+}
+
+export interface ChapterSectionQACounts {
+  chapterId: number;
+  exercises: number;
+  section_review: number;
+  chapter_review: number;
+  total: number;
+}
+
+export interface ChapterSectionQAResponse {
+  items: ChapterSectionQA[];
+  attachments?: ChapterQaAttachment[];
+  countsByChapter: ChapterSectionQACounts[];
+  totalCount: number;
+}
+
 export interface HeroSlideItem {
   id: string;
   src: string;

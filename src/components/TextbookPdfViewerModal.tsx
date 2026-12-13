@@ -5,6 +5,7 @@ import {
   Download,
   ExternalLink,
   Maximize2,
+  RefreshCw,
   RotateCcw,
   X,
   ZoomIn,
@@ -16,10 +17,61 @@ import { useLanguage } from '../contexts/LanguageContext';
 import {
   OFFICIAL_BOOK_CHAPTER_BOOKMARKS,
   OFFICIAL_BOOK_TOTAL_PAGES,
+  getAttachmentDownloadHref,
   getOfficialBookChapterTitle,
 } from '../lib/textbookCatalog';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerSrc;
+
+function decodeDataUrlToBytes(dataUrl: string): Uint8Array | null {
+  try {
+    const commaIdx = dataUrl.indexOf(',');
+    if (commaIdx < 0) return null;
+    const meta = dataUrl.slice(0, commaIdx).toLowerCase();
+    const payload = dataUrl.slice(commaIdx + 1);
+    if (meta.includes(';base64')) {
+      const binary = atob(payload);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i += 1) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+      return bytes;
+    }
+    const decoded = decodeURIComponent(payload);
+    return new TextEncoder().encode(decoded);
+  } catch {
+    return null;
+  }
+}
+
+async function fetchPdfBytes(url: string, signal: AbortSignal): Promise<Uint8Array> {
+  if (url.startsWith('data:')) {
+    const decoded = decodeDataUrlToBytes(url);
+    if (!decoded || decoded.byteLength === 0) {
+      throw new Error('Invalid embedded PDF data.');
+    }
+    return decoded;
+  }
+
+  const resp = await fetch(url, {
+    method: 'GET',
+    credentials: 'include',
+    signal,
+  });
+  if (!resp.ok) {
+    throw new Error(`HTTP ${resp.status} loading PDF`);
+  }
+  const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+  const buf = new Uint8Array(await resp.arrayBuffer());
+  if (buf.byteLength === 0) {
+    throw new Error('Received empty PDF response.');
+  }
+  // Guard against SPA HTML fallback accidentally returned with 200 OK
+  if (contentType.includes('text/html') && !url.startsWith('blob:')) {
+    throw new Error('Unexpected HTML response instead of PDF.');
+  }
+  return buf;
+}
 
 interface TextbookPdfViewerModalProps {
   url: string;
@@ -58,9 +110,18 @@ export const TextbookPdfViewerModal: React.FC<TextbookPdfViewerModalProps> = ({
 
   const [docLoading, setDocLoading] = useState<boolean>(true);
   const [pageRendering, setPageRendering] = useState<boolean>(false);
+  const [hasRenderedCanvas, setHasRenderedCanvas] = useState<boolean>(false);
+  const [useIframeFallback, setUseIframeFallback] = useState<boolean>(false);
+  const [iframeObjectUrl, setIframeObjectUrl] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<boolean>(false);
+  const [retryNonce, setRetryNonce] = useState<number>(0);
 
-  // Prevent background page scrolling while the textbook reader overlay is open
+  const downloadHref = useMemo(
+    () => getAttachmentDownloadHref(url, fileName || undefined),
+    [fileName, url]
+  );
+
+  // Prevent background page scrolling while the reader overlay is open
   useEffect(() => {
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
@@ -68,6 +129,15 @@ export const TextbookPdfViewerModal: React.FC<TextbookPdfViewerModalProps> = ({
       document.body.style.overflow = prevOverflow;
     };
   }, []);
+
+  // Revoke any temporary Blob URL created for iframe fallback on data: URLs
+  useEffect(() => {
+    return () => {
+      if (iframeObjectUrl) {
+        URL.revokeObjectURL(iframeObjectUrl);
+      }
+    };
+  }, [iframeObjectUrl]);
 
   // Measure both width and height of the middle stage so the full page fits neatly in one screen
   useEffect(() => {
@@ -94,21 +164,72 @@ export const TextbookPdfViewerModal: React.FC<TextbookPdfViewerModalProps> = ({
     return () => window.removeEventListener('resize', updateSize);
   }, []);
 
-  // Load PDF document lazily via HTTP Range chunks
+  const activateIframeFallback = useCallback(async () => {
+    if (!url) {
+      setLoadError(true);
+      setDocLoading(false);
+      return;
+    }
+    try {
+      if (url.startsWith('data:')) {
+        const bytes = decodeDataUrlToBytes(url);
+        if (bytes) {
+          const blob = new Blob([bytes.buffer as ArrayBuffer], { type: 'application/pdf' });
+          const blobUrl = URL.createObjectURL(blob);
+          setIframeObjectUrl(blobUrl);
+          setUseIframeFallback(true);
+          setLoadError(false);
+          setDocLoading(false);
+          return;
+        }
+      } else {
+        // Confirm the URL does not return an HTML error page before embedding in an iframe
+        const headCheck = await fetch(url, { method: 'GET', credentials: 'include' });
+        const ct = (headCheck.headers.get('content-type') || '').toLowerCase();
+        if (headCheck.ok && !ct.includes('text/html')) {
+          setUseIframeFallback(true);
+          setLoadError(false);
+          setDocLoading(false);
+          return;
+        }
+      }
+    } catch {
+      // fall through to clean loadError card
+    }
+    setDocLoading(false);
+    setLoadError(true);
+  }, [url]);
+
+  // Load PDF document reliably across Range-enabled URLs, small direct PDFs, proxies, and data URLs
   useEffect(() => {
     let cancelled = false;
+    const abortController = new AbortController();
+    let activeTask: pdfjsLib.PDFDocumentLoadingTask | null = null;
+
     setDocLoading(true);
     setLoadError(false);
+    setUseIframeFallback(false);
+    setHasRenderedCanvas(false);
 
-    const loadingTask = pdfjsLib.getDocument({
-      url,
-      rangeChunkSize: 65536,
-      disableAutoFetch: true,
-      disableStream: false,
-    });
+    const openDocument = async () => {
+      const isInlineDataOrBlob = url.startsWith('data:') || url.startsWith('blob:');
 
-    loadingTask.promise
-      .then((pdf) => {
+      try {
+        if (isOfficialBook && !isInlineDataOrBlob) {
+          activeTask = pdfjsLib.getDocument({
+            url,
+            rangeChunkSize: 65536,
+            disableAutoFetch: true,
+            disableStream: false,
+          });
+        } else {
+          // For answer PDFs and inline URLs, fetch bytes directly so proxy/SW range quirks never break preview
+          const bytes = await fetchPdfBytes(url, abortController.signal);
+          if (cancelled) return;
+          activeTask = pdfjsLib.getDocument({ data: bytes });
+        }
+
+        const pdf = await activeTask.promise;
         if (cancelled) {
           void pdf.cleanup();
           return;
@@ -119,16 +240,48 @@ export const TextbookPdfViewerModal: React.FC<TextbookPdfViewerModalProps> = ({
         setCurrentPage(safeInitial);
         setPageInput(String(safeInitial));
         setDocLoading(false);
-      })
-      .catch(() => {
-        if (!cancelled) {
+      } catch {
+        if (cancelled || abortController.signal.aborted) return;
+
+        // Secondary recovery path: direct ArrayBuffer fetch (for official textbook if range fails) or URL fallback
+        try {
+          if (activeTask) {
+            void activeTask.destroy().catch(() => {});
+          }
+          if (isOfficialBook && !isInlineDataOrBlob) {
+            const bytes = await fetchPdfBytes(url, abortController.signal);
+            if (cancelled) return;
+            activeTask = pdfjsLib.getDocument({ data: bytes });
+          } else {
+            activeTask = pdfjsLib.getDocument({
+              url,
+              disableRange: true,
+              disableStream: true,
+            });
+          }
+          const pdf = await activeTask.promise;
+          if (cancelled) {
+            void pdf.cleanup();
+            return;
+          }
+          pdfDocRef.current = pdf;
+          setNumPages(pdf.numPages);
+          const safeInitial = Math.min(Math.max(1, initialPage), pdf.numPages);
+          setCurrentPage(safeInitial);
+          setPageInput(String(safeInitial));
           setDocLoading(false);
-          setLoadError(true);
+        } catch {
+          if (cancelled || abortController.signal.aborted) return;
+          await activateIframeFallback();
         }
-      });
+      }
+    };
+
+    void openDocument();
 
     return () => {
       cancelled = true;
+      abortController.abort();
       if (renderTaskRef.current) {
         try {
           renderTaskRef.current.cancel();
@@ -141,15 +294,17 @@ export const TextbookPdfViewerModal: React.FC<TextbookPdfViewerModalProps> = ({
         void pdfDocRef.current.cleanup();
         pdfDocRef.current = null;
       }
-      void loadingTask.destroy();
+      if (activeTask) {
+        void activeTask.destroy().catch(() => {});
+      }
     };
-  }, [url, initialPage]);
+  }, [url, initialPage, isOfficialBook, retryNonce, activateIframeFallback]);
 
   // Render active page onto HiDPI canvas scaled to fit BOTH stage width & height cleanly
   useEffect(() => {
     const pdf = pdfDocRef.current;
     const canvas = canvasRef.current;
-    if (!pdf || !canvas || docLoading || loadError) return;
+    if (!pdf || !canvas || docLoading || loadError || useIframeFallback) return;
 
     let cancelled = false;
     setPageRendering(true);
@@ -184,10 +339,10 @@ export const TextbookPdfViewerModal: React.FC<TextbookPdfViewerModalProps> = ({
         const ctx = canvas.getContext('2d');
         if (!ctx) return;
 
-        canvas.width = Math.floor(renderViewport.width);
-        canvas.height = Math.floor(renderViewport.height);
-        canvas.style.width = `${Math.floor(cssViewport.width)}px`;
-        canvas.style.height = `${Math.floor(cssViewport.height)}px`;
+        canvas.width = Math.max(1, Math.floor(renderViewport.width));
+        canvas.height = Math.max(1, Math.floor(renderViewport.height));
+        canvas.style.width = `${Math.max(1, Math.floor(cssViewport.width))}px`;
+        canvas.style.height = `${Math.max(1, Math.floor(cssViewport.height))}px`;
 
         const renderTask = page.render({
           canvas,
@@ -200,6 +355,7 @@ export const TextbookPdfViewerModal: React.FC<TextbookPdfViewerModalProps> = ({
       })
       .then(() => {
         if (!cancelled) {
+          setHasRenderedCanvas(true);
           setPageRendering(false);
         }
       })
@@ -207,6 +363,7 @@ export const TextbookPdfViewerModal: React.FC<TextbookPdfViewerModalProps> = ({
         const msg = err instanceof Error ? err.message : String(err);
         if (!cancelled && !msg.includes('RenderingCancelledException')) {
           setPageRendering(false);
+          void activateIframeFallback();
         }
       });
 
@@ -221,7 +378,7 @@ export const TextbookPdfViewerModal: React.FC<TextbookPdfViewerModalProps> = ({
         renderTaskRef.current = null;
       }
     };
-  }, [currentPage, zoomScale, stageSize, docLoading, loadError]);
+  }, [currentPage, zoomScale, stageSize, docLoading, loadError, useIframeFallback, activateIframeFallback]);
 
   const goToPage = useCallback(
     (target: number) => {
@@ -241,6 +398,7 @@ export const TextbookPdfViewerModal: React.FC<TextbookPdfViewerModalProps> = ({
         onClose();
         return;
       }
+      if (useIframeFallback) return;
       const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase();
       if (tag === 'input' || tag === 'textarea') return;
       if (e.key === 'ArrowRight') {
@@ -251,7 +409,7 @@ export const TextbookPdfViewerModal: React.FC<TextbookPdfViewerModalProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [currentPage, dir, goToPage, onClose]);
+  }, [currentPage, dir, goToPage, onClose, useIframeFallback]);
 
   const activeBookmark = useMemo(() => {
     if (!isOfficialBook) return null;
@@ -280,6 +438,7 @@ export const TextbookPdfViewerModal: React.FC<TextbookPdfViewerModalProps> = ({
   };
 
   const isZoomedBeyondFit = zoomScale > 1;
+  const resolvedIframeSrc = iframeObjectUrl || url;
 
   return (
     <div
@@ -301,15 +460,17 @@ export const TextbookPdfViewerModal: React.FC<TextbookPdfViewerModalProps> = ({
           </button>
           <div className="min-w-0">
             <h3 className="text-sm sm:text-base font-bold truncate text-white">{title}</h3>
-            <p className="text-[11px] text-white/70 tabular-nums truncate">
-              {t.textbooks.pageLabel} {currentPage} {t.textbooks.ofPagesLabel} {numPages}
-              {activeBookmark?.chapterNumber ? (
-                <span className="ms-1.5 text-[#E5B742] font-semibold">
-                  · {t.textbooks.chapterTabPrefix} {activeBookmark.chapterNumber}
-                  {activeChapterTitle ? ` — ${activeChapterTitle}` : ''}
-                </span>
-              ) : null}
-            </p>
+            {!useIframeFallback && (
+              <p className="text-[11px] text-white/70 tabular-nums truncate">
+                {t.textbooks.pageLabel} {currentPage} {t.textbooks.ofPagesLabel} {numPages}
+                {activeBookmark?.chapterNumber ? (
+                  <span className="ms-1.5 text-[#E5B742] font-semibold">
+                    · {t.textbooks.chapterTabPrefix} {activeBookmark.chapterNumber}
+                    {activeChapterTitle ? ` — ${activeChapterTitle}` : ''}
+                  </span>
+                ) : null}
+              </p>
+            )}
           </div>
         </div>
 
@@ -326,7 +487,7 @@ export const TextbookPdfViewerModal: React.FC<TextbookPdfViewerModalProps> = ({
           </a>
 
           <a
-            href={url}
+            href={downloadHref}
             download={fileName || 'Science_9_Book.pdf'}
             className="inline-flex items-center gap-1.5 rounded-lg bg-[#6B1118] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#82161E] transition-colors whitespace-nowrap min-h-[38px]"
           >
@@ -337,7 +498,7 @@ export const TextbookPdfViewerModal: React.FC<TextbookPdfViewerModalProps> = ({
       </header>
 
       {/* Quick Chapter Navigation Strip for Official Grade 9 Science Book */}
-      {isOfficialBook && (
+      {isOfficialBook && !useIframeFallback && (
         <div className="border-b border-white/10 bg-[#24201E] px-3 py-1.5 flex items-center gap-1.5 overflow-x-auto shrink-0">
           {OFFICIAL_BOOK_CHAPTER_BOOKMARKS.map((bm) => {
             const active = activeBookmarkKey === bm.key;
@@ -375,7 +536,9 @@ export const TextbookPdfViewerModal: React.FC<TextbookPdfViewerModalProps> = ({
       <div
         ref={stageContainerRef}
         className={`flex-1 min-h-0 w-full bg-[#24201E] ${
-          isZoomedBeyondFit
+          useIframeFallback
+            ? 'overflow-hidden p-2 sm:p-4 flex flex-col'
+            : isZoomedBeyondFit
             ? 'overflow-auto flex items-start justify-center p-2 sm:p-4'
             : 'overflow-hidden flex items-center justify-center p-2 sm:p-3'
         }`}
@@ -386,6 +549,14 @@ export const TextbookPdfViewerModal: React.FC<TextbookPdfViewerModalProps> = ({
               {t.textbooks.pdfLoadErrorMsg}
             </p>
             <div className="flex flex-wrap items-center justify-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => setRetryNonce((n) => n + 1)}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-[#E6DFD5] bg-white px-4 py-2.5 text-xs font-semibold text-[#6B1118] hover:border-[#6B1118] min-h-[42px] cursor-pointer"
+              >
+                <RefreshCw className="w-4 h-4" />
+                <span>{t.chapterSectionQa.resetZoomBtn}</span>
+              </button>
               <a
                 href={url}
                 target="_blank"
@@ -396,7 +567,7 @@ export const TextbookPdfViewerModal: React.FC<TextbookPdfViewerModalProps> = ({
                 <span>{t.textbooks.openNewTabBtn}</span>
               </a>
               <a
-                href={url}
+                href={downloadHref}
                 download={fileName || 'Science_9_Book.pdf'}
                 className="inline-flex items-center gap-1.5 rounded-xl bg-[#6B1118] px-4 py-2.5 text-xs font-semibold text-white hover:bg-[#530D12] min-h-[42px]"
               >
@@ -405,15 +576,29 @@ export const TextbookPdfViewerModal: React.FC<TextbookPdfViewerModalProps> = ({
               </a>
             </div>
           </div>
+        ) : useIframeFallback ? (
+          <iframe
+            src={resolvedIframeSrc}
+            title={title}
+            className="w-full flex-1 min-h-0 rounded-xl border border-white/10 bg-white"
+          />
         ) : (
-          <div className="relative my-auto flex flex-col items-center justify-center">
+          <div className="relative my-auto flex flex-col items-center justify-center min-h-[160px] min-w-[200px]">
             {(docLoading || pageRendering) && (
-              <div className="pointer-events-none absolute top-2.5 z-10 inline-flex items-center gap-2 rounded-lg bg-[#1C1917]/90 border border-white/15 px-3 py-1.5 text-xs font-medium text-white shadow-lg">
+              <div
+                className={`inline-flex items-center gap-2 rounded-lg bg-[#1C1917]/90 border border-white/15 px-3.5 py-2 text-xs font-medium text-white shadow-lg ${
+                  hasRenderedCanvas ? 'pointer-events-none absolute top-2.5 z-10' : ''
+                }`}
+              >
                 <span className="w-3.5 h-3.5 rounded-full border-2 border-[#E5B742] border-t-transparent animate-spin" />
                 <span>{t.textbooks.loadingPageMsg}</span>
               </div>
             )}
-            <div className="rounded-lg shadow-2xl overflow-hidden bg-white">
+            <div
+              className={`rounded-lg shadow-2xl overflow-hidden bg-white ${
+                hasRenderedCanvas ? 'block' : 'sr-only'
+              }`}
+            >
               <canvas ref={canvasRef} className="block max-w-none" />
             </div>
           </div>
@@ -421,80 +606,83 @@ export const TextbookPdfViewerModal: React.FC<TextbookPdfViewerModalProps> = ({
       </div>
 
       {/* Pinned Bottom Page & Zoom Navigation Bar */}
-      <footer className="border-t border-white/10 bg-[#1C1917] px-3 py-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] sm:px-5 flex items-center justify-between gap-2 text-white shrink-0">
-        <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            disabled={currentPage <= 1}
-            onClick={() => goToPage(currentPage - 1)}
-            className="inline-flex items-center gap-1 rounded-lg border border-white/15 bg-white/5 px-2.5 sm:px-3 py-1.5 text-xs font-semibold text-white hover:bg-white/15 disabled:opacity-40 cursor-pointer min-h-[40px] whitespace-nowrap"
-          >
-            {dir === 'rtl' ? <ChevronRight className="w-4 h-4" /> : <ChevronLeft className="w-4 h-4" />}
-            <span>{t.textbooks.prevPageBtn}</span>
-          </button>
+      {!useIframeFallback && (
+        <footer className="border-t border-white/10 bg-[#1C1917] px-3 py-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] sm:px-5 flex items-center justify-between gap-2 text-white shrink-0">
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              disabled={currentPage <= 1}
+              onClick={() => goToPage(currentPage - 1)}
+              className="inline-flex items-center gap-1 rounded-lg border border-white/15 bg-white/5 px-2.5 sm:px-3 py-1.5 text-xs font-semibold text-white hover:bg-white/15 disabled:opacity-40 cursor-pointer min-h-[40px] whitespace-nowrap"
+            >
+              {dir === 'rtl' ? <ChevronRight className="w-4 h-4" /> : <ChevronLeft className="w-4 h-4" />}
+              <span>{t.textbooks.prevPageBtn}</span>
+            </button>
 
-          <form onSubmit={handlePageJumpSubmit} className="flex items-center gap-1.5">
-            <input
-              type="number"
-              min={1}
-              max={numPages}
-              value={pageInput}
-              onChange={(e) => setPageInput(e.target.value)}
-              onBlur={handlePageJumpSubmit}
-              aria-label={t.textbooks.pageLabel}
-              className="w-14 sm:w-16 rounded-lg border border-white/20 bg-white/10 px-2 py-1 text-center text-xs font-bold text-white tabular-nums focus:outline-none focus:border-[#E5B742] min-h-[38px]"
-            />
-            <span className="text-xs text-white/75 tabular-nums whitespace-nowrap">
-              / {numPages}
-            </span>
-          </form>
+            <form onSubmit={handlePageJumpSubmit} className="flex items-center gap-1.5">
+              <input
+                type="number"
+                min={1}
+                max={numPages}
+                value={pageInput}
+                onChange={(e) => setPageInput(e.target.value)}
+                onBlur={handlePageJumpSubmit}
+                aria-label={t.textbooks.pageLabel}
+                className="w-14 sm:w-16 rounded-lg border border-white/20 bg-white/10 px-2 py-1 text-center text-xs font-bold text-white tabular-nums focus:outline-none focus:border-[#E5B742] min-h-[38px]"
+              />
+              <span className="text-xs text-white/75 tabular-nums whitespace-nowrap">
+                / {numPages}
+              </span>
+            </form>
 
-          <button
-            type="button"
-            disabled={currentPage >= numPages}
-            onClick={() => goToPage(currentPage + 1)}
-            className="inline-flex items-center gap-1 rounded-lg border border-white/15 bg-white/5 px-2.5 sm:px-3 py-1.5 text-xs font-semibold text-white hover:bg-white/15 disabled:opacity-40 cursor-pointer min-h-[40px] whitespace-nowrap"
-          >
-            <span>{t.textbooks.nextPageBtn}</span>
-            {dir === 'rtl' ? <ChevronLeft className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
-          </button>
-        </div>
+            <button
+              type="button"
+              disabled={currentPage >= numPages}
+              onClick={() => goToPage(currentPage + 1)}
+              className="inline-flex items-center gap-1 rounded-lg border border-white/15 bg-white/5 px-2.5 sm:px-3 py-1.5 text-xs font-semibold text-white hover:bg-white/15 disabled:opacity-40 cursor-pointer min-h-[40px] whitespace-nowrap"
+            >
+              <span>{t.textbooks.nextPageBtn}</span>
+              {dir === 'rtl' ? <ChevronLeft className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
+            </button>
+          </div>
 
-        {/* Unified Zoom Controls (always visible on mobile & desktop without scrolling) */}
-        <div className="flex items-center gap-1 shrink-0">
-          <button
-            type="button"
-            onClick={() => setZoomScale((z) => Math.max(0.7, Number((z - 0.2).toFixed(2))))}
-            aria-label="Zoom out"
-            className="p-2 rounded-lg border border-white/15 bg-white/5 hover:bg-white/15 text-white min-h-[40px] min-w-[40px] flex items-center justify-center cursor-pointer"
-          >
-            <ZoomOut className="w-4 h-4" />
-          </button>
-          <button
-            type="button"
-            onClick={() => setZoomScale(1)}
-            title={t.textbooks.fitWidthBtn}
-            aria-label={t.textbooks.fitWidthBtn}
-            className="px-2.5 py-1.5 rounded-lg border border-white/15 bg-white/5 hover:bg-white/15 text-xs font-semibold text-white tabular-nums min-h-[40px] flex items-center gap-1 cursor-pointer whitespace-nowrap"
-          >
-            {zoomScale !== 1 ? (
-              <RotateCcw className="w-3.5 h-3.5 text-[#E5B742]" />
-            ) : (
-              <Maximize2 className="w-3.5 h-3.5 text-[#E5B742]" />
-            )}
-            <span>{Math.round(zoomScale * 100)}%</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setZoomScale((z) => Math.min(2.2, Number((z + 0.2).toFixed(2))))}
-            aria-label="Zoom in"
-            className="p-2 rounded-lg border border-white/15 bg-white/5 hover:bg-white/15 text-white min-h-[40px] min-w-[40px] flex items-center justify-center cursor-pointer"
-          >
-            <ZoomIn className="w-4 h-4" />
-          </button>
-        </div>
-      </footer>
+          {/* Unified Zoom Controls (always visible on mobile & desktop without scrolling) */}
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={() => setZoomScale((z) => Math.max(0.7, Number((z - 0.2).toFixed(2))))}
+              aria-label="Zoom out"
+              className="p-2 rounded-lg border border-white/15 bg-white/5 hover:bg-white/15 text-white min-h-[40px] min-w-[40px] flex items-center justify-center cursor-pointer"
+            >
+              <ZoomOut className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setZoomScale(1)}
+              title={t.textbooks.fitWidthBtn}
+              aria-label={t.textbooks.fitWidthBtn}
+              className="px-2.5 py-1.5 rounded-lg border border-white/15 bg-white/5 hover:bg-white/15 text-xs font-semibold text-white tabular-nums min-h-[40px] flex items-center gap-1 cursor-pointer whitespace-nowrap"
+            >
+              {zoomScale !== 1 ? (
+                <RotateCcw className="w-3.5 h-3.5 text-[#E5B742]" />
+              ) : (
+                <Maximize2 className="w-3.5 h-3.5 text-[#E5B742]" />
+              )}
+              <span>{Math.round(zoomScale * 100)}%</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setZoomScale((z) => Math.min(2.2, Number((z + 0.2).toFixed(2))))}
+              aria-label="Zoom in"
+              className="p-2 rounded-lg border border-white/15 bg-white/5 hover:bg-white/15 text-white min-h-[40px] min-w-[40px] flex items-center justify-center cursor-pointer"
+            >
+              <ZoomIn className="w-4 h-4" />
+            </button>
+          </div>
+        </footer>
+      )}
     </div>
   );
 };
+
 

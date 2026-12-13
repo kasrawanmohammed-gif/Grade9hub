@@ -111,6 +111,16 @@ export async function mergeCloudStudentsIntoLeaderboard(
     }
 
     const prev = byKey.get(key);
+    let assignedUserId = prev?.userId || numericId;
+    if (!prev) {
+      const ownerOfId = idToKey.get(assignedUserId);
+      if (ownerOfId && ownerOfId !== key) {
+        assignedUserId = stableNumericId(`${key}#${byKey.size + 1}`);
+        while (idToKey.has(assignedUserId)) {
+          assignedUserId += 1;
+        }
+      }
+    }
     const totalPoints = Math.max(prev?.totalPoints ?? 0, Number(item.totalPoints || 0));
     const quizPoints = Math.max(prev?.quizPoints ?? 0, Number(item.quizPoints || 0));
     const activityPoints = Math.max(
@@ -139,7 +149,7 @@ export async function mergeCloudStudentsIntoLeaderboard(
     const next: LeaderboardEntry & { uid?: string; hasQuestionsAnswered?: boolean } = {
       uid: resolvedUid,
       rank: 0,
-      userId: prev?.userId || numericId,
+      userId: assignedUserId,
       name: cleanName.length >= (prev?.name.length || 0) ? cleanName : prev!.name,
       grade: item.grade || prev?.grade || '',
       avatar_url: item.avatar_url || prev?.avatar_url || '',

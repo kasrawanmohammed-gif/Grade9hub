@@ -1,5 +1,4 @@
 /* Grade 9 Hub Service Worker (Push Notifications + Immediate Activation) */
-/* eslint-disable no-restricted-globals */
 
 var HTML_CACHE_NAME = 'grade9hub-html-v2';
 

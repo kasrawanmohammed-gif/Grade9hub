@@ -58,6 +58,7 @@ interface HomeViewProps {
   user: User;
   chapters: Chapter[];
   generalCount: number;
+  chapterSectionQaCount?: number;
   announcements: Announcement[];
   unreadNotifications: number;
   leaderboardVersion?: number;
@@ -74,6 +75,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
   user,
   chapters,
   generalCount,
+  chapterSectionQaCount = 0,
   announcements,
   unreadNotifications,
   leaderboardVersion = 0,
@@ -257,6 +259,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
       '/textbooks-qa': 'textbooks-qa',
       '/textbooks': 'textbooks-qa',
       '/general-questions': 'general-questions',
+      '/chapter-qa': 'general-questions',
       '/ask-teacher': 'ask-teacher',
       '/notifications': 'notifications',
       '/ai-studio': 'ai-studio',
@@ -396,7 +399,9 @@ export const HomeView: React.FC<HomeViewProps> = ({
             <span className="text-xs font-medium">{t.home.cardGeneralLabel}</span>
             <HelpCircle className="w-4 h-4 text-[#D9A62E]" />
           </div>
-          <p className="mt-2 text-2xl font-bold text-[#1C1917] tabular-nums">{generalCount}</p>
+          <p className="mt-2 text-2xl font-bold text-[#1C1917] tabular-nums">
+            {chapterSectionQaCount > 0 ? chapterSectionQaCount : generalCount}
+          </p>
           <p className="mt-1 text-xs text-[#57534E]">{t.home.generalDesc}</p>
         </button>
 

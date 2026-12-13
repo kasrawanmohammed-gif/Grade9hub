@@ -238,7 +238,7 @@ try {
       return Response.error();
     },
     {
-      denylist: [/^\/api\//, /^\/ws/, /^\/sw\.js$/, /^\/uploads\//, /^\/assets\//],
+      denylist: [/^\/api\//, /^\/ws/, /^\/sw\.js$/, /^\/uploads\//, /^\/assets\//, /^\/chapter-qa\//],
     }
   );
   registerRoute(navigationRoute);

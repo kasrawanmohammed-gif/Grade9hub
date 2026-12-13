@@ -33,8 +33,11 @@ export declare const GlobalWorkerOptions: {
 };
 
 export declare function getDocument(src: {
-  url: string;
+  url?: string;
+  data?: Uint8Array | ArrayBuffer;
+  disableRange?: boolean;
   rangeChunkSize?: number;
   disableAutoFetch?: boolean;
   disableStream?: boolean;
 }): PDFDocumentLoadingTask;
+

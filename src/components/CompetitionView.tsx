@@ -697,7 +697,7 @@ export const CompetitionView: React.FC<CompetitionViewProps> = ({
 
               return (
                 <div
-                  key={entry.userId}
+                  key={`${entry.userId}-${entry.rank}`}
                   className={`rounded-2xl border p-5 flex flex-col items-center text-center transition-colors ${orderClass} ${surfaceClass}`}
                 >
                   <div className="text-3xl leading-none mb-2" aria-hidden="true">
@@ -850,12 +850,12 @@ export const CompetitionView: React.FC<CompetitionViewProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#E6DFD5]">
-                {filteredStudents.map((entry) => {
+                {filteredStudents.map((entry, idx) => {
                   const isMe = entry.userId === user.id || entry.isCurrentUser;
                   const medal = getMedalEmoji(entry.rank);
                   return (
                     <tr
-                      key={entry.userId}
+                      key={`${entry.userId}-${entry.rank}-${idx}`}
                       className={isMe ? 'bg-[#F9EFF0]' : 'hover:bg-[#FAF8F5] transition-colors'}
                     >
                       <td className="py-3.5 px-3 text-sm font-bold tabular-nums text-[#1C1917]">

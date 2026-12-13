@@ -59,6 +59,8 @@ export const BACKUP_TABLES = [
   'competition_point_events',
   'textbook_resources',
   'textbook_study_qa',
+  'chapter_section_qa',
+  'chapter_qa_attachments',
 ] as const;
 
 export type BackupRow = Record<string, unknown>;

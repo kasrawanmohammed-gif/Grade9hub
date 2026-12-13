@@ -10,6 +10,7 @@ import {
 } from 'firebase/auth';
 import {
   collection,
+  collectionGroup,
   deleteDoc,
   doc,
   getDoc,
@@ -43,8 +44,8 @@ const cloudSyncErrors = new Map<string, string>();
 
 function recordCloudError(scope: string, err: unknown): void {
   const msg = err instanceof Error ? err.message : String(err || 'Unknown cloud sync error');
-  cloudSyncErrors.set(scope, msg);
-  console.error(`[Grade9Hub Cloud:${scope}]`, err);
+  cloudSyncErrors.set(scope, isPermissionDeniedError(err) ? `PERMISSION_DENIED (${scope})` : msg);
+  console.warn(`[Grade9Hub Cloud:${scope}]`, err);
 }
 
 function clearCloudError(scope: string): void {
@@ -78,16 +79,81 @@ function withCloudTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Prom
   });
 }
 
+function withRejectingCloudTimeout<T>(promise: Promise<T>, ms: number, scope: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        reject(new Error(`${scope} timed out after ${ms}ms`));
+      }
+    }, ms);
+    promise
+      .then((val) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(val);
+        }
+      })
+      .catch((err) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          reject(err);
+        }
+      });
+  });
+}
+
+export interface CloudDiscoveryCounts {
+  usersDocs: number;
+  schoolAccountsDocs: number;
+  leaderboardDocs: number;
+  peerPresenceDocs: number;
+  fcmTokenUids: number;
+  adminDocs: number;
+  directMessageUids: number;
+  announcementUids: number;
+  quizAttemptUids: number;
+  orphanedUidsResolved: number;
+  directUserDocLookups: number;
+  revokedKeysSkipped: number;
+}
+
+const emptyDiscoveryCounts = (): CloudDiscoveryCounts => ({
+  usersDocs: 0,
+  schoolAccountsDocs: 0,
+  leaderboardDocs: 0,
+  peerPresenceDocs: 0,
+  fcmTokenUids: 0,
+  adminDocs: 0,
+  directMessageUids: 0,
+  announcementUids: 0,
+  quizAttemptUids: 0,
+  orphanedUidsResolved: 0,
+  directUserDocLookups: 0,
+  revokedKeysSkipped: 0,
+});
+
+let lastAdminDiscoveryCounts: CloudDiscoveryCounts = emptyDiscoveryCounts();
+
+export function getLastAdminDiscoveryCounts(): CloudDiscoveryCounts {
+  return { ...lastAdminDiscoveryCounts };
+}
+
 export function getLastCloudSyncDiagnostics(): {
   hasError: boolean;
   source: string;
   errors: string[];
+  discovery: CloudDiscoveryCounts;
 } {
   const errors = Array.from(cloudSyncErrors.entries()).map(([k, v]) => `${k}: ${v}`);
   return {
     hasError: errors.length > 0,
     source: 'firestore',
     errors,
+    discovery: getLastAdminDiscoveryCounts(),
   };
 }
 
@@ -395,6 +461,45 @@ export function isTrustedCloudAuthUser(fbUser: FirebaseUser | null): fbUser is F
   return Boolean(isPassword && email && email !== MAIN_ADMIN_EMAIL);
 }
 
+export function isVerifiedCloudIdentityUser(fbUser: FirebaseUser | null): fbUser is FirebaseUser {
+  if (!fbUser) return false;
+  if (fbUser.emailVerified) return true;
+  return Boolean(fbUser.providerData?.some((p) => p.providerId === 'facebook.com'));
+}
+
+const FB_LINKED_EMAILS_STORAGE_KEY = 'grade9hub_fb_email_linked_v1';
+const unrecoverableStudentAuthCache = new Set<string>();
+
+function readKnownFirebaseLinkedEmails(): Set<string> {
+  try {
+    const raw = window.localStorage.getItem(FB_LINKED_EMAILS_STORAGE_KEY);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return new Set();
+    return new Set(parsed.map((item) => String(item || '').trim().toLowerCase()).filter(Boolean));
+  } catch {
+    return new Set();
+  }
+}
+
+export function isEmailKnownLinkedToFirebase(email: string): boolean {
+  const norm = clampStr(email, 180).toLowerCase();
+  if (!norm) return false;
+  return readKnownFirebaseLinkedEmails().has(norm);
+}
+
+function markEmailLinkedToFirebase(email: string): void {
+  const norm = clampStr(email, 180).toLowerCase();
+  if (!norm) return;
+  try {
+    const set = readKnownFirebaseLinkedEmails();
+    set.add(norm);
+    window.localStorage.setItem(FB_LINKED_EMAILS_STORAGE_KEY, JSON.stringify(Array.from(set).slice(-200)));
+  } catch {
+    // ignore storage restriction
+  }
+}
+
 async function isCurrentUserCloudAdmin(): Promise<boolean> {
   try {
     await auth.authStateReady?.();
@@ -432,50 +537,89 @@ export async function ensureFirebaseStudentEmailAuth(
   email: string,
   password: string,
   displayName?: string,
-  rememberMe = true
+  rememberMe = true,
+  options?: { preferCreate?: boolean; firebaseLinked?: boolean }
 ): Promise<FirebaseUser | null> {
   const normEmail = clampStr(email, 180).toLowerCase();
   if (!normEmail || normEmail === MAIN_ADMIN_EMAIL || !password) return null;
+  const attemptKey = `${normEmail}::${password.length}`;
   try {
     await applyFirebaseAuthPersistence(rememberMe);
     const current = auth.currentUser;
     if (current && (current.email || '').trim().toLowerCase() === normEmail) {
+      markEmailLinkedToFirebase(normEmail);
+      unrecoverableStudentAuthCache.delete(attemptKey);
       if (displayName && !current.displayName && displayName.trim().length >= 2) {
         await updateProfile(current, { displayName: displayName.trim().slice(0, 120) }).catch(() => {});
       }
       return current;
     }
+    if (unrecoverableStudentAuthCache.has(attemptKey)) {
+      return null;
+    }
     if (current && (current.email || '').trim().toLowerCase() !== normEmail) {
       await firebaseSignOut(auth).catch(() => {});
     }
 
+    const extractAuthCode = (err: unknown): string =>
+      typeof (err as { code?: unknown })?.code === 'string'
+        ? (err as { code: string }).code
+        : '';
+
+    const shouldCreateFirst =
+      options?.preferCreate === true ||
+      (options?.firebaseLinked !== true && !isEmailKnownLinkedToFirebase(normEmail));
+
     let signedUser: FirebaseUser | null = null;
-    try {
-      const cred = await signInWithEmailAndPassword(auth, normEmail, password);
-      signedUser = cred.user;
-    } catch (signInErr) {
-      const code =
-        typeof (signInErr as { code?: unknown })?.code === 'string'
-          ? (signInErr as { code: string }).code
-          : '';
-      if (
-        code === 'auth/user-not-found' ||
-        code === 'auth/invalid-credential' ||
-        code === 'auth/invalid-login-credentials'
-      ) {
-        try {
-          const created = await createUserWithEmailAndPassword(auth, normEmail, password);
-          signedUser = created.user;
-        } catch {
+    if (shouldCreateFirst) {
+      try {
+        const created = await createUserWithEmailAndPassword(auth, normEmail, password);
+        signedUser = created.user;
+      } catch (createErr) {
+        const code = extractAuthCode(createErr);
+        if (code === 'auth/email-already-in-use') {
+          try {
+            const cred = await signInWithEmailAndPassword(auth, normEmail, password);
+            signedUser = cred.user;
+          } catch {
+            markEmailLinkedToFirebase(normEmail);
+            unrecoverableStudentAuthCache.add(attemptKey);
+            return null;
+          }
+        } else {
           return null;
         }
-      } else {
-        return null;
+      }
+    } else {
+      try {
+        const cred = await signInWithEmailAndPassword(auth, normEmail, password);
+        signedUser = cred.user;
+      } catch (signInErr) {
+        const code = extractAuthCode(signInErr);
+        if (
+          code === 'auth/user-not-found' ||
+          code === 'auth/invalid-credential' ||
+          code === 'auth/invalid-login-credentials'
+        ) {
+          try {
+            const created = await createUserWithEmailAndPassword(auth, normEmail, password);
+            signedUser = created.user;
+          } catch {
+            unrecoverableStudentAuthCache.add(attemptKey);
+            return null;
+          }
+        } else {
+          return null;
+        }
       }
     }
 
-    if (signedUser && displayName && !signedUser.displayName && displayName.trim().length >= 2) {
-      await updateProfile(signedUser, { displayName: displayName.trim().slice(0, 120) }).catch(() => {});
+    if (signedUser) {
+      markEmailLinkedToFirebase(normEmail);
+      unrecoverableStudentAuthCache.delete(attemptKey);
+      if (displayName && !signedUser.displayName && displayName.trim().length >= 2) {
+        await updateProfile(signedUser, { displayName: displayName.trim().slice(0, 120) }).catch(() => {});
+      }
     }
     return signedUser;
   } catch {
@@ -541,7 +685,7 @@ export async function ensureMainAdminRegistryDoc(): Promise<void> {
       });
     }
   } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, path);
+    logStructuredFirestoreError('admin_registry_bootstrap', err, OperationType.WRITE, path);
   }
 }
 
@@ -829,8 +973,11 @@ export async function syncCloudPeerPresence(
 
   try {
     const existing = await getDoc(ref).catch(() => null);
+    const rawNumId = Number(appUser.id);
+    const safeNumericId =
+      Number.isFinite(rawNumId) && rawNumId > 0 ? Math.trunc(rawNumId) : stableNumericId(fbUser.uid);
     const basePayload = {
-      numericId: appUser.id || stableNumericId(fbUser.uid),
+      numericId: safeNumericId,
       name: validName,
       grade: clampStr(appUser.grade || '', 40),
       avatarUrl: sanitizeAvatarForFirestore(appUser.avatar_url),
@@ -921,10 +1068,13 @@ export async function fetchAllPeerPresenceFromServer(): Promise<
   };
 
   try {
-    const q = query(
-      collection(db, 'peer_presence'),
-      where('role', 'in', ['student', 'teacher'])
-    );
+    const isAdminViewer = await isCurrentUserCloudAdmin().catch(() => false);
+    const q = isAdminViewer
+      ? query(collection(db, 'peer_presence'))
+      : query(
+          collection(db, 'peer_presence'),
+          where('role', 'in', ['student', 'teacher'])
+        );
     const snaps = await getDocsFromServer(q);
     clearCloudError('peer_presence');
     return { ok: true, data: mapSnaps(snaps), fromServer: true, permissionDenied: false };
@@ -1402,11 +1552,7 @@ export async function pullAllSchoolAccountsAsAdmin(): Promise<SchoolAccountMirro
   const results: SchoolAccountMirrorRow[] = [];
   const path = 'school_accounts';
   try {
-    const q = query(
-      collection(db, 'school_accounts'),
-      where('role', 'in', ['student', 'teacher'])
-    );
-    const snaps = await getDocs(q);
+    const snaps = await getDocs(collection(db, 'school_accounts'));
     snaps.forEach((docSnap) => {
       const d = docSnap.data();
       const email = clampStr(d.email, 180).toLowerCase();
@@ -1429,7 +1575,7 @@ export async function pullAllSchoolAccountsAsAdmin(): Promise<SchoolAccountMirro
       });
     });
   } catch (err) {
-    handleFirestoreError(err, OperationType.LIST, path);
+    logStructuredFirestoreError('pull_school_accounts', err, OperationType.LIST, path);
   }
   return results;
 }
@@ -1439,8 +1585,14 @@ function mapUserDocToCloudRegisteredAccount(
   d: Record<string, unknown>
 ): CloudRegisteredAccount | null {
   const email = clampStr(d.email, 180).toLowerCase();
-  if (!email) return null;
+  const uid = clampStr(d.uid || docId, 128);
+  if (!email && !uid) return null;
   const isMain = email === MAIN_ADMIN_EMAIL;
+  const rawName = clampStr(d.name, 120);
+  const resolvedName =
+    rawName ||
+    (email ? email.split('@')[0] : '') ||
+    (uid ? `Student ${uid.slice(0, 6)}` : 'Grade 9 Student');
   const totalPoints = Math.max(
     clampNonNegInt(d.totalPoints, 1000000),
     clampNonNegInt(d.total_points_v2, 1000000)
@@ -1504,10 +1656,11 @@ function mapUserDocToCloudRegisteredAccount(
   );
 
   return {
-    uid: clampStr(d.uid || docId, 128),
-    name: clampStr(d.name || 'Grade 9 Student', 120) || 'Grade 9 Student',
+    uid,
+    numericId: uid ? stableNumericId(uid) : email ? stableNumericId(email) : undefined,
+    name: resolvedName,
     email,
-    role: isMain || d.role === 'teacher' ? 'teacher' : 'student',
+    role: isMain || d.role === 'teacher' || Boolean(d.isAdmin) ? 'teacher' : 'student',
     isAdmin: isMain || Boolean(d.isAdmin),
     grade: clampStr(d.grade || '', 40),
     bio: clampStr(d.bio || '', 500),
@@ -1550,107 +1703,297 @@ export interface AdminBackfillSummary {
   usersUpdated: number;
   leaderboardSynced: number;
   peersSynced: number;
+  discovery: CloudDiscoveryCounts;
+  permissionDeniedScopes: string[];
+  errors: string[];
 }
 
-let lastLeaderboardBackfillAt = 0;
+interface CloudScanAccumulator {
+  existingUsersByUid: Map<string, Record<string, unknown>>;
+  emailToUserUid: Map<string, string>;
+  existingSchoolByEmail: Map<string, Record<string, unknown>>;
+  existingLbByUid: Map<string, Record<string, unknown>>;
+  existingPeerByUid: Map<string, Record<string, unknown>>;
+  adminDocsByUid: Map<string, Record<string, unknown>>;
+  fcmTokenByUid: Map<string, { role: 'student' | 'teacher'; updatedAtMs: number }>;
+  dmPeersByUid: Map<
+    string,
+    { name: string; role: 'student' | 'teacher'; numericId?: number; avatarUrl: string; lastActiveIso: string }
+  >;
+  announcementAuthorsByUid: Map<string, { name: string; createdAtIso: string }>;
+  quizAttemptsByUid: Map<
+    string,
+    {
+      quizzesCompleted: number;
+      questionsAnswered: number;
+      correctAnswers: number;
+      quizPoints: number;
+      scoreSum: number;
+      bestScore: number;
+      latestIso: string;
+    }
+  >;
+  revokedTargetUids: Set<string>;
+  revokedAccountKeys: Set<string>;
+  discovery: CloudDiscoveryCounts;
+  permissionDeniedScopes: string[];
+  errors: string[];
+}
 
-export async function reconcileAndBackfillAllAccountsAsAdmin(
-  accounts: CloudRegisteredAccount[] = [],
-  force = false
-): Promise<AdminBackfillSummary> {
-  const emptySummary: AdminBackfillSummary = {
-    totalMerged: 0,
-    usersCreated: 0,
-    usersUpdated: 0,
-    leaderboardSynced: 0,
-    peersSynced: 0,
+async function scanAllCloudCollectionsForAdmin(forceServer: boolean): Promise<CloudScanAccumulator> {
+  const acc: CloudScanAccumulator = {
+    existingUsersByUid: new Map(),
+    emailToUserUid: new Map(),
+    existingSchoolByEmail: new Map(),
+    existingLbByUid: new Map(),
+    existingPeerByUid: new Map(),
+    adminDocsByUid: new Map(),
+    fcmTokenByUid: new Map(),
+    dmPeersByUid: new Map(),
+    announcementAuthorsByUid: new Map(),
+    quizAttemptsByUid: new Map(),
+    revokedTargetUids: new Set(),
+    revokedAccountKeys: new Set(),
+    discovery: emptyDiscoveryCounts(),
+    permissionDeniedScopes: [],
+    errors: [],
   };
-  if (!(await isCurrentUserCloudAdmin())) return emptySummary;
-  const now = Date.now();
-  if (!force && now - lastLeaderboardBackfillAt < 20_000) {
-    return emptySummary;
-  }
-  lastLeaderboardBackfillAt = now;
 
-  const existingUsersByUid = new Map<string, Record<string, unknown>>();
-  const emailToUserUid = new Map<string, string>();
-  const existingSchoolByEmail = new Map<string, Record<string, unknown>>();
-  const existingLbByUid = new Map<string, Record<string, unknown>>();
-  const existingPeerByUid = new Map<string, Record<string, unknown>>();
+  const readCollectionSafe = async (
+    scope: string,
+    loader: () => Promise<void>,
+    timeoutMs = 8000
+  ) => {
+    try {
+      await withRejectingCloudTimeout(loader(), timeoutMs, scope);
+      clearCloudError(scope);
+    } catch (err) {
+      if (isPermissionDeniedError(err)) {
+        acc.permissionDeniedScopes.push(scope);
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      acc.errors.push(`${scope}: ${msg}`);
+      logStructuredFirestoreError(scope, err, OperationType.LIST, scope);
+    }
+  };
+
+  const fetchSnaps = async (qRef: ReturnType<typeof collection> | ReturnType<typeof query>) =>
+    forceServer
+      ? await getDocsFromServer(qRef).catch((err) =>
+          isPermissionDeniedError(err) ? Promise.reject(err) : getDocs(qRef)
+        )
+      : await getDocs(qRef);
 
   await Promise.all([
-    withCloudTimeout(
-      (async () => {
-        const qUsers = query(
-          collection(db, 'users'),
-          where('role', 'in', ['student', 'teacher'])
-        );
-        const snaps = force
-          ? await getDocsFromServer(qUsers).catch(() => getDocs(qUsers))
-          : await getDocs(qUsers);
-        snaps.forEach((s) => {
-          const data = s.data() as Record<string, unknown>;
-          existingUsersByUid.set(s.id, data);
-          const em = clampStr(data.email || '', 180).toLowerCase();
-          if (em) emailToUserUid.set(em, s.id);
-        });
-        clearCloudError('admin_users_backfill_read');
-      })(),
-      8000,
-      undefined
-    ).catch((err) => {
-      recordCloudError('admin_users_backfill_read', err);
+    readCollectionSafe('users', async () => {
+      const snaps = await fetchSnaps(collection(db, 'users'));
+      snaps.forEach((s) => {
+        const data = s.data() as Record<string, unknown>;
+        acc.existingUsersByUid.set(s.id, data);
+        const em = clampStr(data.email || '', 180).toLowerCase();
+        if (em) acc.emailToUserUid.set(em, s.id);
+      });
+      acc.discovery.usersDocs = acc.existingUsersByUid.size;
     }),
-    withCloudTimeout(
-      (async () => {
-        const qSchool = query(
-          collection(db, 'school_accounts'),
-          where('role', 'in', ['student', 'teacher'])
-        );
-        const snaps = force
-          ? await getDocsFromServer(qSchool).catch(() => getDocs(qSchool))
-          : await getDocs(qSchool);
-        snaps.forEach((s) => {
-          const data = s.data() as Record<string, unknown>;
-          const em = clampStr(data.email || '', 180).toLowerCase();
-          if (em) existingSchoolByEmail.set(em, { ...data, accountKey: data.accountKey || s.id });
-        });
-      })(),
-      8000,
-      undefined
-    ).catch(() => {}),
-    withCloudTimeout(
-      (async () => {
-        const q = query(collection(db, 'leaderboard_entries'), where('role', '==', 'student'));
-        const snaps = force ? await getDocsFromServer(q).catch(() => getDocs(q)) : await getDocs(q);
-        snaps.forEach((s) => existingLbByUid.set(s.id, s.data() as Record<string, unknown>));
-        clearCloudError('admin_leaderboard_read');
-      })(),
-      8000,
-      undefined
-    ).catch((err) => {
-      recordCloudError('admin_leaderboard_read', err);
+    readCollectionSafe('school_accounts', async () => {
+      const snaps = await fetchSnaps(collection(db, 'school_accounts'));
+      let count = 0;
+      snaps.forEach((s) => {
+        const data = s.data() as Record<string, unknown>;
+        const em = clampStr(data.email || '', 180).toLowerCase();
+        if (em) {
+          acc.existingSchoolByEmail.set(em, { ...data, accountKey: data.accountKey || s.id });
+        }
+        count += 1;
+      });
+      acc.discovery.schoolAccountsDocs = count;
     }),
-    withCloudTimeout(
-      (async () => {
-        const qPeers = query(
-          collection(db, 'peer_presence'),
-          where('role', 'in', ['student', 'teacher'])
-        );
-        const peerSnaps = force
-          ? await getDocsFromServer(qPeers).catch(() => getDocs(qPeers))
-          : await getDocs(qPeers);
-        peerSnaps.forEach((s) => existingPeerByUid.set(s.id, s.data() as Record<string, unknown>));
-        clearCloudError('admin_peer_read');
-      })(),
-      8000,
-      undefined
-    ).catch((err) => {
-      recordCloudError('admin_peer_read', err);
+    readCollectionSafe('leaderboard_entries', async () => {
+      const snaps = await fetchSnaps(collection(db, 'leaderboard_entries'));
+      snaps.forEach((s) => acc.existingLbByUid.set(s.id, s.data() as Record<string, unknown>));
+      acc.discovery.leaderboardDocs = acc.existingLbByUid.size;
+    }),
+    readCollectionSafe('peer_presence', async () => {
+      const snaps = await fetchSnaps(collection(db, 'peer_presence'));
+      snaps.forEach((s) => acc.existingPeerByUid.set(s.id, s.data() as Record<string, unknown>));
+      acc.discovery.peerPresenceDocs = acc.existingPeerByUid.size;
+    }),
+    readCollectionSafe('admins', async () => {
+      const snaps = await fetchSnaps(collection(db, 'admins'));
+      snaps.forEach((s) => acc.adminDocsByUid.set(s.id, s.data() as Record<string, unknown>));
+      acc.discovery.adminDocs = acc.adminDocsByUid.size;
+    }),
+    readCollectionSafe('fcm_tokens', async () => {
+      const snaps = await fetchSnaps(collection(db, 'fcm_tokens'));
+      snaps.forEach((s) => {
+        const d = s.data() as Record<string, unknown>;
+        const uid = clampStr(d.uid, 128);
+        if (!uid) return;
+        const updatedAtMs = Number(d.updatedAtMs || 0) || parseTimestampMs(d.updatedAt);
+        const prev = acc.fcmTokenByUid.get(uid);
+        const role: 'student' | 'teacher' = d.role === 'teacher' ? 'teacher' : 'student';
+        if (!prev || updatedAtMs >= prev.updatedAtMs) {
+          acc.fcmTokenByUid.set(uid, {
+            role: prev?.role === 'teacher' ? 'teacher' : role,
+            updatedAtMs,
+          });
+        }
+      });
+      acc.discovery.fcmTokenUids = acc.fcmTokenByUid.size;
+    }),
+    readCollectionSafe('direct_messages', async () => {
+      const snaps = await fetchSnaps(collection(db, 'direct_messages'));
+      snaps.forEach((s) => {
+        const d = s.data() as Record<string, unknown>;
+        const createdAtIso =
+          clampStr(d.createdAtIso || '', 64) || toIsoFromTimestampOrString(d.createdAt);
+        const sUid = clampStr(d.senderUid, 128);
+        if (sUid) {
+          const prev = acc.dmPeersByUid.get(sUid);
+          acc.dmPeersByUid.set(sUid, {
+            name: clampStr(d.senderName, 120) || prev?.name || 'Grade 9 Student',
+            role: d.senderRole === 'teacher' || prev?.role === 'teacher' ? 'teacher' : 'student',
+            numericId: Number(d.senderNumericId) || prev?.numericId,
+            avatarUrl: sanitizeAvatarForFirestore(d.senderAvatarUrl) || prev?.avatarUrl || '',
+            lastActiveIso:
+              [prev?.lastActiveIso, createdAtIso].filter(Boolean).sort().pop() || '',
+          });
+        }
+        const rUid = clampStr(d.recipientUid, 128);
+        if (rUid) {
+          const prev = acc.dmPeersByUid.get(rUid);
+          acc.dmPeersByUid.set(rUid, {
+            name: clampStr(d.recipientName, 120) || prev?.name || 'Grade 9 Student',
+            role: prev?.role || 'student',
+            numericId: Number(d.recipientNumericId) || prev?.numericId,
+            avatarUrl: prev?.avatarUrl || '',
+            lastActiveIso:
+              [prev?.lastActiveIso, createdAtIso].filter(Boolean).sort().pop() || '',
+          });
+        }
+      });
+      acc.discovery.directMessageUids = acc.dmPeersByUid.size;
+    }),
+    readCollectionSafe('announcements', async () => {
+      const snaps = await fetchSnaps(collection(db, 'announcements'));
+      snaps.forEach((s) => {
+        const d = s.data() as Record<string, unknown>;
+        const aUid = clampStr(d.authorUid, 128);
+        if (!aUid) return;
+        const createdAtIso =
+          clampStr(d.createdAtIso || '', 64) || toIsoFromTimestampOrString(d.createdAt);
+        const prev = acc.announcementAuthorsByUid.get(aUid);
+        acc.announcementAuthorsByUid.set(aUid, {
+          name: clampStr(d.authorName, 120) || prev?.name || 'Teacher',
+          createdAtIso: [prev?.createdAtIso, createdAtIso].filter(Boolean).sort().pop() || '',
+        });
+      });
+      acc.discovery.announcementUids = acc.announcementAuthorsByUid.size;
+    }),
+    readCollectionSafe('quiz_attempts_group', async () => {
+      const snaps = await fetchSnaps(collectionGroup(db, 'quiz_attempts'));
+      snaps.forEach((s) => {
+        const d = s.data() as Record<string, unknown>;
+        const parentUid = s.ref?.parent?.parent?.id || '';
+        const uid = clampStr(d.userId || parentUid, 128);
+        if (!uid) return;
+        const prev = acc.quizAttemptsByUid.get(uid) || {
+          quizzesCompleted: 0,
+          questionsAnswered: 0,
+          correctAnswers: 0,
+          quizPoints: 0,
+          scoreSum: 0,
+          bestScore: 0,
+          latestIso: '',
+        };
+        const score = clampPercent(d.scorePercent);
+        const createdIso = toIsoFromTimestampOrString(d.createdAt);
+        acc.quizAttemptsByUid.set(uid, {
+          quizzesCompleted: prev.quizzesCompleted + 1,
+          questionsAnswered: prev.questionsAnswered + clampNonNegInt(d.totalQuestions, 500),
+          correctAnswers: prev.correctAnswers + clampNonNegInt(d.correctCount, 500),
+          quizPoints: prev.quizPoints + clampNonNegInt(d.pointsAwarded, 1000),
+          scoreSum: prev.scoreSum + score,
+          bestScore: Math.max(prev.bestScore, score),
+          latestIso: [prev.latestIso, createdIso].filter(Boolean).sort().pop() || '',
+        });
+      });
+      acc.discovery.quizAttemptUids = acc.quizAttemptsByUid.size;
+    }),
+    readCollectionSafe('account_revocations', async () => {
+      const snaps = await fetchSnaps(collection(db, 'account_revocations'));
+      snaps.forEach((s) => {
+        const d = s.data() as Record<string, unknown>;
+        if (d.reason !== 'account_deleted') return;
+        const targetUid = clampStr(d.targetUid, 128);
+        const acctKey = clampStr(d.accountKey, 128);
+        if (targetUid) acc.revokedTargetUids.add(targetUid);
+        if (acctKey) acc.revokedAccountKeys.add(acctKey);
+      });
     }),
   ]);
 
-  // Build unified canonical account pool from passed accounts + /users + /school_accounts + /leaderboard_entries + /peer_presence
+  // Discover all UIDs referenced anywhere outside /users and attempt individual getDoc('/users/{uid}') lookups
+  const candidateUids = new Set<string>([
+    ...acc.existingLbByUid.keys(),
+    ...acc.existingPeerByUid.keys(),
+    ...acc.adminDocsByUid.keys(),
+    ...acc.fcmTokenByUid.keys(),
+    ...acc.dmPeersByUid.keys(),
+    ...acc.announcementAuthorsByUid.keys(),
+    ...acc.quizAttemptsByUid.keys(),
+  ]);
+
+  const missingUserUids: string[] = [];
+  for (const uid of candidateUids) {
+    if (!uid || !VALID_ID_REGEX.test(uid)) continue;
+    if (acc.existingUsersByUid.has(uid)) continue;
+    if (acc.revokedTargetUids.has(uid)) {
+      acc.discovery.revokedKeysSkipped += 1;
+      continue;
+    }
+    missingUserUids.push(uid);
+  }
+
+  if (missingUserUids.length > 0) {
+    const BATCH = 15;
+    for (let i = 0; i < missingUserUids.length; i += BATCH) {
+      const slice = missingUserUids.slice(i, i + BATCH);
+      await Promise.all(
+        slice.map(async (uid) => {
+          try {
+            const uRef = doc(db, 'users', uid);
+            const snap = await withCloudTimeout(
+              forceServer ? getDocFromServer(uRef).catch(() => getDoc(uRef)) : getDoc(uRef),
+              5000,
+              null
+            );
+            if (snap && snap.exists()) {
+              const data = snap.data() as Record<string, unknown>;
+              acc.existingUsersByUid.set(uid, data);
+              const em = clampStr(data.email || '', 180).toLowerCase();
+              if (em) acc.emailToUserUid.set(em, uid);
+              acc.discovery.directUserDocLookups += 1;
+              acc.discovery.usersDocs = acc.existingUsersByUid.size;
+            } else {
+              acc.discovery.orphanedUidsResolved += 1;
+            }
+          } catch {
+            acc.discovery.orphanedUidsResolved += 1;
+          }
+        })
+      );
+    }
+  }
+
+  lastAdminDiscoveryCounts = { ...acc.discovery };
+  return acc;
+}
+
+function buildMergedCloudAccountsPool(
+  acc: CloudScanAccumulator,
+  seedAccounts: CloudRegisteredAccount[] = []
+): CloudRegisteredAccount[] {
   const mergedByKey = new Map<string, CloudRegisteredAccount>();
   const emailToMergeKey = new Map<string, string>();
   const uidToMergeKey = new Map<string, string>();
@@ -1659,11 +2002,31 @@ export async function reconcileAndBackfillAllAccountsAsAdmin(
     const email = clampStr(acct.email || '', 180).toLowerCase();
     const uid = clampStr(acct.uid || '', 128);
     const accountKey = clampStr(acct.accountKey || '', 128);
-    const key =
+
+    // Check revocation tombstones for synthetic/orphaned records when no /users doc exists
+    if (uid && !acc.existingUsersByUid.has(uid) && acc.revokedTargetUids.has(uid)) {
+      return;
+    }
+
+    let key =
       (email && emailToMergeKey.get(email)) ||
       (uid && uidToMergeKey.get(uid)) ||
-      (accountKey && uidToMergeKey.get(accountKey)) ||
-      (email ? `email:${email}` : uid ? `uid:${uid}` : accountKey ? `acct:${accountKey}` : '');
+      (accountKey && uidToMergeKey.get(accountKey));
+
+    if (key) {
+      const existingCandidate = mergedByKey.get(key);
+      if (existingCandidate) {
+        const emailConflict = Boolean(email && existingCandidate.email && existingCandidate.email !== email);
+        const uidConflict = Boolean(uid && existingCandidate.uid && existingCandidate.uid !== uid);
+        if (emailConflict || uidConflict) {
+          key = undefined;
+        }
+      }
+    }
+
+    if (!key) {
+      key = email ? `email:${email}` : uid ? `uid:${uid}` : accountKey ? `acct:${accountKey}` : '';
+    }
     if (!key) return;
 
     const prev = mergedByKey.get(key);
@@ -1701,8 +2064,10 @@ export async function reconcileAndBackfillAllAccountsAsAdmin(
         mergedCorrect
       );
       const isMain = email === MAIN_ADMIN_EMAIL || prev.email === MAIN_ADMIN_EMAIL;
+      const isGenericName = (n?: string) =>
+        !n || n === 'Grade 9 Student' || n.startsWith('Student ');
       const safeName =
-        acct.name && acct.name !== 'Grade 9 Student' && acct.name.length >= (prev.name?.length || 0)
+        !isGenericName(acct.name) && (isGenericName(prev.name) || acct.name.length >= prev.name.length)
           ? acct.name
           : prev.name || acct.name || 'Grade 9 Student';
 
@@ -1744,20 +2109,20 @@ export async function reconcileAndBackfillAllAccountsAsAdmin(
     if (accountKey) uidToMergeKey.set(accountKey, key);
   };
 
-  for (const [docId, uData] of existingUsersByUid.entries()) {
+  for (const [docId, uData] of acc.existingUsersByUid.entries()) {
     const mapped = mapUserDocToCloudRegisteredAccount(docId, uData);
     if (mapped) upsertIntoPool(mapped);
   }
-  for (const [, sData] of existingSchoolByEmail.entries()) {
+  for (const [, sData] of acc.existingSchoolByEmail.entries()) {
     const email = clampStr(sData.email, 180).toLowerCase();
     if (!email) continue;
     const isMain = email === MAIN_ADMIN_EMAIL;
     upsertIntoPool({
       accountKey: clampStr(sData.accountKey, 128),
-      uid: emailToUserUid.get(email),
+      uid: acc.emailToUserUid.get(email),
       name: clampStr(sData.name || 'Grade 9 Student', 120) || 'Grade 9 Student',
       email,
-      role: isMain || sData.role === 'teacher' ? 'teacher' : 'student',
+      role: isMain || sData.role === 'teacher' || Boolean(sData.isAdmin) ? 'teacher' : 'student',
       isAdmin: isMain || Boolean(sData.isAdmin),
       grade: clampStr(sData.grade || 'Grade 9', 40),
       bio: clampStr(sData.bio || '', 500),
@@ -1782,10 +2147,39 @@ export async function reconcileAndBackfillAllAccountsAsAdmin(
       createdAtIso: clampStr(sData.createdAtIso || '', 64) || new Date().toISOString(),
     });
   }
-  for (const acct of accounts) {
+  for (const [adminUid, adminData] of acc.adminDocsByUid.entries()) {
+    const email = clampStr(adminData.email, 180).toLowerCase();
+    upsertIntoPool({
+      uid: adminUid,
+      name: email ? email.split('@')[0] : `Admin ${adminUid.slice(0, 6)}`,
+      email,
+      role: 'teacher',
+      isAdmin: true,
+      grade: '',
+      bio: '',
+      birthday: '',
+      avatarUrl: '',
+      isRestricted: false,
+      restrictionReason: '',
+      totalPoints: 0,
+      quizPoints: 0,
+      activityPoints: 0,
+      quizzesCompleted: 0,
+      correctAnswers: 0,
+      questionsAnswered: 0,
+      avgScorePercent: 0,
+      bestScorePercent: 0,
+      fairScore: 0,
+      activityScore: 0,
+      lastLoginAt: '',
+      lastActiveAt: '',
+      createdAtIso: toIsoFromTimestampOrString(adminData.createdAt) || new Date().toISOString(),
+    });
+  }
+  for (const acct of seedAccounts) {
     upsertIntoPool(acct);
   }
-  for (const [lbUid, lbData] of existingLbByUid.entries()) {
+  for (const [lbUid, lbData] of acc.existingLbByUid.entries()) {
     const row = mapDocToCloudLeaderboardRow(lbUid, lbData);
     upsertIntoPool({
       uid: row.uid,
@@ -1826,13 +2220,13 @@ export async function reconcileAndBackfillAllAccountsAsAdmin(
       createdAtIso: row.lastActiveAt || new Date().toISOString(),
     });
   }
-  for (const [peerUid, peerData] of existingPeerByUid.entries()) {
+  for (const [peerUid, peerData] of acc.existingPeerByUid.entries()) {
     upsertIntoPool({
       uid: peerUid,
       numericId: Number(peerData.numericId) || undefined,
       name: clampStr(peerData.name || 'Grade 9 Student', 120) || 'Grade 9 Student',
       email: '',
-      role: peerData.role === 'teacher' ? 'teacher' : 'student',
+      role: peerData.role === 'teacher' || Boolean(peerData.isAdmin) ? 'teacher' : 'student',
       isAdmin: Boolean(peerData.isAdmin),
       grade: clampStr(peerData.grade || 'Grade 9', 40),
       bio: clampStr(peerData.bio || '', 500),
@@ -1851,17 +2245,173 @@ export async function reconcileAndBackfillAllAccountsAsAdmin(
       fairScore: 0,
       activityScore: 0,
       lastLoginAt: '',
-      lastActiveAt: clampStr(peerData.lastActiveAtIso || '', 64) || toIsoFromTimestampOrString(peerData.updatedAt),
+      lastActiveAt:
+        clampStr(peerData.lastActiveAtIso || '', 64) || toIsoFromTimestampOrString(peerData.updatedAt),
       createdAtIso: toIsoFromTimestampOrString(peerData.updatedAt) || new Date().toISOString(),
     });
   }
+  for (const [dmUid, dmInfo] of acc.dmPeersByUid.entries()) {
+    upsertIntoPool({
+      uid: dmUid,
+      numericId: dmInfo.numericId,
+      name: dmInfo.name || `Student ${dmUid.slice(0, 6)}`,
+      email: '',
+      role: dmInfo.role,
+      isAdmin: false,
+      grade: 'Grade 9',
+      bio: '',
+      birthday: '',
+      avatarUrl: dmInfo.avatarUrl,
+      isRestricted: false,
+      restrictionReason: '',
+      totalPoints: 0,
+      quizPoints: 0,
+      activityPoints: 0,
+      quizzesCompleted: 0,
+      correctAnswers: 0,
+      questionsAnswered: 0,
+      avgScorePercent: 0,
+      bestScorePercent: 0,
+      fairScore: 0,
+      activityScore: 0,
+      lastLoginAt: '',
+      lastActiveAt: dmInfo.lastActiveIso,
+      createdAtIso: dmInfo.lastActiveIso || new Date().toISOString(),
+    });
+  }
+  for (const [qaUid, qaAgg] of acc.quizAttemptsByUid.entries()) {
+    const avgScore =
+      qaAgg.quizzesCompleted > 0 ? Math.round((qaAgg.scoreSum / qaAgg.quizzesCompleted) * 10) / 10 : 0;
+    const computed = computeStudentFairMetrics({
+      correctAnswers: qaAgg.correctAnswers,
+      questionsAnswered: qaAgg.questionsAnswered,
+      quizzesCompleted: qaAgg.quizzesCompleted,
+      avgScorePercent: avgScore,
+      bestScorePercent: qaAgg.bestScore,
+      activityPoints: 0,
+    });
+    upsertIntoPool({
+      uid: qaUid,
+      name: `Student ${qaUid.slice(0, 6)}`,
+      email: '',
+      role: 'student',
+      isAdmin: false,
+      grade: 'Grade 9',
+      bio: '',
+      birthday: '',
+      avatarUrl: '',
+      isRestricted: false,
+      restrictionReason: '',
+      totalPoints: qaAgg.quizPoints,
+      quizPoints: qaAgg.quizPoints,
+      activityPoints: 0,
+      quizzesCompleted: computed.quizzesCompleted,
+      correctAnswers: computed.correctAnswers,
+      questionsAnswered: computed.questionsAnswered,
+      avgScorePercent: computed.avgScorePercent,
+      bestScorePercent: computed.bestScorePercent,
+      fairScore: computed.fairScore,
+      activityScore: computed.activityScore,
+      lastLoginAt: '',
+      lastActiveAt: qaAgg.latestIso,
+      createdAtIso: qaAgg.latestIso || new Date().toISOString(),
+    });
+  }
+  for (const [fcmUid, fcmMeta] of acc.fcmTokenByUid.entries()) {
+    upsertIntoPool({
+      uid: fcmUid,
+      name: `Student ${fcmUid.slice(0, 6)}`,
+      email: '',
+      role: fcmMeta.role,
+      isAdmin: false,
+      grade: 'Grade 9',
+      bio: '',
+      birthday: '',
+      avatarUrl: '',
+      isRestricted: false,
+      restrictionReason: '',
+      totalPoints: 0,
+      quizPoints: 0,
+      activityPoints: 0,
+      quizzesCompleted: 0,
+      correctAnswers: 0,
+      questionsAnswered: 0,
+      avgScorePercent: 0,
+      bestScorePercent: 0,
+      fairScore: 0,
+      activityScore: 0,
+      updated_at_ms: fcmMeta.updatedAtMs,
+      lastLoginAt: '',
+      lastActiveAt: fcmMeta.updatedAtMs > 0 ? new Date(fcmMeta.updatedAtMs).toISOString() : '',
+      createdAtIso:
+        fcmMeta.updatedAtMs > 0 ? new Date(fcmMeta.updatedAtMs).toISOString() : new Date().toISOString(),
+    });
+  }
+  for (const [annUid, annMeta] of acc.announcementAuthorsByUid.entries()) {
+    upsertIntoPool({
+      uid: annUid,
+      name: annMeta.name || `Teacher ${annUid.slice(0, 6)}`,
+      email: '',
+      role: 'teacher',
+      isAdmin: false,
+      grade: '',
+      bio: '',
+      birthday: '',
+      avatarUrl: '',
+      isRestricted: false,
+      restrictionReason: '',
+      totalPoints: 0,
+      quizPoints: 0,
+      activityPoints: 0,
+      quizzesCompleted: 0,
+      correctAnswers: 0,
+      questionsAnswered: 0,
+      avgScorePercent: 0,
+      bestScorePercent: 0,
+      fairScore: 0,
+      activityScore: 0,
+      lastLoginAt: '',
+      lastActiveAt: annMeta.createdAtIso,
+      createdAtIso: annMeta.createdAtIso || new Date().toISOString(),
+    });
+  }
+
+  return Array.from(mergedByKey.values());
+}
+
+let lastLeaderboardBackfillAt = 0;
+
+export async function reconcileAndBackfillAllAccountsAsAdmin(
+  accounts: CloudRegisteredAccount[] = [],
+  force = false
+): Promise<AdminBackfillSummary> {
+  const emptySummary: AdminBackfillSummary = {
+    totalMerged: 0,
+    usersCreated: 0,
+    usersUpdated: 0,
+    leaderboardSynced: 0,
+    peersSynced: 0,
+    discovery: emptyDiscoveryCounts(),
+    permissionDeniedScopes: [],
+    errors: [],
+  };
+  if (!(await isCurrentUserCloudAdmin())) return emptySummary;
+  const now = Date.now();
+  if (!force && now - lastLeaderboardBackfillAt < 20_000) {
+    return emptySummary;
+  }
+  lastLeaderboardBackfillAt = now;
+
+  const acc = await scanAllCloudCollectionsForAdmin(force);
+  const pooledAccounts = buildMergedCloudAccountsPool(acc, accounts);
+  const { existingUsersByUid, emailToUserUid, existingLbByUid, existingPeerByUid } = acc;
 
   let usersCreated = 0;
   let usersUpdated = 0;
   let leaderboardSynced = 0;
   let peersSynced = 0;
 
-  for (const acct of mergedByKey.values()) {
+  for (const acct of pooledAccounts) {
     const email = clampStr(acct.email || '', 180).toLowerCase();
     const isMain = email === MAIN_ADMIN_EMAIL;
     let docId = clampStr(
@@ -1978,7 +2528,7 @@ export async function reconcileAndBackfillAllAccountsAsAdmin(
     );
 
     // 1. Backfill / reconcile /users/{docId} when email >= 3 chars is available
-    if (email.length >= 3) {
+    if (email.length >= 3 && email.length <= 180) {
       const userMissing = !existingUser;
       const existingUserPts = Math.max(
         clampNonNegInt(existingUser?.totalPoints, 1000000),
@@ -2041,12 +2591,27 @@ export async function reconcileAndBackfillAllAccountsAsAdmin(
             });
             usersCreated += 1;
           } else {
-            await setDoc(userRef, sharedFields, { merge: true });
+            await setDoc(
+              userRef,
+              {
+                uid: existingUser.uid || docId,
+                email: existingUser.email || email,
+                role: existingUser.role === 'teacher' || existingUser.role === 'student' ? existingUser.role : safeRole,
+                isAdmin: typeof existingUser.isAdmin === 'boolean' ? existingUser.isAdmin : safeAdmin,
+                createdAt: existingUser.createdAt || serverTimestamp(),
+                ...sharedFields,
+              },
+              { merge: true }
+            );
             usersUpdated += 1;
           }
           clearCloudError('admin_users_backfill');
         } catch (err) {
           recordCloudError('admin_users_backfill', err);
+          if (isPermissionDeniedError(err)) {
+            acc.permissionDeniedScopes.push('admin_users_backfill');
+          }
+          acc.errors.push(`admin_users_backfill(${docId}): ${err instanceof Error ? err.message : String(err)}`);
         }
       }
     }
@@ -2116,12 +2681,24 @@ export async function reconcileAndBackfillAllAccountsAsAdmin(
               ...metrics,
             });
           } else {
-            await setDoc(lbRef, metrics, { merge: true });
+            await setDoc(
+              lbRef,
+              {
+                uid: existingLb?.uid || docId,
+                role: 'student',
+                ...metrics,
+              },
+              { merge: true }
+            );
           }
           clearCloudError('admin_leaderboard_backfill');
           leaderboardSynced += 1;
         } catch (err) {
           recordCloudError('admin_leaderboard_backfill', err);
+          if (isPermissionDeniedError(err)) {
+            acc.permissionDeniedScopes.push('admin_leaderboard_backfill');
+          }
+          acc.errors.push(`admin_leaderboard_backfill(${docId}): ${err instanceof Error ? err.message : String(err)}`);
         }
       }
     }
@@ -2182,16 +2759,23 @@ export async function reconcileAndBackfillAllAccountsAsAdmin(
         peersSynced += 1;
       } catch (err) {
         recordCloudError('admin_peer_backfill', err);
+        if (isPermissionDeniedError(err)) {
+          acc.permissionDeniedScopes.push('admin_peer_backfill');
+        }
+        acc.errors.push(`admin_peer_backfill(${docId}): ${err instanceof Error ? err.message : String(err)}`);
       }
     }
   }
 
   return {
-    totalMerged: mergedByKey.size,
+    totalMerged: pooledAccounts.length,
     usersCreated,
     usersUpdated,
     leaderboardSynced,
     peersSynced,
+    discovery: acc.discovery,
+    permissionDeniedScopes: Array.from(new Set(acc.permissionDeniedScopes)),
+    errors: acc.errors,
   };
 }
 
@@ -2204,107 +2788,20 @@ export async function backfillMissingLeaderboardEntriesAsAdmin(
 }
 
 export async function fetchCloudRegisteredUsersAsAdminFromServer(): Promise<
-  CloudFetchResult<CloudRegisteredAccount[]>
+  CloudFetchResult<CloudRegisteredAccount[]> & {
+    discovery?: CloudDiscoveryCounts;
+  }
 > {
   if (!(await isCurrentUserCloudAdmin())) {
     return { ok: false, data: [], fromServer: false, permissionDenied: false };
   }
 
-  const byEmail = new Map<string, CloudRegisteredAccount>();
-  let fromServer = true;
-  let permissionDenied = false;
-  let lastError: string | undefined;
+  const acc = await scanAllCloudCollectionsForAdmin(true);
+  const accountsList = buildMergedCloudAccountsPool(acc, []);
+  const permissionDenied =
+    acc.permissionDeniedScopes.includes('users') && accountsList.length === 0;
+  const fromServer = !acc.errors.some((e) => e.startsWith('users:'));
 
-  try {
-    const q = query(
-      collection(db, 'users'),
-      where('role', 'in', ['student', 'teacher'])
-    );
-    const snaps = await getDocsFromServer(q);
-    snaps.forEach((docSnap) => {
-      const mapped = mapUserDocToCloudRegisteredAccount(
-        docSnap.id,
-        docSnap.data() as Record<string, unknown>
-      );
-      if (!mapped) return;
-      byEmail.set(mapped.email, mapped);
-    });
-    clearCloudError('admin_users');
-  } catch (err) {
-    fromServer = false;
-    permissionDenied = isPermissionDeniedError(err);
-    lastError = err instanceof Error ? err.message : String(err);
-    logStructuredFirestoreError('admin_users', err, OperationType.LIST, 'users');
-  }
-
-  try {
-    const q = query(
-      collection(db, 'school_accounts'),
-      where('role', 'in', ['student', 'teacher'])
-    );
-    const snaps = fromServer ? await getDocsFromServer(q) : await getDocs(q);
-    snaps.forEach((docSnap) => {
-      const d = docSnap.data();
-      const email = clampStr(d.email, 180).toLowerCase();
-      if (!email) return;
-      const isMain = email === MAIN_ADMIN_EMAIL;
-      const existing = byEmail.get(email);
-      if (existing) {
-        existing.accountKey = clampStr(d.accountKey || docSnap.id, 128);
-        if (!existing.grade && d.grade) existing.grade = clampStr(d.grade, 40);
-        if (!existing.bio && d.bio) existing.bio = clampStr(d.bio, 500);
-        if (!existing.birthday && d.birthday) existing.birthday = clampStr(d.birthday, 20);
-        if (!existing.avatarUrl && d.avatarUrl) {
-          existing.avatarUrl = sanitizeAvatarForFirestore(d.avatarUrl);
-        }
-        return;
-      }
-      byEmail.set(email, {
-        accountKey: clampStr(d.accountKey || docSnap.id, 128),
-        name: clampStr(d.name || 'Grade 9 Student', 120) || 'Grade 9 Student',
-        email,
-        role: isMain || d.role === 'teacher' ? 'teacher' : 'student',
-        isAdmin: isMain || Boolean(d.isAdmin),
-        grade: clampStr(d.grade || '', 40),
-        bio: clampStr(d.bio || '', 500),
-        birthday: clampStr(d.birthday || '', 20),
-        avatarUrl: sanitizeAvatarForFirestore(d.avatarUrl),
-        isRestricted: false,
-        restrictionReason: '',
-        totalPoints: 0,
-        quizPoints: 0,
-        activityPoints: 0,
-        quizzesCompleted: 0,
-        correctAnswers: 0,
-        questionsAnswered: 0,
-        avgScorePercent: 0,
-        bestScorePercent: 0,
-        fairScore: 0,
-        activityScore: 0,
-        total_points_v2: 0,
-        quiz_points_v2: 0,
-        activity_points_v2: 0,
-        quiz_attempt_count_v2: 0,
-        questions_answered_v2: 0,
-        correct_answers_v2: 0,
-        avg_score_percent_v2: 0,
-        best_score_percent_v2: 0,
-        fair_score_v2: 0,
-        activity_score_v2: 0,
-        state_version_v2: 1,
-        updated_at_ms: parseTimestampMs(d.updatedAt) || Date.now(),
-        lastLoginAt: '',
-        lastActiveAt: toIsoFromTimestampOrString(d.updatedAt),
-        createdAtIso: clampStr(d.createdAtIso || '', 64) || new Date().toISOString(),
-      });
-    });
-    clearCloudError('admin_school_accounts');
-  } catch (err) {
-    if (isPermissionDeniedError(err)) permissionDenied = true;
-    logStructuredFirestoreError('admin_school_accounts', err, OperationType.LIST, 'school_accounts');
-  }
-
-  const accountsList = Array.from(byEmail.values());
   void backfillMissingLeaderboardEntriesAsAdmin(accountsList).catch((err) =>
     recordCloudError('admin_leaderboard_backfill', err)
   );
@@ -2313,7 +2810,8 @@ export async function fetchCloudRegisteredUsersAsAdminFromServer(): Promise<
     data: accountsList,
     fromServer,
     permissionDenied,
-    error: lastError,
+    error: acc.errors[0],
+    discovery: acc.discovery,
   };
 }
 
@@ -2334,23 +2832,41 @@ export function subscribeCloudRegisteredUsersAsAdmin(
 
   const emitMerged = () => {
     if (disposed) return;
-    const byEmail = new Map<string, CloudRegisteredAccount>();
-    for (const u of usersDocs) {
-      byEmail.set(u.email, { ...u });
-    }
-    for (const a of accountDocs) {
-      const existing = byEmail.get(a.email);
-      if (existing) {
-        existing.accountKey = a.accountKey;
-        if (!existing.grade && a.grade) existing.grade = a.grade;
-        if (!existing.bio && a.bio) existing.bio = a.bio;
-        if (!existing.birthday && a.birthday) existing.birthday = a.birthday;
-        if (!existing.avatarUrl && a.avatarUrl) existing.avatarUrl = a.avatarUrl;
+    const byKey = new Map<string, CloudRegisteredAccount>();
+    const emailToKey = new Map<string, string>();
+    const uidToKey = new Map<string, string>();
+
+    const upsert = (acct: CloudRegisteredAccount) => {
+      const em = clampStr(acct.email || '', 180).toLowerCase();
+      const uid = clampStr(acct.uid || '', 128);
+      const key =
+        (em && emailToKey.get(em)) ||
+        (uid && uidToKey.get(uid)) ||
+        (em ? `email:${em}` : uid ? `uid:${uid}` : acct.accountKey ? `acct:${acct.accountKey}` : '');
+      if (!key) return;
+      const existing = byKey.get(key);
+      if (!existing) {
+        byKey.set(key, { ...acct });
       } else {
-        byEmail.set(a.email, { ...a });
+        byKey.set(key, {
+          ...existing,
+          uid: existing.uid || acct.uid,
+          accountKey: acct.accountKey || existing.accountKey,
+          email: existing.email || em,
+          grade: existing.grade || acct.grade,
+          bio: existing.bio || acct.bio,
+          birthday: existing.birthday || acct.birthday,
+          avatarUrl: existing.avatarUrl || acct.avatarUrl,
+        });
       }
-    }
-    const merged = Array.from(byEmail.values());
+      if (em) emailToKey.set(em, key);
+      if (uid) uidToKey.set(uid, key);
+    };
+
+    for (const u of usersDocs) upsert(u);
+    for (const a of accountDocs) upsert(a);
+
+    const merged = Array.from(byKey.values());
     void backfillMissingLeaderboardEntriesAsAdmin(merged).catch((err) =>
       recordCloudError('admin_leaderboard_backfill', err)
     );
@@ -2382,12 +2898,8 @@ export function subscribeCloudRegisteredUsersAsAdmin(
     if (!(await isCurrentUserCloudAdmin()) || disposed) return;
 
     try {
-      const qUsers = query(
-        collection(db, 'users'),
-        where('role', 'in', ['student', 'teacher'])
-      );
       unsubUsers = onSnapshot(
-        qUsers,
+        collection(db, 'users'),
         (snaps) => {
           clearCloudError('admin_users_live');
           const list: CloudRegisteredAccount[] = [];
@@ -2412,12 +2924,8 @@ export function subscribeCloudRegisteredUsersAsAdmin(
     }
 
     try {
-      const qAccounts = query(
-        collection(db, 'school_accounts'),
-        where('role', 'in', ['student', 'teacher'])
-      );
       unsubAccounts = onSnapshot(
-        qAccounts,
+        collection(db, 'school_accounts'),
         (snaps) => {
           clearCloudError('admin_school_accounts_live');
           const list: CloudRegisteredAccount[] = [];
@@ -2430,7 +2938,7 @@ export function subscribeCloudRegisteredUsersAsAdmin(
               accountKey: clampStr(d.accountKey || docSnap.id, 128),
               name: clampStr(d.name || 'Grade 9 Student', 120) || 'Grade 9 Student',
               email,
-              role: isMain || d.role === 'teacher' ? 'teacher' : 'student',
+              role: isMain || d.role === 'teacher' || Boolean(d.isAdmin) ? 'teacher' : 'student',
               isAdmin: isMain || Boolean(d.isAdmin),
               grade: clampStr(d.grade || '', 40),
               bio: clampStr(d.bio || '', 500),
@@ -2498,11 +3006,7 @@ export async function updateCloudUserAsAdmin(params: {
   let targetUid = clampStr(params.uid || '', 128);
   if (!targetUid && email) {
     try {
-      const q = query(
-        collection(db, 'users'),
-        where('role', 'in', ['student', 'teacher'])
-      );
-      const snaps = await getDocs(q);
+      const snaps = await getDocs(collection(db, 'users'));
       snaps.forEach((docSnap) => {
         const d = docSnap.data();
         if (String(d.email || '').trim().toLowerCase() === email) {
@@ -2667,11 +3171,7 @@ export async function deleteCloudUserAsAdmin(email: string, uid?: string): Promi
   let targetUid = clampStr(uid || '', 128);
   if (!targetUid) {
     try {
-      const q = query(
-        collection(db, 'users'),
-        where('role', 'in', ['student', 'teacher'])
-      );
-      const snaps = await getDocs(q);
+      const snaps = await getDocs(collection(db, 'users'));
       snaps.forEach((docSnap) => {
         const d = docSnap.data();
         if (String(d.email || '').trim().toLowerCase() === normalized) {
@@ -2759,9 +3259,10 @@ export async function pushSchoolAccountsAsAdmin(
       } else {
         await setDoc(ref, payload, { merge: true });
       }
+      clearCloudError('push_school_accounts');
       synced += 1;
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, path);
+      logStructuredFirestoreError('push_school_accounts', err, OperationType.WRITE, path);
     }
   }
   return synced;
@@ -2904,10 +3405,13 @@ export async function fetchFirestoreLeaderboardFromServer(): Promise<
     return { ok: false, data: [], fromServer: false, permissionDenied: false };
   }
   try {
-    const q = query(
-      collection(db, 'leaderboard_entries'),
-      where('role', '==', 'student')
-    );
+    const isAdminViewer = await isCurrentUserCloudAdmin().catch(() => false);
+    const q = isAdminViewer
+      ? query(collection(db, 'leaderboard_entries'))
+      : query(
+          collection(db, 'leaderboard_entries'),
+          where('role', '==', 'student')
+        );
     const snaps = await getDocsFromServer(q);
     clearCloudError('leaderboard_entries');
     const rows: CloudLeaderboardRow[] = [];
@@ -3437,15 +3941,31 @@ export function subscribeCurrentUserAccountValidity(
     if ((fbUser.email || '').trim().toLowerCase() !== normalized) return;
 
     let sawUserDoc = false;
+    let verifyingDeletion = false;
     unsubs.push(
       onSnapshot(
         doc(db, 'users', fbUser.uid),
         (snap) => {
           if (disposed) return;
+          if (snap.metadata.hasPendingWrites || snap.metadata.fromCache) {
+            return;
+          }
           if (snap.exists()) {
             sawUserDoc = true;
-          } else if (sawUserDoc) {
-            fireOnce('account_deleted');
+          } else if (sawUserDoc && !verifyingDeletion) {
+            verifyingDeletion = true;
+            void getDocFromServer(doc(db, 'users', fbUser.uid))
+              .then((serverSnap) => {
+                if (!disposed && !serverSnap.exists()) {
+                  fireOnce('account_deleted');
+                }
+              })
+              .catch(() => {
+                // Ignore transient server/permission check failures rather than forcing logout
+              })
+              .finally(() => {
+                verifyingDeletion = false;
+              });
           }
         },
         () => {}

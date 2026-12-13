@@ -577,6 +577,19 @@ export interface Translations {
     refreshBtn: string;
     refreshBackfillBtn: string;
     backfillSuccessMsg: string;
+    discoverySummaryTitle: string;
+    discoverySummarySub: string;
+    discoveryUsersLabel: string;
+    discoverySchoolLabel: string;
+    discoveryLeaderboardLabel: string;
+    discoveryPresenceLabel: string;
+    discoveryFcmLabel: string;
+    discoveryActivityLabel: string;
+    discoveryOrphanedLabel: string;
+    discoveryServerLabel: string;
+    discoveryMergedLabel: string;
+    discoveryAuthNote: string;
+    discoveryPermissionNote: string;
     privacyNote: string;
     searchPlaceholder: string;
     searchClear: string;
@@ -996,6 +1009,83 @@ export interface Translations {
     readFullTextbookBtn: string;
     previewTextbookBtn: string;
   };
+  chapterSectionQa: {
+    title: string;
+    subtitle: string;
+    all11ChaptersBack: string;
+    openChapterBtn: string;
+    tabExercises: string;
+    tabSectionReviews: string;
+    tabChapterReview: string;
+    allSectionsFilter: string;
+    sectionWord: string;
+    unassignedSection: string;
+    searchPlaceholder: string;
+    clearSearch: string;
+    showAllAnswers: string;
+    hideAllAnswers: string;
+    showAnswer: string;
+    hideAnswer: string;
+    answerLabel: string;
+    explanationLabel: string;
+    itemsCount: string;
+    emptyChapterTitle: string;
+    emptySubSectionTitle: string;
+    emptySubSectionDesc: string;
+    emptySearchDesc: string;
+    clearFiltersBtn: string;
+    addQaBtn: string;
+    editQaTitle: string;
+    addQaTitle: string;
+    targetChapterLabel: string;
+    categoryLabel: string;
+    sectionIdLabel: string;
+    sectionIdPlaceholder: string;
+    sectionTitleLabel: string;
+    sectionTitlePlaceholder: string;
+    questionLabel: string;
+    answerLabelField: string;
+    explanationLabelField: string;
+    sourceLabelField: string;
+    sourcePlaceholder: string;
+    saveQaBtn: string;
+    updateQaBtn: string;
+    cancelBtn: string;
+    savingBtn: string;
+    savedMsg: string;
+    updatedMsg: string;
+    deletedMsg: string;
+    loadingMsg: string;
+    offlineNotice: string;
+    answerFilesHeading: string;
+    filesCount: string;
+    previewPdfBtn: string;
+    openFileBtn: string;
+    downloadFileBtn: string;
+    tapToZoomBtn: string;
+    closeZoomBtn: string;
+    zoomInBtn: string;
+    zoomOutBtn: string;
+    resetZoomBtn: string;
+    prevImageBtn: string;
+    nextImageBtn: string;
+    imageLoadErrorMsg: string;
+    noFilesAttachedTitle: string;
+    noFilesAttachedDesc: string;
+    attachFilesBtn: string;
+    attachFilesModalTitle: string;
+    selectFilesLabel: string;
+    fileTitleLabel: string;
+    fileTitlePlaceholder: string;
+    pageRangeLabel: string;
+    pageRangePlaceholder: string;
+    uploadFilesBtn: string;
+    uploadingFilesBtn: string;
+    filesUploadedMsg: string;
+    fileDeletedMsg: string;
+    pdfLabel: string;
+    imageLabel: string;
+  };
 }
 
 export const TRANSLATIONS: Record<AppLanguage, Translations> = {
@@ -1039,7 +1129,7 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
       adminDashboard: 'Admin Dashboard',
       multipleChoice: 'Multiple Choice',
       textbooksQa: 'Textbooks & Study Q&A',
-      generalQuestions: 'General Questions',
+      generalQuestions: 'Chapter & Section Q&A',
       askTeacher: 'Ask Your Teacher',
       notifications: 'Notifications',
       scienceStudio: 'Science AI Studio',
@@ -1139,8 +1229,8 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
       cardModulesLabel: 'Textbook Modules',
       chaptersCount: '11 Chapters',
       chapterQuestions: 'chapter questions',
-      cardGeneralLabel: 'General Bank',
-      generalDesc: 'General science questions',
+      cardGeneralLabel: 'Chapter & Section Q&A',
+      generalDesc: 'Exercises, section & chapter reviews',
       cardAlertsLabel: 'Unread Alerts',
       alertsDesc: 'Announcements & replies',
       cardStudioLabel: 'Study Support',
@@ -1585,6 +1675,21 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
       refreshBackfillBtn: 'Sync & Backfill All Accounts',
       backfillSuccessMsg:
         'Reconciled {total} accounts across all stores ({created} created, {updated} updated, {leaderboard} leaderboard synced).',
+      discoverySummaryTitle: 'Account Discovery & Store Diagnostics',
+      discoverySummarySub:
+        'Accounts scanned across every Firestore store, server SQLite cache, and unified directory.',
+      discoveryUsersLabel: 'Cloud /users',
+      discoverySchoolLabel: 'School Index',
+      discoveryLeaderboardLabel: 'Leaderboard',
+      discoveryPresenceLabel: 'Peer Presence',
+      discoveryFcmLabel: 'Push Tokens',
+      discoveryActivityLabel: 'DMs & Quizzes',
+      discoveryOrphanedLabel: 'Orphans Recovered',
+      discoveryServerLabel: 'Server SQLite',
+      discoveryMergedLabel: 'Merged Total',
+      discoveryAuthNote:
+        'Firebase Auth enumeration (auth.listUsers) is unavailable on Starter Tier; any Email/Password account that has never completed a single app load to write Firestore/server data must sign in once to materialize.',
+      discoveryPermissionNote: 'Skipped or permission-denied scopes: {scopes}',
       privacyNote: 'Privacy Protected: Tracking is strictly limited to in-app educational participation (quizzes, answered questions, teacher inquiries, and AI tutor practice).',
       searchPlaceholder: 'Search students, questions, chapters, and messages by name or keyword...',
       searchClear: 'Clear',
@@ -1743,9 +1848,9 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
       editProfileBtn: 'Edit Profile',
       saveProfileBtn: 'Save Account Changes',
       contentControlTitle: 'Curriculum, Quizzes & Announcements Control',
-      contentControlSub: 'Jump directly into editing any Grade 9 Science chapter, quiz bank, general question, textbook Q&A, or classroom announcement.',
+      contentControlSub: 'Jump directly into editing any Grade 9 Science chapter, quiz bank, chapter & section Q&A, textbook resource, or classroom announcement.',
       openQuizzesBtn: 'Edit Chapter Quizzes',
-      openGeneralQaBtn: 'Edit General Questions',
+      openGeneralQaBtn: 'Edit Chapter & Section Q&A',
       openTextbooksQaBtn: 'Edit Textbooks & Study Q&A',
       openHomeAnnouncementsBtn: 'Manage Announcements',
       appSettingsTitle: 'Global Application Settings & Access Control',
@@ -2004,6 +2109,83 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
       readFullTextbookBtn: 'Read Textbook (306p)',
       previewTextbookBtn: 'Preview Textbook PDF',
     },
+    chapterSectionQa: {
+      title: 'Chapter & Section Q&A · 11 Chapters',
+      subtitle: 'Choose any of the 11 chapters to browse attached answer files for Exercises, Section Reviews, and Chapter Review.',
+      all11ChaptersBack: 'All 11 Chapters',
+      openChapterBtn: 'Open Chapter',
+      tabExercises: 'Exercises',
+      tabSectionReviews: 'Section Reviews',
+      tabChapterReview: 'Chapter Review',
+      allSectionsFilter: 'All Sections',
+      sectionWord: 'Section',
+      unassignedSection: 'General Exercises',
+      searchPlaceholder: 'Search answer files, pages, or sections...',
+      clearSearch: 'Clear',
+      showAllAnswers: 'Show All Answers',
+      hideAllAnswers: 'Hide All Answers',
+      showAnswer: 'Show Answer',
+      hideAnswer: 'Hide Answer',
+      answerLabel: 'Answer',
+      explanationLabel: 'Explanation',
+      itemsCount: 'items',
+      emptyChapterTitle: 'No Answer Files Yet',
+      emptySubSectionTitle: 'No Answer PDF or Images Attached Yet',
+      emptySubSectionDesc: 'Answer PDFs or solution images (PNG, JPG, WebP) for this sub-section will appear here once attached.',
+      emptySearchDesc: 'No answer files matched your current keyword or section filter.',
+      clearFiltersBtn: 'Reset Filters',
+      addQaBtn: 'Add Q&A Item',
+      editQaTitle: 'Edit Chapter & Section Q&A',
+      addQaTitle: 'Add Chapter & Section Q&A',
+      targetChapterLabel: 'Chapter (1–11)',
+      categoryLabel: 'Sub-Section',
+      sectionIdLabel: 'Section Number (Optional)',
+      sectionIdPlaceholder: 'e.g. 1 or 2',
+      sectionTitleLabel: 'Section Title (Optional)',
+      sectionTitlePlaceholder: 'e.g. Section 1: Work and Power',
+      questionLabel: 'Question Text',
+      answerLabelField: 'Answer Text',
+      explanationLabelField: 'Explanation / Step-by-Step Solution (Optional)',
+      sourceLabelField: 'Source Label (Optional)',
+      sourcePlaceholder: 'e.g. Chapter 1 · Section 1 Review',
+      saveQaBtn: 'Save Q&A Item',
+      updateQaBtn: 'Update Q&A Item',
+      cancelBtn: 'Cancel',
+      savingBtn: 'Saving...',
+      savedMsg: 'Q&A item added.',
+      updatedMsg: 'Q&A item updated.',
+      deletedMsg: 'Q&A item removed.',
+      loadingMsg: 'Loading chapter Q&A...',
+      offlineNotice: 'Offline mode — viewing cached Chapter & Section Q&A.',
+      answerFilesHeading: 'Answer Sheets & Worked Solutions',
+      filesCount: 'files',
+      previewPdfBtn: 'Preview PDF',
+      openFileBtn: 'Open',
+      downloadFileBtn: 'Download',
+      tapToZoomBtn: 'Tap to Zoom',
+      closeZoomBtn: 'Close preview',
+      zoomInBtn: 'Zoom in',
+      zoomOutBtn: 'Zoom out',
+      resetZoomBtn: 'Reset',
+      prevImageBtn: 'Previous',
+      nextImageBtn: 'Next',
+      imageLoadErrorMsg: 'Unable to preview this image inline. Use Open or Download below.',
+      noFilesAttachedTitle: 'No Answer PDF or Images Attached Yet',
+      noFilesAttachedDesc: 'Answer PDFs or solution images (PNG, JPG, WebP) for this chapter sub-section will appear here once attached.',
+      attachFilesBtn: 'Attach Answer Files',
+      attachFilesModalTitle: 'Attach Answer PDF or Images (PNG, JPG, WebP, PDF)',
+      selectFilesLabel: 'Select PDF or Image Files (Multiple Allowed)',
+      fileTitleLabel: 'Display Title (Optional)',
+      fileTitlePlaceholder: 'e.g. Exercise (Page 14) Worked Solutions',
+      pageRangeLabel: 'Book Pages (Optional)',
+      pageRangePlaceholder: 'e.g. Pages 18–20',
+      uploadFilesBtn: 'Upload Answer Files',
+      uploadingFilesBtn: 'Uploading...',
+      filesUploadedMsg: 'Answer file(s) attached.',
+      fileDeletedMsg: 'Attachment removed.',
+      pdfLabel: 'PDF',
+      imageLabel: 'Image',
+    },
   },
 
   ku: {
@@ -2045,7 +2227,7 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
       adminDashboard: 'داشبۆردی بەڕێوەبەر',
       multipleChoice: 'هەڵبژاردنی فرە',
       textbooksQa: 'پەرتووک و پرسیار و وەڵام',
-      generalQuestions: 'پرسیارە گشتییەکان',
+      generalQuestions: 'پرسیار و وەڵامی بەش و کەرتەکان',
       askTeacher: 'پرسیار لە مامۆستا',
       notifications: 'ئاگادارکردنەوەکان',
       scienceStudio: 'ستۆدیۆی زیرەکی زانست',
@@ -2145,8 +2327,8 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
       cardModulesLabel: 'بەشەکانی پەرتووک',
       chaptersCount: '١١ بەش',
       chapterQuestions: 'پرسیاری بەشەکان',
-      cardGeneralLabel: 'بانکی گشتی',
-      generalDesc: 'پرسیارە زانستییە گشتییەکان',
+      cardGeneralLabel: 'پرسیاری بەش و کەرتەکان',
+      generalDesc: 'ئێکسەرسایس، سێکشن و چاپتەر ڕیڤیو',
       cardAlertsLabel: 'ئاگاداری نەخوێندراوە',
       alertsDesc: 'ڕاگەیاندن و وەڵامەکان',
       cardStudioLabel: 'پاڵپشتی خوێندن',
@@ -2591,6 +2773,21 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
       refreshBackfillBtn: 'هاوکاتکردن و پڕکردنەوەی هەموو هەژمارەکان',
       backfillSuccessMsg:
         '{total} هەژمار لە هەموو کۆگاکاندا هاوکات کران ({created} دروستکراو، {updated} نوێکراوە، {leaderboard} خشتەی پلەبەندی).',
+      discoverySummaryTitle: 'ئاشکراکردنی هەژمارەکان و پوختەی کۆگاکان',
+      discoverySummarySub:
+        'ژمارەی هەژمارە دۆزراوەکان لە هەموو کۆگاکانی Firestore، سێرڤەری SQLite، و لیستی یەکگرتوودا.',
+      discoveryUsersLabel: 'هەژماری /users',
+      discoverySchoolLabel: 'پێرستی قوتابخانە',
+      discoveryLeaderboardLabel: 'خشتەی پلەبەندی',
+      discoveryPresenceLabel: 'ئامادەبوون',
+      discoveryFcmLabel: 'تۆکنی ئاگاداری',
+      discoveryActivityLabel: 'نامە و تاقیکردنەوە',
+      discoveryOrphanedLabel: 'هەژماری گەڕێندراوە',
+      discoveryServerLabel: 'سێرڤەر SQLite',
+      discoveryMergedLabel: 'کۆی گشتی',
+      discoveryAuthNote:
+        'خشتەی گشتی Firebase Auth (auth.listUsers) لەم ئاستەدا بەردەست نییە؛ هەر هەژمارێک کە هەرگیز دوای دروستبوون ئەپەکەی نەکردبێتەوە پێویستە یەکجار بچێتە ژوورەوە.',
+      discoveryPermissionNote: 'ئەو بەشانەی مۆڵەتیان نەبوو یان هەڵەیان هەبوو: {scopes}',
       privacyNote: 'پاراستنی نهێنی: چاودێریکردن تەنها سنووردارە بە چالاکی فێرکاری ناو بەرنامەکە (تاقیکردنەوە، پرسیارە وەڵامدراوەکان، پرسیار لە مامۆستا و ستۆدیۆی زیرەک).',
       searchPlaceholder: 'گەڕان بۆ قوتابیان، پرسیارەکان، بەشەکان و پەیامەکان بە ناو یان وشەی سەرەکی...',
       searchClear: 'سڕینەوە',
@@ -2749,9 +2946,9 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
       editProfileBtn: 'دەستکاری پڕۆفایل',
       saveProfileBtn: 'پاشەکەوتکردنی گۆڕانکارییەکان',
       contentControlTitle: 'کۆنتڕۆڵی پرۆگرام، تاقیکردنەوە و ڕاگەیاندنەکان',
-      contentControlSub: 'ڕاستەوخۆ بچۆ ناو دەستکاریکردنی هەر بەشێکی زانستی پۆلی ٩، پرسیاری تاقیکردنەوە، پرسیارە گشتییەکان، کتێب یان ڕاگەیاندن.',
+      contentControlSub: 'ڕاستەوخۆ بچۆ ناو دەستکاریکردنی هەر بەشێکی زانستی پۆلی ٩، پرسیاری تاقیکردنەوە، پرسیار و وەڵامی بەش و کەرتەکان، کتێب یان ڕاگەیاندن.',
       openQuizzesBtn: 'دەستکاری تاقیکردنەوەی بەشەکان',
-      openGeneralQaBtn: 'دەستکاری پرسیارە گشتییەکان',
+      openGeneralQaBtn: 'دەستکاری پرسیار و وەڵامی بەش و کەرتەکان',
       openTextbooksQaBtn: 'دەستکاری کتێب و پرسیارەکان',
       openHomeAnnouncementsBtn: 'بەڕێوەبردنی ڕاگەیاندنەکان',
       appSettingsTitle: 'ڕێکخستنە گشتییەکانی بەرنامە و کۆنتڕۆڵی دەستڕاگەیشتن',
@@ -3010,6 +3207,83 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
       readFullTextbookBtn: 'خوێندنەوەی پەرتووک (٣٠٦ ل.)',
       previewTextbookBtn: 'بینینی پەرتووکی PDF',
     },
+    chapterSectionQa: {
+      title: 'پرسیار و وەڵامی بەش و کەرتەکان · ١١ بەش',
+      subtitle: 'هەر یەکێک لە ١١ بەشەکە هەڵبژێرە بۆ بینینی فایلەکانی وەڵام بۆ ئێکسەرسایسەکان، سێکشن ڕیڤیوەکان و چاپتەر ڕیڤیو.',
+      all11ChaptersBack: 'هەر ١١ بەشەکە',
+      openChapterBtn: 'کردنەوەی بەش',
+      tabExercises: 'ئێکسەرسایسەکان',
+      tabSectionReviews: 'سێکشن ڕیڤیوەکان',
+      tabChapterReview: 'چاپتەر ڕیڤیو',
+      allSectionsFilter: 'هەموو کەرتەکان',
+      sectionWord: 'کەرتی',
+      unassignedSection: 'ئێکسەرسایسە گشتییەکان',
+      searchPlaceholder: 'گەڕان لە فایلەکانی وەڵام، لاپەڕەکان یان کەرتەکان...',
+      clearSearch: 'پاککردنەوە',
+      showAllAnswers: 'پیشاندانی هەموو وەڵامەکان',
+      hideAllAnswers: 'شاردنەوەی هەموو وەڵامەکان',
+      showAnswer: 'پیشاندانی وەڵام',
+      hideAnswer: 'شاردنەوەی وەڵام',
+      answerLabel: 'وەڵام',
+      explanationLabel: 'ڕوونکردنەوە',
+      itemsCount: 'پرسیار',
+      emptyChapterTitle: 'هێشتا هیچ فایلی وەڵام نییە',
+      emptySubSectionTitle: 'هێشتا هیچ فایلی PDF یان وێنەیەک هاوپێچ نەکراوە',
+      emptySubSectionDesc: 'فایلەکانی وەڵام (PDF یان وێنەی PNG/JPG/WebP) بۆ ئەم بەشە لێرە دەردەکەون کاتێک زیاد دەکرێن.',
+      emptySearchDesc: 'هیچ فایلی وەڵامێک لەگەڵ وشەی گەڕان یان فلتەری کەرتەکەدا نەگونجا.',
+      clearFiltersBtn: 'سڕینەوەی فلتەرەکان',
+      addQaBtn: 'زیادکردنی پرسیار و وەڵام',
+      editQaTitle: 'دەستکاریکردنی پرسیار و وەڵامی بەش و کەرت',
+      addQaTitle: 'زیادکردنی پرسیار و وەڵامی بەش و کەرت',
+      targetChapterLabel: 'بەش (١–١١)',
+      categoryLabel: 'بەشی لاوەکی',
+      sectionIdLabel: 'ژمارەی کەرت (ئارەزوومەندانە)',
+      sectionIdPlaceholder: 'بۆ نموونە: 1 یان 2',
+      sectionTitleLabel: 'ناونیشانی کەرت (ئارەزوومەندانە)',
+      sectionTitlePlaceholder: 'بۆ نموونە: کەرتی ١: ئیش و توانا',
+      questionLabel: 'دەقی پرسیار',
+      answerLabelField: 'دەقی وەڵام',
+      explanationLabelField: 'ڕوونکردنەوە / شیکارکردنی هەنگاو بە هەنگاو (ئارەزوومەندانە)',
+      sourceLabelField: 'سەرچاوە (ئارەزوومەندانە)',
+      sourcePlaceholder: 'بۆ نموونە: بەشی ١ · پێداچوونەوەی کەرتی ١',
+      saveQaBtn: 'پاشەکەوتکردن',
+      updateQaBtn: 'نوێکردنەوە',
+      cancelBtn: 'پاشگەزبوونەوە',
+      savingBtn: 'پاشەکەوت دەکرێت...',
+      savedMsg: 'پرسیار و وەڵام زیادکرا.',
+      updatedMsg: 'پرسیار و وەڵام نوێکرایەوە.',
+      deletedMsg: 'پرسیار و وەڵام سڕایەوە.',
+      loadingMsg: 'بارکردنی پرسیار و وەڵامی بەشەکان...',
+      offlineNotice: 'دۆخی ئۆفلاین — پرسیار و وەڵامە پاشەکەوتکراوەکان پیشان دەدرێن.',
+      answerFilesHeading: 'پەڕەکانی وەڵام و شیکارکردنی فایلەکان',
+      filesCount: 'فایل',
+      previewPdfBtn: 'بینینی PDF',
+      openFileBtn: 'کردنەوە',
+      downloadFileBtn: 'داگرتن',
+      tapToZoomBtn: 'گەورەکردنی وێنە',
+      closeZoomBtn: 'داخستنی پێشبینی',
+      zoomInBtn: 'گەورەکردن',
+      zoomOutBtn: 'بچووککردنەوە',
+      resetZoomBtn: 'ڕێکخستنەوە',
+      prevImageBtn: 'پێشوو',
+      nextImageBtn: 'دواتر',
+      imageLoadErrorMsg: 'نەتوانرا وێنەکە لێرە پیشان بدرێت. دوگمەی کردنەوە یان داگرتن بەکاربهێنە.',
+      noFilesAttachedTitle: 'هێشتا هیچ فایلی PDF یان وێنەیەک هاوپێچ نەکراوە',
+      noFilesAttachedDesc: 'فایلەکانی وەڵام (PDF یان وێنەی PNG/JPG/WebP) بۆ ئەم بەشە لێرە دەردەکەون کاتێک زیاد دەکرێن.',
+      attachFilesBtn: 'هاوپێچکردنی فایلی وەڵام',
+      attachFilesModalTitle: 'هاوپێچکردنی فایلی وەڵام (PDF, PNG, JPG, WebP)',
+      selectFilesLabel: 'فایلی PDF یان وێنە هەڵبژێرە (دەتوانیت چەند فایلێک هەڵبژێریت)',
+      fileTitleLabel: 'ناونیشان (ئارەزوومەندانە)',
+      fileTitlePlaceholder: 'بۆ نموونە: شیکارکردنی ئێکسەرسایس (لاپەڕە ١٤)',
+      pageRangeLabel: 'لاپەڕەکانی پەرتووک (ئارەزوومەندانە)',
+      pageRangePlaceholder: 'بۆ نموونە: لاپەڕە ١٨–٢٠',
+      uploadFilesBtn: 'بارکردنی فایلەکان',
+      uploadingFilesBtn: 'باردەکرێت...',
+      filesUploadedMsg: 'فایلە وەڵامەکان هاوپێچ کران.',
+      fileDeletedMsg: 'فایلە هاوپێچکراوەکە سڕایەوە.',
+      pdfLabel: 'PDF',
+      imageLabel: 'وێنە',
+    },
   },
 
   ar: {
@@ -3051,7 +3325,7 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
       adminDashboard: 'لوحة تحكم المسؤول',
       multipleChoice: 'الاختيار من متعدد',
       textbooksQa: 'الكتب المدرسية والأسئلة والأجوبة',
-      generalQuestions: 'أسئلة عامة',
+      generalQuestions: 'أسئلة وأجوبة الفصول والأقسام',
       askTeacher: 'اسأل معلمك',
       notifications: 'الإشعارات',
       scienceStudio: 'استوديو الذكاء العلمي',
@@ -3151,8 +3425,8 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
       cardModulesLabel: 'وحدات الكتاب',
       chaptersCount: '١١ فصلاً',
       chapterQuestions: 'سؤالاً في الفصول',
-      cardGeneralLabel: 'البنك العام',
-      generalDesc: 'أسئلة علوم عامة',
+      cardGeneralLabel: 'أسئلة الفصول والأقسام',
+      generalDesc: 'التمارين ومراجعات الأقسام والفصول',
       cardAlertsLabel: 'تنبيهات غير مقروءة',
       alertsDesc: 'الإعلانات والردود',
       cardStudioLabel: 'دعم الدراسة',
@@ -3597,6 +3871,21 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
       refreshBackfillBtn: 'مزامنة واسترجاع كل الحسابات',
       backfillSuccessMsg:
         'تمت مزامنة {total} حساباً عبر جميع السجلات (تم إنشاء {created}، وتحديث {updated}، ومزامنة {leaderboard} في لوحة الصدارة).',
+      discoverySummaryTitle: 'تشخيص اكتشاف الحسابات والمزامنة',
+      discoverySummarySub:
+        'عدد الحسابات المكتشفة عبر جميع مجموعات Firestore وخادم SQLite والدليل الموحد.',
+      discoveryUsersLabel: 'مجموعة /users',
+      discoverySchoolLabel: 'فهرس المدرسة',
+      discoveryLeaderboardLabel: 'لوحة الصدارة',
+      discoveryPresenceLabel: 'الحضور المباشر',
+      discoveryFcmLabel: 'رموز الإشعارات',
+      discoveryActivityLabel: 'الرسائل والاختبارات',
+      discoveryOrphanedLabel: 'حسابات مستردة',
+      discoveryServerLabel: 'خادم SQLite',
+      discoveryMergedLabel: 'الإجمالي الموحد',
+      discoveryAuthNote:
+        'استعراض Firebase Auth مباشرة (auth.listUsers) غير متاح في الخطة الحالية؛ أي حساب بريد إلكتروني لم يفتح التطبيق ولو لمرة واحدة لتسجيل بياناته يحتاج إلى تسجيل الدخول مرة واحدة ليظهر.',
+      discoveryPermissionNote: 'نطاقات متخطاة أو مرفوضة الصلاحية: {scopes}',
       privacyNote: 'حماية الخصوصية: يقتصر التتبع على الأنشطة التعليمية داخل التطبيق فقط (الاختبارات، الأسئلة المجابة، رسائل المعلم، والمذاكرة الذكية).',
       searchPlaceholder: 'ابحث عن الطلاب أو الأسئلة أو الفصول أو الرسائل بالاسم أو الكلمة المفتاحية...',
       searchClear: 'مسح',
@@ -3755,9 +4044,9 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
       editProfileBtn: 'تعديل الملف',
       saveProfileBtn: 'حفظ التغييرات',
       contentControlTitle: 'التحكم بالمنهج والاختبارات والإعلانات',
-      contentControlSub: 'انتقل مباشرة إلى تعديل أي فصل من علوم الصف التاسع أو الاختبارات أو الأسئلة العامة أو إعلانات الصف.',
+      contentControlSub: 'انتقل مباشرة إلى تعديل أي فصل من علوم الصف التاسع أو الاختبارات أو أسئلة وأجوبة الفصول والأقسام أو إعلانات الصف.',
       openQuizzesBtn: 'تعديل اختبارات الفصول',
-      openGeneralQaBtn: 'تعديل الأسئلة العامة',
+      openGeneralQaBtn: 'تعديل أسئلة وأجوبة الفصول والأقسام',
       openTextbooksQaBtn: 'تعديل الكتب والأسئلة الدراسية',
       openHomeAnnouncementsBtn: 'إدارة الإعلانات',
       appSettingsTitle: 'إعدادات التطبيق العامة والتحكم بالوصول',
@@ -4015,6 +4304,83 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
       textbookShortLabel: 'الكتاب',
       readFullTextbookBtn: 'قراءة الكتاب (٣٠٦ ص.)',
       previewTextbookBtn: 'معاينة الكتاب PDF',
+    },
+    chapterSectionQa: {
+      title: 'أسئلة وأجوبة الفصول والأقسام · ١١ فصلاً',
+      subtitle: 'اختر أياً من الفصول الأحد عشر لتصفح ملفات الإجابات للتمارين ومراجعات الأقسام ومراجعة الفصل.',
+      all11ChaptersBack: 'جميع الفصول الـ ١١',
+      openChapterBtn: 'فتح الفصل',
+      tabExercises: 'التمارين',
+      tabSectionReviews: 'مراجعات الأقسام',
+      tabChapterReview: 'مراجعة الفصل',
+      allSectionsFilter: 'جميع الأقسام',
+      sectionWord: 'القسم',
+      unassignedSection: 'تمارين عامة',
+      searchPlaceholder: 'ابحث في ملفات الإجابات أو الصفحات أو الأقسام...',
+      clearSearch: 'مسح',
+      showAllAnswers: 'إظهار جميع الإجابات',
+      hideAllAnswers: 'إخفاء جميع الإجابات',
+      showAnswer: 'إظهار الإجابة',
+      hideAnswer: 'إخفاء الإجابة',
+      answerLabel: 'الإجابة',
+      explanationLabel: 'الشرح',
+      itemsCount: 'عناصر',
+      emptyChapterTitle: 'لا توجد ملفات إجابة بعد',
+      emptySubSectionTitle: 'لم يتم إرفاق ملفات PDF أو صور بعد',
+      emptySubSectionDesc: 'ستظهر ملفات الإجابات (PDF أو صور PNG/JPG/WebP) لهذا القسم هنا فور إضافتها.',
+      emptySearchDesc: 'لا توجد ملفات تطابق كلمة البحث أو القسم المحدد.',
+      clearFiltersBtn: 'إعادة ضبط البحث',
+      addQaBtn: 'إضافة سؤال وجواب',
+      editQaTitle: 'تعديل سؤال وجواب الفصل والقسم',
+      addQaTitle: 'إضافة سؤال وجواب للفصل والقسم',
+      targetChapterLabel: 'الفصل (١–١١)',
+      categoryLabel: 'التصنيف الفرعي',
+      sectionIdLabel: 'رقم القسم (اختياري)',
+      sectionIdPlaceholder: 'مثال: 1 أو 2',
+      sectionTitleLabel: 'عنوان القسم (اختياري)',
+      sectionTitlePlaceholder: 'مثال: القسم ١: الشغل والقدرة',
+      questionLabel: 'نص السؤال',
+      answerLabelField: 'نص الإجابة',
+      explanationLabelField: 'الشرح التفصيلي (اختياري)',
+      sourceLabelField: 'المصدر (اختياري)',
+      sourcePlaceholder: 'مثال: الفصل ١ · مراجعة القسم ١',
+      saveQaBtn: 'حفظ السؤال والجواب',
+      updateQaBtn: 'تحديث السؤال والجواب',
+      cancelBtn: 'إلغاء',
+      savingBtn: 'جاري الحفظ...',
+      savedMsg: 'تمت إضافة السؤال والجواب.',
+      updatedMsg: 'تم تحديث السؤال والجواب.',
+      deletedMsg: 'تم حذف السؤال والجواب.',
+      loadingMsg: 'جاري تحميل أسئلة وأجوبة الفصول...',
+      offlineNotice: 'الوضع دون اتصال — يتم عرض الأسئلة والأجوبة المحفوظة.',
+      answerFilesHeading: 'ملفات الإجابات والحلول المرفقة',
+      filesCount: 'ملفات',
+      previewPdfBtn: 'معاينة PDF',
+      openFileBtn: 'فتح',
+      downloadFileBtn: 'تحميل',
+      tapToZoomBtn: 'اضغط للتكبير',
+      closeZoomBtn: 'إغلاق المعاينة',
+      zoomInBtn: 'تكبير',
+      zoomOutBtn: 'تصغير',
+      resetZoomBtn: 'إعادة ضبط',
+      prevImageBtn: 'السابق',
+      nextImageBtn: 'التالي',
+      imageLoadErrorMsg: 'تعذّر عرض هذه الصورة هنا. استخدم زر الفتح أو التحميل أدناه.',
+      noFilesAttachedTitle: 'لم يتم إرفاق ملفات PDF أو صور بعد',
+      noFilesAttachedDesc: 'ستظهر ملفات الإجابات (PDF أو صور PNG/JPG/WebP) لهذا القسم هنا فور إضافتها.',
+      attachFilesBtn: 'إرفاق ملفات إجابة',
+      attachFilesModalTitle: 'إرفاق ملفات إجابة (PDF أو صور PNG, JPG, WebP)',
+      selectFilesLabel: 'اختر ملفات PDF أو صور (يُسمح بتحديد عدة ملفات)',
+      fileTitleLabel: 'عنوان العرض (اختياري)',
+      fileTitlePlaceholder: 'مثال: حلول تمرين صفحة ١٤',
+      pageRangeLabel: 'أرقام الصفحات (اختياري)',
+      pageRangePlaceholder: 'مثال: صفحات ١٨–٢٠',
+      uploadFilesBtn: 'رفع ملفات الإجابة',
+      uploadingFilesBtn: 'جاري الرفع...',
+      filesUploadedMsg: 'تم إرفاق ملفات الإجابة.',
+      fileDeletedMsg: 'تم حذف الملف المرفق.',
+      pdfLabel: 'PDF',
+      imageLabel: 'صورة',
     },
   },
 };

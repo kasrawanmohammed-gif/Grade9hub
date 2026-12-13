@@ -348,6 +348,8 @@ export const AuthPage: React.FC<AuthPageProps> = ({
         sessionToken?: string;
         accountPassport?: string;
         stats?: CloudSyncStatsInput;
+        isNewAccount?: boolean;
+        firebaseLinked?: boolean;
       }>('/api/auth/login', {
         method: 'POST',
         body: JSON.stringify({
@@ -372,9 +374,17 @@ export const AuthPage: React.FC<AuthPageProps> = ({
               email,
               password,
               data.user.name,
-              rememberMe
+              rememberMe,
+              {
+                preferCreate: Boolean(data.isNewAccount),
+                firebaseLinked: Boolean(data.firebaseLinked),
+              }
             );
             if (fbUser) {
+              void apiFetch('/api/auth/link-firebase', {
+                method: 'POST',
+                body: JSON.stringify({ uid: fbUser.uid }),
+              }).catch(() => {});
               await syncCurrentUserToFirestore(data.user, data.stats).catch(() => {});
             }
           })(),

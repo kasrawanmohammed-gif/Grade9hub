@@ -83,7 +83,7 @@ import { CompetitionView } from './components/CompetitionView';
 import { AdminDashboardView } from './components/AdminDashboardView';
 import { MultipleChoiceView } from './components/MultipleChoiceView';
 import { TextbooksQAView } from './components/TextbooksQAView';
-import { GeneralQuestionsView } from './components/GeneralQuestionsView';
+import { ChapterSectionQAView } from './components/ChapterSectionQAView';
 import { AskTeacherView } from './components/AskTeacherView';
 import {
   InitialNotificationTarget,
@@ -113,6 +113,7 @@ import {
   fetchCloudHeroBanners,
   fetchCloudRegisteredUsersAsAdmin,
   isTrustedCloudAuthUser,
+  isVerifiedCloudIdentityUser,
   MAIN_ADMIN_EMAIL,
   pullAllSchoolAccountsAsAdmin,
   pullCloudUserProfile,
@@ -276,6 +277,7 @@ export default function App() {
 
   const [chapters, setChapters] = useState<Chapter[]>([]);
   const [generalCount, setGeneralCount] = useState(0);
+  const [chapterSectionQaCount, setChapterSectionQaCount] = useState(0);
   const [announcements, setAnnouncements] = useState<Announcement[]>([]);
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [unreadCount, setUnreadCount] = useState(0);
@@ -392,14 +394,19 @@ export default function App() {
 
   const fetchChapters = useCallback(async () => {
     try {
-      const data = await apiFetch<{ chapters?: Chapter[]; generalCount?: number }>(
-        `/api/chapters?lang=${language}`
-      );
+      const data = await apiFetch<{
+        chapters?: Chapter[];
+        generalCount?: number;
+        chapterSectionQaCount?: number;
+      }>(`/api/chapters?lang=${language}`);
       if (Array.isArray(data?.chapters)) {
         setChapters(data.chapters);
       }
       if (typeof data?.generalCount === 'number') {
         setGeneralCount(data.generalCount);
+      }
+      if (typeof data?.chapterSectionQaCount === 'number') {
+        setChapterSectionQaCount(data.chapterSectionQaCount);
       }
     } catch {
       // ignore transient chapter fetch errors
@@ -540,7 +547,7 @@ export default function App() {
   const syncCloudSchoolMirrorNow = useCallback(async (targetEmail: string) => {
     try {
       const fbUser = auth.currentUser;
-      if (!isTrustedCloudAuthUser(fbUser)) {
+      if (!isVerifiedCloudIdentityUser(fbUser)) {
         return;
       }
       const fbEmail = (fbUser.email || '').trim().toLowerCase();
@@ -635,7 +642,7 @@ export default function App() {
   const vaultDirtyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const resumeFirebaseSignedInUser = useCallback(async (fbUser: FirebaseUser): Promise<User | null> => {
-    if (!isTrustedCloudAuthUser(fbUser) || explicitSignOutRef.current) {
+    if (!isVerifiedCloudIdentityUser(fbUser) || explicitSignOutRef.current) {
       return null;
     }
     if ((fbUser.email || '').trim().toLowerCase() === MAIN_ADMIN_EMAIL && !fbUser.emailVerified) {
@@ -688,7 +695,7 @@ export default function App() {
 
     const unsubscribeAuth = onAuthStateChanged(auth, (fbUser) => {
       if (cancelled || explicitSignOutRef.current) return;
-      if (isTrustedCloudAuthUser(fbUser) && !userRef.current) {
+      if (isVerifiedCloudIdentityUser(fbUser) && !userRef.current) {
         void resumeFirebaseSignedInUser(fbUser).then((restoredUser) => {
           if (!cancelled && restoredUser && !explicitSignOutRef.current) {
             setUser(restoredUser);
@@ -798,7 +805,7 @@ export default function App() {
           // ignore authStateReady error
         }
         const currentFbUser = auth.currentUser;
-        if (isTrustedCloudAuthUser(currentFbUser) && !cancelled) {
+        if (isVerifiedCloudIdentityUser(currentFbUser) && !cancelled) {
           const restoredFbUser = await resumeFirebaseSignedInUser(currentFbUser);
           if (!cancelled && restoredFbUser) {
             setUser(restoredFbUser);
@@ -2296,6 +2303,7 @@ export default function App() {
                   user={user}
                   chapters={chapters}
                   generalCount={generalCount}
+                  chapterSectionQaCount={chapterSectionQaCount}
                   announcements={announcements}
                   unreadNotifications={unreadCount}
                   leaderboardVersion={leaderboardVersion}
@@ -2367,8 +2375,9 @@ export default function App() {
               )}
 
               {activeTab === 'general-questions' && (
-                <GeneralQuestionsView
+                <ChapterSectionQAView
                   user={user}
+                  chapters={chapters}
                   onRefreshChapters={fetchChapters}
                 />
               )}

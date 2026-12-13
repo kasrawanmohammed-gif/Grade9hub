@@ -20,7 +20,7 @@ if (!fs.existsSync(uploadsDir)) {
 export const dbPath = path.join(dataDir, 'majquiz.db');
 export const TEACHER_EMAIL = 'mohamdm791@gmail.com';
 export const BOOTSTRAP_PENDING_HASH = '!BOOTSTRAP_PENDING_CLAIM!';
-const LATEST_SCHEMA_VERSION = 5;
+const LATEST_SCHEMA_VERSION = 8;
 
 export const db = new Database(dbPath);
 
@@ -404,8 +404,57 @@ try {
       FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL
     );
 
+    CREATE TABLE IF NOT EXISTS chapter_section_qa (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      chapter_id INTEGER NOT NULL CHECK (chapter_id BETWEEN 1 AND 11),
+      category TEXT NOT NULL DEFAULT 'chapter_review' CHECK (category IN ('exercises', 'section_review', 'chapter_review')),
+      section_id TEXT NOT NULL DEFAULT '',
+      section_title TEXT NOT NULL DEFAULT '',
+      section_title_ku TEXT NOT NULL DEFAULT '',
+      section_title_ar TEXT NOT NULL DEFAULT '',
+      question_text TEXT NOT NULL,
+      question_text_ku TEXT NOT NULL DEFAULT '',
+      question_text_ar TEXT NOT NULL DEFAULT '',
+      answer_text TEXT NOT NULL,
+      answer_text_ku TEXT NOT NULL DEFAULT '',
+      answer_text_ar TEXT NOT NULL DEFAULT '',
+      explanation_text TEXT NOT NULL DEFAULT '',
+      explanation_text_ku TEXT NOT NULL DEFAULT '',
+      explanation_text_ar TEXT NOT NULL DEFAULT '',
+      source_label TEXT NOT NULL DEFAULT '',
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      created_by INTEGER NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (chapter_id) REFERENCES chapters(chapter_number) ON DELETE CASCADE,
+      FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS chapter_qa_attachments (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      chapter_id INTEGER NOT NULL CHECK (chapter_id BETWEEN 1 AND 11),
+      category TEXT NOT NULL DEFAULT 'exercises' CHECK (category IN ('exercises', 'section_review', 'chapter_review')),
+      section_id TEXT NOT NULL DEFAULT '',
+      section_title TEXT NOT NULL DEFAULT '',
+      title TEXT NOT NULL DEFAULT '',
+      description TEXT NOT NULL DEFAULT '',
+      page_range TEXT NOT NULL DEFAULT '',
+      file_type TEXT NOT NULL CHECK (file_type IN ('pdf', 'image')),
+      mime_type TEXT NOT NULL DEFAULT '',
+      file_name TEXT NOT NULL,
+      file_url TEXT NOT NULL,
+      size_bytes INTEGER NOT NULL DEFAULT 0,
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      created_by INTEGER NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (chapter_id) REFERENCES chapters(chapter_number) ON DELETE CASCADE,
+      FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL
+    );
+
     CREATE INDEX IF NOT EXISTS idx_textbook_res_chapter ON textbook_resources(chapter_number, id ASC);
     CREATE INDEX IF NOT EXISTS idx_textbook_qa_chapter ON textbook_study_qa(chapter_number, id ASC);
+    CREATE INDEX IF NOT EXISTS idx_chapter_section_qa_lookup ON chapter_section_qa(chapter_id, category, section_id, sort_order, id);
+    CREATE INDEX IF NOT EXISTS idx_chapter_qa_attachments_lookup ON chapter_qa_attachments(chapter_id, category, section_id, sort_order, id);
   `);
 
   // Safe additive column migrations wrapped in a transaction
@@ -428,6 +477,7 @@ try {
     ensureUserCol('is_restricted', 'INTEGER NOT NULL DEFAULT 0');
     ensureUserCol('restriction_reason', "TEXT NOT NULL DEFAULT ''");
     ensureUserCol('restricted_at', "TEXT NOT NULL DEFAULT ''");
+    ensureUserCol('firebase_uid', "TEXT NOT NULL DEFAULT ''");
 
     const chapterColumns = db.prepare('PRAGMA table_info(chapters)').all() as Array<{ name: string }>;
     for (const col of ['title_ku', 'description_ku', 'title_ar', 'description_ar']) {
@@ -513,6 +563,28 @@ try {
       `INSERT OR IGNORE INTO schema_migrations (version, description)
        VALUES (?, ?)`
     ).run(5, 'Textbooks & Study Q&A chapter resources and worked study Q&A bank');
+
+    db.prepare(
+      `INSERT OR IGNORE INTO schema_migrations (version, description)
+       VALUES (?, ?)`
+    ).run(6, 'Chapter & Section Q&A table (Exercises, Section Reviews, Chapter Review)');
+
+    db.prepare(
+      `INSERT OR IGNORE INTO schema_migrations (version, description)
+       VALUES (?, ?)`
+    ).run(7, 'Chapter & Section Q&A teacher-uploaded PDF and image attachments');
+
+    const v8Applied = db
+      .prepare('SELECT 1 AS ok FROM schema_migrations WHERE version = 8')
+      .get() as { ok: number } | undefined;
+
+    if (!v8Applied) {
+      db.exec('DELETE FROM chapter_section_qa;');
+      db.prepare(
+        `INSERT OR IGNORE INTO schema_migrations (version, description)
+         VALUES (?, ?)`
+      ).run(8, 'Erase seeded text questions from Chapter & Section Q&A, keeping user answer files only');
+    }
   });
 
   runAdditiveMigrations();

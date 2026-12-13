@@ -286,6 +286,7 @@ const ALWAYS_BACKEND_PREFIXES = [
   '/api/questions',
   '/api/quizzes/',
   '/api/textbooks-qa',
+  '/api/chapter-section-qa',
   '/api/competition/',
   '/api/profile',
   '/api/presence/',

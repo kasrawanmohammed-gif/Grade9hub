@@ -675,10 +675,18 @@ export function mergeCompetitionSnapshots(
         key = idCandidate;
       }
     }
-    if (!key && normName !== 'grade 9 student') {
+    if (!key && normName !== 'grade 9 student' && !normName.startsWith('student ')) {
       const nameCandidate = nameToKey.get(normName);
-      if (nameCandidate && !hasDistinctRealUid(nameCandidate, item.uid)) {
-        key = nameCandidate;
+      if (nameCandidate) {
+        const candidateEntry = byKey.get(nameCandidate);
+        const uidConflict = hasDistinctRealUid(nameCandidate, item.uid);
+        const bothSmallLocalIds =
+          !isRealFirebaseUid(item.uid) &&
+          !isRealFirebaseUid(candidateEntry?.uid) &&
+          Boolean(item.userId && candidateEntry?.userId && item.userId !== candidateEntry.userId);
+        if (!uidConflict && !bothSmallLocalIds) {
+          key = nameCandidate;
+        }
       }
     }
     if (!key) {
@@ -2202,6 +2210,19 @@ export function mergeAdminStudents(
   const emailToKey = new Map<string, string>();
   const nameToKey = new Map<string, string>();
   const uidToKey = new Map<string, string>();
+  const keyToUid = new Map<string, string>();
+
+  const hasMergeConflict = (candidateKey: string, cleanEmail: string, uid: string): boolean => {
+    const candidate = byKey.get(candidateKey);
+    if (!candidate) return false;
+    const candidateEmail = (candidate.email || '').trim().toLowerCase();
+    const candidateUid = keyToUid.get(candidateKey) || '';
+    if (cleanEmail && candidateEmail && cleanEmail !== candidateEmail) return true;
+    if (isRealFirebaseUid(uid) && isRealFirebaseUid(candidateUid) && uid !== candidateUid) {
+      return true;
+    }
+    return false;
+  };
 
   const upsert = (
     item: Partial<AdminStudentPerformance> & { name: string; uid?: string; email?: string }
@@ -2211,10 +2232,19 @@ export function mergeAdminStudents(
     const normName = cleanName.toLowerCase();
     const uid = (item.uid || '').trim();
 
-    let key =
-      (cleanEmail && emailToKey.get(cleanEmail)) ||
-      (uid && uidToKey.get(uid)) ||
-      (normName !== 'grade 9 student' ? nameToKey.get(normName) : undefined);
+    let key: string | undefined =
+      (cleanEmail && emailToKey.get(cleanEmail)) || (uid && uidToKey.get(uid)) || undefined;
+
+    if (key && hasMergeConflict(key, cleanEmail, uid)) {
+      key = undefined;
+    }
+
+    if (!key && normName !== 'grade 9 student' && !normName.startsWith('student ')) {
+      const nameCandidate = nameToKey.get(normName);
+      if (nameCandidate && !hasMergeConflict(nameCandidate, cleanEmail, uid)) {
+        key = nameCandidate;
+      }
+    }
 
     if (!key) {
       key = cleanEmail
@@ -2240,9 +2270,16 @@ export function mergeAdminStudents(
         .sort()
         .pop() || '';
 
+    const isGeneric = (n?: string) =>
+      !n || n.toLowerCase() === 'grade 9 student' || n.toLowerCase().startsWith('student ');
+    const resolvedName =
+      !isGeneric(cleanName) && (isGeneric(prev?.name) || cleanName.length >= (prev?.name.length || 0))
+        ? cleanName
+        : prev?.name || cleanName;
+
     const next: AdminStudentPerformance = {
       id: prev?.id || item.id || stableNumericId(cleanEmail || uid || normName),
-      name: cleanName.length >= (prev?.name.length || 0) ? cleanName : prev!.name,
+      name: resolvedName,
       email: cleanEmail || prev?.email || '',
       grade: item.grade || prev?.grade || 'Grade 9',
       avatar_url: item.avatar_url || prev?.avatar_url || '',
@@ -2279,8 +2316,13 @@ export function mergeAdminStudents(
 
     byKey.set(key, next);
     if (next.email) emailToKey.set(next.email, key);
-    if (uid) uidToKey.set(uid, key);
-    if (normName !== 'grade 9 student' && !nameToKey.has(normName)) {
+    if (uid) {
+      uidToKey.set(uid, key);
+      if (!keyToUid.has(key) || isRealFirebaseUid(uid)) {
+        keyToUid.set(key, uid);
+      }
+    }
+    if (normName !== 'grade 9 student' && !normName.startsWith('student ') && !nameToKey.has(normName)) {
       nameToKey.set(normName, key);
     }
   };
@@ -2289,11 +2331,11 @@ export function mergeAdminStudents(
     upsert(s);
   }
   for (const ca of cloudAccounts) {
-    if (ca.role !== 'student' || ca.isAdmin) continue;
-    if (ca.email.toLowerCase() === MAIN_ADMIN_EMAIL) continue;
+    if (ca.role === 'teacher' || ca.isAdmin) continue;
+    if ((ca.email || '').toLowerCase() === MAIN_ADMIN_EMAIL) continue;
     upsert({
       uid: ca.uid || ca.accountKey,
-      id: ca.uid ? stableNumericId(ca.uid) : stableNumericId(ca.email),
+      id: ca.uid ? stableNumericId(ca.uid) : ca.email ? stableNumericId(ca.email) : stableNumericId(ca.name),
       name: ca.name,
       email: ca.email,
       grade: ca.grade,
@@ -2339,7 +2381,7 @@ export function mergeAdminStudents(
     });
   }
   for (const cp of cloudPeers) {
-    if (cp.role !== 'student' || cp.isAdmin) continue;
+    if (cp.role === 'teacher' || cp.isAdmin) continue;
     upsert({
       uid: cp.uid,
       id: cp.numericId,
@@ -2493,11 +2535,25 @@ export async function syncAdminStatsHybrid(
       Number(incoming.id) ||
       (uid ? stableNumericId(uid) : cleanEmail ? stableNumericId(cleanEmail) : stableNumericId(incoming.name || 'student'));
 
-    const key =
+    let key =
       (cleanEmail && emailToDirKey.get(cleanEmail)) ||
       (uid && uidToDirKey.get(uid)) ||
-      idToDirKey.get(numericId) ||
-      (cleanEmail ? `email:${cleanEmail}` : uid ? `uid:${uid}` : `id:${numericId}`);
+      undefined;
+    if (!key) {
+      const idCandidateKey = idToDirKey.get(numericId);
+      if (idCandidateKey) {
+        const cand = dirByKey.get(idCandidateKey);
+        const emailConflict = Boolean(cleanEmail && cand?.email && cleanEmail !== cand.email);
+        const candUid = (cand?.cloudUid || cand?.accountKey || '').trim();
+        const uidConflict = Boolean(uid && candUid && uid !== candUid);
+        if (!emailConflict && !uidConflict) {
+          key = idCandidateKey;
+        }
+      }
+    }
+    if (!key) {
+      key = cleanEmail ? `email:${cleanEmail}` : uid ? `uid:${uid}` : `id:${numericId}`;
+    }
 
     const prev = dirByKey.get(key);
     const canon = resolveMonotonicStats(
