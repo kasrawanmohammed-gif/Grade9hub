@@ -16,8 +16,180 @@ import {
 import { apiFetch } from '../lib/api';
 import { type PushUnsupportedReason } from '../hooks/usePushNotifications';
 import { useLanguage } from '../contexts/LanguageContext';
+import { useModalScrollLock } from '../lib/modalScrollLock';
 import { NotificationItem, TabId } from '../types';
 import { formatUtcDateTime } from '../utils/dateFormat';
+import { PreviewPortal } from './PreviewModalShell';
+
+const RTL_CHAR_RE = /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]/;
+const RTL_CHAR_GLOBAL_RE =
+  /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]/g;
+const LTR_CHAR_GLOBAL_RE = /[A-Za-z]/g;
+
+function detectTextDirection(text: string, fallbackDir: 'rtl' | 'ltr'): 'rtl' | 'ltr' {
+  const rtlCount = text.match(RTL_CHAR_GLOBAL_RE)?.length ?? 0;
+  const ltrCount = text.match(LTR_CHAR_GLOBAL_RE)?.length ?? 0;
+  if (rtlCount === 0 && ltrCount === 0) return fallbackDir;
+  if (rtlCount > 0 && ltrCount === 0) return 'rtl';
+  if (ltrCount > 0 && rtlCount === 0) return 'ltr';
+
+  for (const ch of text) {
+    if (RTL_CHAR_RE.test(ch)) return 'rtl';
+    if (/[A-Za-z]/.test(ch)) {
+      return rtlCount >= ltrCount ? 'rtl' : 'ltr';
+    }
+  }
+  return fallbackDir;
+}
+
+function renderInlineEmphasis(text: string): React.ReactNode {
+  const parts = text.split(/(\*\*[^*]+\*\*)/g);
+  if (parts.length === 1) return text;
+  return parts.map((part, idx) => {
+    if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
+      return (
+        <strong key={idx} className="font-semibold text-white">
+          {part.slice(2, -2)}
+        </strong>
+      );
+    }
+    return <React.Fragment key={idx}>{part}</React.Fragment>;
+  });
+}
+
+type BodyBlock =
+  | { type: 'spacer' }
+  | { type: 'bullet-list'; items: string[] }
+  | { type: 'ordered-list'; items: string[] }
+  | { type: 'paragraph'; text: string };
+
+function parseNotificationBodyBlocks(rawBody: string): BodyBlock[] {
+  const lines = rawBody.split(/\r?\n/);
+  const blocks: BodyBlock[] = [];
+  let activeBullets: string[] | null = null;
+  let activeOrdered: string[] | null = null;
+
+  const flushLists = () => {
+    if (activeBullets && activeBullets.length > 0) {
+      blocks.push({ type: 'bullet-list', items: activeBullets });
+      activeBullets = null;
+    }
+    if (activeOrdered && activeOrdered.length > 0) {
+      blocks.push({ type: 'ordered-list', items: activeOrdered });
+      activeOrdered = null;
+    }
+  };
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) {
+      flushLists();
+      const prev = blocks[blocks.length - 1];
+      if (prev && prev.type !== 'spacer') {
+        blocks.push({ type: 'spacer' });
+      }
+      continue;
+    }
+
+    const bulletMatch = trimmed.match(/^(?:[•▪▸●◦‣–—]|\*(?!\*)|-(?!-))\s+(.+)$/);
+    if (bulletMatch) {
+      if (activeOrdered) flushLists();
+      if (!activeBullets) activeBullets = [];
+      activeBullets.push(bulletMatch[1].trim());
+      continue;
+    }
+
+    const orderedMatch = trimmed.match(/^[0-9\u0660-\u0669]+[.)]\s+(.+)$/);
+    if (orderedMatch) {
+      if (activeBullets) flushLists();
+      if (!activeOrdered) activeOrdered = [];
+      activeOrdered.push(orderedMatch[1].trim());
+      continue;
+    }
+
+    flushLists();
+    blocks.push({ type: 'paragraph', text: trimmed });
+  }
+
+  flushLists();
+  while (blocks.length > 0 && blocks[blocks.length - 1].type === 'spacer') {
+    blocks.pop();
+  }
+  return blocks;
+}
+
+function renderFormattedNotificationBody(
+  rawBody: string,
+  fallbackDir: 'rtl' | 'ltr'
+): React.ReactNode {
+  const trimmedBody = rawBody.trim();
+  if (!trimmedBody) return null;
+
+  const blocks = parseNotificationBodyBlocks(trimmedBody);
+  return blocks.map((block, index) => {
+    if (block.type === 'spacer') {
+      return <div key={`sp-${index}`} className="h-1" aria-hidden="true" />;
+    }
+
+    if (block.type === 'bullet-list') {
+      const joined = block.items.join(' ');
+      const listDir = detectTextDirection(joined, fallbackDir);
+      return (
+        <ul
+          key={`ul-${index}`}
+          dir={listDir}
+          className="list-disc ps-5 space-y-1.5 text-sm sm:text-[15px] text-[#EDE7DF] leading-relaxed marker:text-[#E5B742]"
+        >
+          {block.items.map((item, itemIdx) => (
+            <li key={itemIdx} className="break-words">
+              <bdi dir="auto">{renderInlineEmphasis(item)}</bdi>
+            </li>
+          ))}
+        </ul>
+      );
+    }
+
+    if (block.type === 'ordered-list') {
+      const joined = block.items.join(' ');
+      const listDir = detectTextDirection(joined, fallbackDir);
+      return (
+        <ol
+          key={`ol-${index}`}
+          dir={listDir}
+          className="list-decimal ps-5 space-y-1.5 text-sm sm:text-[15px] text-[#EDE7DF] leading-relaxed marker:text-[#E5B742] marker:font-semibold"
+        >
+          {block.items.map((item, itemIdx) => (
+            <li key={itemIdx} className="break-words">
+              <bdi dir="auto">{renderInlineEmphasis(item)}</bdi>
+            </li>
+          ))}
+        </ol>
+      );
+    }
+
+    const lineDir = detectTextDirection(block.text, fallbackDir);
+    const nextBlock = blocks[index + 1];
+    const isSubheading =
+      block.text.endsWith(':') &&
+      block.text.length <= 90 &&
+      nextBlock &&
+      (nextBlock.type === 'bullet-list' || nextBlock.type === 'ordered-list');
+
+    return (
+      <p
+        key={`p-${index}`}
+        dir={lineDir}
+        className={`break-words leading-relaxed ${
+          isSubheading
+            ? 'text-sm sm:text-[15px] font-semibold text-white pt-1'
+            : 'text-sm sm:text-[15px] text-[#E3DCD3]'
+        }`}
+      >
+        <bdi dir="auto">{renderInlineEmphasis(block.text)}</bdi>
+      </p>
+    );
+  });
+}
 
 export interface InitialNotificationTarget {
   seq: number;
@@ -66,14 +238,22 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
   const { t, dir } = useLanguage();
   const [actionError, setActionError] = useState<string | null>(null);
   const [selectedNotification, setSelectedNotification] = useState<NotificationItem | null>(null);
+  const [selectedWasUnread, setSelectedWasUnread] = useState<boolean>(false);
   const [readIds, setReadIds] = useState<Record<number, boolean>>({});
   const handledTargetSeqRef = React.useRef<number>(0);
+
+  useModalScrollLock(Boolean(selectedNotification));
+
+  const closeDetailModal = () => {
+    setSelectedNotification(null);
+    setSelectedWasUnread(false);
+  };
 
   useEffect(() => {
     if (!selectedNotification) return;
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
-        setSelectedNotification(null);
+        closeDetailModal();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
@@ -124,6 +304,7 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
   const handleOpenNotification = async (item: NotificationItem) => {
     setActionError(null);
     const alreadyRead = isNotificationRead(item);
+    setSelectedWasUnread(!alreadyRead);
     setSelectedNotification({ ...item, is_read: 1 });
 
     if (!alreadyRead && item.id > 0) {
@@ -186,6 +367,7 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
         created_at:
           initialNotificationTarget.fallback.created_at || new Date().toISOString(),
       };
+      setSelectedWasUnread(true);
       setSelectedNotification(synthetic);
       onClearInitialNotificationTarget?.();
     }
@@ -209,17 +391,18 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
     }
   };
 
-  const getCategoryIcon = (cat: NotificationItem['category']) => {
+  const getCategoryIcon = (cat: NotificationItem['category'], onDark = false) => {
+    const iconColor = onDark ? 'text-[#E5B742]' : 'text-[#6B1118]';
     switch (cat) {
       case 'question':
       case 'chapter':
-        return <BookOpen className="w-4 h-4 text-[#6B1118]" />;
+        return <BookOpen className={`w-4 h-4 ${iconColor}`} />;
       case 'material':
         return <FileText className="w-4 h-4 text-[#D9A62E]" />;
       case 'reply':
-        return <MessageSquare className="w-4 h-4 text-[#6B1118]" />;
+        return <MessageSquare className={`w-4 h-4 ${iconColor}`} />;
       default:
-        return <Megaphone className="w-4 h-4 text-[#6B1118]" />;
+        return <Megaphone className={`w-4 h-4 ${iconColor}`} />;
     }
   };
 
@@ -423,110 +606,132 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
       </div>
 
       {selectedNotification && (
-        <div
-          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/50 backdrop-blur-[2px] p-0 sm:p-4 g9-animate-fade-in overscroll-contain"
-          onClick={() => setSelectedNotification(null)}
-        >
+        <PreviewPortal>
           <div
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="notification-detail-title"
-            aria-describedby="notification-detail-body"
-            onClick={(e) => e.stopPropagation()}
-            className="w-full sm:max-w-xl max-h-[85vh] max-h-[85dvh] flex flex-col rounded-t-3xl sm:rounded-2xl bg-white border border-[#E6DFD5] shadow-2xl overflow-hidden g9-animate-modal-pop"
+            dir={dir}
+            className="fixed inset-0 z-[9999] h-dvh max-h-dvh w-full max-w-full overflow-hidden flex items-center justify-center bg-[#0D0809]/80 backdrop-blur-sm p-3 sm:p-5 pb-[max(0.75rem,env(safe-area-inset-bottom))] overscroll-contain g9-animate-fade-in"
+            onClick={closeDetailModal}
           >
-            <div className="px-5 py-4 sm:px-6 border-b border-[#E6DFD5] flex items-start justify-between gap-3 shrink-0">
-              <div className="flex items-start gap-3 min-w-0">
-                <div className="w-10 h-10 rounded-xl bg-[#FAF8F5] border border-[#E6DFD5] flex items-center justify-center shrink-0 mt-0.5">
-                  {getCategoryIcon(selectedNotification.category)}
-                </div>
-                <div className="min-w-0 space-y-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="inline-flex items-center rounded-md bg-[#F9EFF0] px-2.5 py-0.5 text-xs font-semibold text-[#6B1118]">
-                      {t.notifications.categories[selectedNotification.category] ||
-                        selectedNotification.category}
-                    </span>
-                    <span className="inline-flex items-center rounded-md bg-[#ECFDF5] px-2 py-0.5 text-[11px] font-semibold text-[#065F46]">
-                      {t.notifications.readTag}
-                    </span>
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="notification-detail-title"
+              aria-describedby="notification-detail-body"
+              onClick={(e) => e.stopPropagation()}
+              className="w-full sm:max-w-xl max-h-[86dvh] flex flex-col rounded-2xl bg-[#1A1616] border border-[#6B1118]/65 shadow-[0_24px_64px_rgba(0,0,0,0.68)] overflow-hidden text-[#F5F1EB] g9-animate-modal-pop"
+            >
+              {/* Sticky Dark Maroon Header Bar */}
+              <header className="sticky top-0 z-20 shrink-0 bg-gradient-to-r from-[#4E0B11] via-[#651018] to-[#3A070C] border-b border-white/15 px-4 py-3 sm:px-5 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="w-9 h-9 rounded-xl bg-black/25 border border-[#E5B742]/35 flex items-center justify-center shrink-0">
+                    {getCategoryIcon(selectedNotification.category, true)}
                   </div>
-                  <p className="text-xs text-[#57534E] tabular-nums">
-                    {t.notifications.receivedLabel}: {formatUtcDateTime(selectedNotification.created_at)}
+                  <p className="text-sm sm:text-base font-bold text-white truncate">
+                    {t.notifications.detailHeaderTitle}
                   </p>
                 </div>
-              </div>
 
-              <button
-                type="button"
-                onClick={() => setSelectedNotification(null)}
-                aria-label={t.notifications.closeDetail}
-                className="inline-flex items-center justify-center w-11 h-11 rounded-xl border border-[#E6DFD5] bg-white text-[#57534E] hover:text-[#1C1917] hover:border-[#6B1118] transition-colors cursor-pointer shrink-0"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
+                <button
+                  type="button"
+                  onClick={closeDetailModal}
+                  aria-label={t.notifications.closeDetail}
+                  title={t.notifications.closeDetail}
+                  className="inline-flex items-center justify-center w-11 h-11 min-w-[44px] min-h-[44px] rounded-full border border-white/25 bg-black/25 text-white hover:bg-white/15 hover:border-[#E5B742]/70 active:bg-white/25 transition-colors cursor-pointer shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E5B742]"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </header>
 
-            <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-5 py-5 sm:px-6 space-y-4">
-              <h3
-                id="notification-detail-title"
-                className="text-lg sm:text-xl font-bold text-[#1C1917] leading-snug break-words"
-              >
-                {selectedNotification.title}
-              </h3>
-
-              {selectedNotification.author_name && (
-                <div className="inline-flex items-center gap-2 text-xs font-medium text-[#57534E]">
-                  <UserIcon className="w-3.5 h-3.5 text-[#6B1118] shrink-0" />
-                  <span className="break-words">{selectedNotification.author_name}</span>
-                </div>
-              )}
-
-              <div
-                id="notification-detail-body"
-                className="text-sm sm:text-base text-[#1C1917] leading-relaxed whitespace-pre-line break-words"
-              >
-                {getFullNotificationBody(selectedNotification)}
-              </div>
-
-              {selectedNotification.attachment_name && (
-                <div className="inline-flex items-center gap-2 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] px-3.5 py-2 text-xs sm:text-sm text-[#57534E] max-w-full">
-                  <Paperclip className="w-4 h-4 text-[#6B1118] shrink-0" />
-                  <span className="break-all">
-                    {t.notifications.attachmentLabel}: {selectedNotification.attachment_name}
-                  </span>
-                </div>
-              )}
-            </div>
-
-            <div className="px-5 pt-4 pb-[calc(1rem+env(safe-area-inset-bottom,0px))] sm:px-6 border-t border-[#E6DFD5] bg-[#FAF8F5] flex flex-wrap items-center justify-end gap-3 shrink-0">
-              <button
-                type="button"
-                onClick={() => setSelectedNotification(null)}
-                className="inline-flex items-center justify-center rounded-xl border border-[#E6DFD5] bg-white px-4 py-2.5 text-sm font-semibold text-[#1C1917] hover:border-[#6B1118] transition-colors cursor-pointer min-h-[44px]"
-              >
-                {t.notifications.closeDetail}
-              </button>
-
-              {selectedNotification.link_tab &&
-                selectedNotification.link_tab !== 'notifications' && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const targetTab = selectedNotification.link_tab;
-                      setSelectedNotification(null);
-                      onNavigate(targetTab);
-                    }}
-                    className="inline-flex items-center justify-center gap-2 rounded-xl bg-[#6B1118] px-4 py-2.5 text-sm font-semibold text-white hover:bg-[#530D12] transition-colors cursor-pointer min-h-[44px]"
-                  >
-                    <span>
-                      {t.notifications.openSection} {getTargetTabLabel(selectedNotification.link_tab)}
+              {/* Scrollable Dark Charcoal Card Body */}
+              <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-4 py-4 sm:px-6 sm:py-5 space-y-4 bg-[#1A1616]">
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-white/10">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="inline-flex items-center rounded-lg bg-[#6B1118]/40 border border-[#8E1C26]/65 px-2.5 py-1 text-xs font-semibold text-[#FCE1E4]">
+                      {selectedWasUnread
+                        ? t.notifications.newNotificationBadge
+                        : t.notifications.categories[selectedNotification.category] ||
+                          selectedNotification.category}
                     </span>
-                    <NavArrow className="w-4 h-4 shrink-0" />
-                  </button>
+                    <span className="text-xs font-medium text-[#B8B0A6]">
+                      {selectedWasUnread
+                        ? t.notifications.categories[selectedNotification.category] ||
+                          selectedNotification.category
+                        : t.notifications.readTag}
+                    </span>
+                  </div>
+                  <p className="text-xs text-[#B8B0A6] tabular-nums">
+                    {t.notifications.receivedLabel}:{' '}
+                    {formatUtcDateTime(selectedNotification.created_at)}
+                  </p>
+                </div>
+
+                <h3
+                  id="notification-detail-title"
+                  dir={detectTextDirection(selectedNotification.title, dir)}
+                  className="text-lg sm:text-xl font-bold text-[#F5F1EB] leading-snug break-words"
+                >
+                  {selectedNotification.title}
+                </h3>
+
+                {selectedNotification.author_name && (
+                  <div className="inline-flex items-center gap-2 text-xs font-medium text-[#B8B0A6]">
+                    <UserIcon className="w-3.5 h-3.5 text-[#E5B742] shrink-0" />
+                    <span className="break-words">{selectedNotification.author_name}</span>
+                  </div>
                 )}
+
+                <div
+                  id="notification-detail-body"
+                  className="rounded-xl border border-white/10 bg-[#231D1D] p-4 sm:p-5 space-y-2.5"
+                >
+                  {renderFormattedNotificationBody(
+                    getFullNotificationBody(selectedNotification),
+                    dir
+                  )}
+                </div>
+
+                {selectedNotification.attachment_name && (
+                  <div className="inline-flex items-center gap-2 rounded-xl border border-white/15 bg-[#231D1D] px-3.5 py-2.5 text-xs sm:text-sm text-[#D6CFC7] max-w-full">
+                    <Paperclip className="w-4 h-4 text-[#E5B742] shrink-0" />
+                    <span className="break-all">
+                      {t.notifications.attachmentLabel}: {selectedNotification.attachment_name}
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              {/* Bottom Action Footer */}
+              <footer className="px-4 py-3.5 sm:px-6 border-t border-white/10 bg-[#211B1B] flex flex-wrap items-center justify-end gap-2.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={closeDetailModal}
+                  className="inline-flex items-center justify-center rounded-xl border border-white/15 bg-white/5 px-4 py-2.5 text-sm font-semibold text-[#F5F1EB] hover:bg-white/15 hover:border-white/30 transition-colors cursor-pointer min-h-[44px]"
+                >
+                  {t.notifications.closeDetail}
+                </button>
+
+                {selectedNotification.link_tab &&
+                  selectedNotification.link_tab !== 'notifications' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const targetTab = selectedNotification.link_tab;
+                        closeDetailModal();
+                        onNavigate(targetTab);
+                      }}
+                      className="inline-flex items-center justify-center gap-2 rounded-xl bg-[#6B1118] border border-[#E5B742]/30 px-4 py-2.5 text-sm font-semibold text-white hover:bg-[#530D12] transition-colors cursor-pointer min-h-[44px]"
+                    >
+                      <span>
+                        {t.notifications.openSection}{' '}
+                        {getTargetTabLabel(selectedNotification.link_tab)}
+                      </span>
+                      <NavArrow className="w-4 h-4 shrink-0 text-[#E5B742]" />
+                    </button>
+                  )}
+              </footer>
             </div>
           </div>
-        </div>
+        </PreviewPortal>
       )}
     </div>
   );

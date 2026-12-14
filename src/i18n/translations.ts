@@ -368,6 +368,8 @@ export interface Translations {
     readTag: string;
     receivedLabel: string;
     attachmentLabel: string;
+    detailHeaderTitle: string;
+    newNotificationBadge: string;
   };
   notifPrompt: {
     title: string;
@@ -1460,6 +1462,8 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
       readTag: 'Read',
       receivedLabel: 'Received',
       attachmentLabel: 'Attachment',
+      detailHeaderTitle: 'Notification Details / ئاگاداری',
+      newNotificationBadge: 'New Notification • ئاگاداری نوێ',
     },
     notifPrompt: {
       title: 'Allow Grade 9 Hub to send you notifications?',
@@ -2558,6 +2562,8 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
       readTag: 'خوێندراوەتەوە',
       receivedLabel: 'کاتی گەیشتن',
       attachmentLabel: 'هاوپێچ',
+      detailHeaderTitle: 'Notification Details / ئاگاداری',
+      newNotificationBadge: 'ئاگاداری نوێ • New Notification',
     },
     notifPrompt: {
       title: 'ڕێگە بە ناوەندی پۆلی ٩ دەدەیت ئاگادارکردنەوەت بۆ بنێرێت؟',
@@ -3656,6 +3662,8 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
       readTag: 'مقروء',
       receivedLabel: 'وقت الوصول',
       attachmentLabel: 'مرفق',
+      detailHeaderTitle: 'تفاصيل الإشعار / ئاگاداری',
+      newNotificationBadge: 'إشعار جديد • ئاگاداری نوێ',
     },
     notifPrompt: {
       title: 'هل تسمح لمنصة الصف التاسع بإرسال الإشعارات إليك؟',
