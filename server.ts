@@ -6793,11 +6793,10 @@ async function startServer() {
       res.status(403).json({ error: 'AI Studio is currently disabled by the administrator.' });
       return;
     }
-    const model = String(req.body?.model || 'gemini-3.1-flash-lite');
-    const systemInstruction = String(
-      req.body?.systemInstruction ||
-        'Grade 9 Science Tutor: explain concepts clearly step-by-step with SI units.'
-    );
+    const model = String(req.body?.model || 'gemini-3.5-flash-lite');
+    const responseLanguage =
+      typeof req.body?.responseLanguage === 'string' ? req.body.responseLanguage : 'auto';
+    const systemInstruction = String(req.body?.systemInstruction || '');
     const history = Array.isArray(req.body?.history) ? req.body.history : [];
     const message = String(req.body?.message || '').trim();
     const wantsStream =
@@ -6861,6 +6860,7 @@ async function startServer() {
           systemInstruction,
           history,
           message,
+          responseLanguage,
           signal: requestAbortController.signal,
         });
 
@@ -6903,6 +6903,7 @@ async function startServer() {
         systemInstruction,
         history,
         message,
+        responseLanguage,
         signal: requestAbortController.signal,
       });
       recordAiTurn();

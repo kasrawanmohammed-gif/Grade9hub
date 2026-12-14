@@ -402,25 +402,27 @@ export interface StreamAiChatParams {
   history: Array<{ role: 'user' | 'model'; text: string }>;
   message: string;
   lang?: string;
+  responseLanguage?: 'auto' | 'ku' | 'en' | 'ar';
   signal?: AbortSignal;
   onChunk: (deltaText: string) => void;
 }
 
-const AI_CONNECT_TIMEOUT_MS = 20000;
-const AI_STREAM_IDLE_TIMEOUT_MS = 22000;
+const AI_CONNECT_TIMEOUT_MS = 26000;
+const AI_STREAM_IDLE_TIMEOUT_MS = 28000;
 
 export async function streamAiTutorChat(
   params: StreamAiChatParams
 ): Promise<{ reply: string; model: string }> {
   const payload = JSON.stringify({
     model: params.model,
-    systemInstruction: params.systemInstruction.trim().slice(0, 240),
-    history: params.history.slice(-6).map((t) => ({
+    systemInstruction: params.systemInstruction.trim().slice(0, 800),
+    history: params.history.slice(-8).map((t) => ({
       role: t.role,
-      text: t.text.slice(0, 650),
+      text: t.text.slice(0, 700),
     })),
-    message: params.message.trim().slice(0, 2000),
+    message: params.message.trim().slice(0, 2400),
     lang: params.lang,
+    responseLanguage: params.responseLanguage || 'auto',
     stream: true,
   });
 
@@ -469,18 +471,21 @@ export async function streamAiTutorChat(
     if (connectTimedOut || (err instanceof DOMException && err.name === 'AbortError')) {
       throw new ApiError(
         'The AI response timed out. Please try a shorter question or try again.',
-        408
+        408,
+        { code: 'AI_TIMEOUT' }
       );
     }
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
       throw new ApiError(
         'You appear to be offline. Reconnect to the internet to chat with the AI Tutor.',
-        0
+        0,
+        { code: 'AI_OFFLINE' }
       );
     }
     throw new ApiError(
       'Unable to reach the AI chat service. Please check your connection and try again.',
-      0
+      0,
+      { code: 'AI_UNREACHABLE' }
     );
   };
 
@@ -525,7 +530,10 @@ export async function streamAiTutorChat(
       typeof errData.error === 'string' && errData.error
         ? errData.error
         : 'The AI server timed out before finishing. Please try again.';
-    throw new ApiError(errMsg, response!.status, errData);
+    throw new ApiError(errMsg, response!.status, {
+      ...errData,
+      code: response!.status === 504 ? 'AI_TIMEOUT' : 'AI_SERVER_ERROR',
+    });
   }
 
   const contentType = (response!.headers.get('content-type') || '').toLowerCase();
@@ -536,7 +544,8 @@ export async function streamAiTutorChat(
     params.signal?.removeEventListener('abort', onExternalAbort);
     throw new ApiError(
       'AI chat endpoint (/api/ai/chat) is unavailable on this host. Ensure your deployment includes the /api/ai/chat route with GEMINI_API_KEY configured.',
-      response!.status || 404
+      response!.status || 404,
+      { code: 'AI_UNAVAILABLE' }
     );
   }
 
@@ -598,7 +607,14 @@ export async function streamAiTutorChat(
                 model?: string;
               };
               if (parsed.error) {
-                throw new ApiError(parsed.error, 500);
+                const lowerErr = parsed.error.toLowerCase();
+                throw new ApiError(parsed.error, lowerErr.includes('high demand') ? 503 : 500, {
+                  code: lowerErr.includes('timed out')
+                    ? 'AI_TIMEOUT'
+                    : lowerErr.includes('high demand') || lowerErr.includes('unavailable') || lowerErr.includes('quota')
+                    ? 'AI_UNAVAILABLE'
+                    : 'AI_SERVER_ERROR',
+                });
               }
               if (parsed.model) {
                 resolvedModel = parsed.model;
@@ -617,7 +633,8 @@ export async function streamAiTutorChat(
       if (streamIdleTimedOut) {
         throw new ApiError(
           'The AI response timed out. Please try a shorter question or try again.',
-          408
+          408,
+          { code: 'AI_TIMEOUT' }
         );
       }
       if (externalAborted || params.signal?.aborted) {
@@ -633,7 +650,16 @@ export async function streamAiTutorChat(
               error?: string;
               model?: string;
             };
-            if (parsed.error) throw new ApiError(parsed.error, 500);
+            if (parsed.error) {
+              const lowerErr = parsed.error.toLowerCase();
+              throw new ApiError(parsed.error, lowerErr.includes('high demand') ? 503 : 500, {
+                code: lowerErr.includes('timed out')
+                  ? 'AI_TIMEOUT'
+                  : lowerErr.includes('high demand') || lowerErr.includes('unavailable') || lowerErr.includes('quota')
+                  ? 'AI_UNAVAILABLE'
+                  : 'AI_SERVER_ERROR',
+              });
+            }
             if (parsed.model) resolvedModel = parsed.model;
             if (parsed.chunk) {
               fullReply += parsed.chunk;
@@ -659,7 +685,8 @@ export async function streamAiTutorChat(
       ) {
         throw new ApiError(
           'The AI response timed out. Please try a shorter question or try again.',
-          408
+          408,
+          { code: 'AI_TIMEOUT' }
         );
       }
       throw streamErr;

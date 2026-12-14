@@ -388,16 +388,38 @@ export interface Translations {
     diagramTab: string;
     modelLabel: string;
     rolePresetLabel: string;
+    responseLangLabel: string;
+    langAuto: string;
+    langAutoShort: string;
+    langKu: string;
+    langEn: string;
+    langAr: string;
     systemInstructionLabel: string;
     clearHistory: string;
+    newSessionBtn: string;
+    tutorSettingsBtn: string;
+    tutorSettingsTitle: string;
+    closeSettings: string;
     threadTitle: string;
     emptyTitle: string;
     emptyDesc: string;
     thinking: string;
+    streamingStatus: string;
     chatPlaceholder: string;
     send: string;
     retry: string;
     stop: string;
+    copyReply: string;
+    copiedReply: string;
+    dismissError: string;
+    tapToZoom: string;
+    starterPromptsTitle: string;
+    starterPrompts: string[];
+    errorTimeout: string;
+    errorOffline: string;
+    errorUnreachable: string;
+    errorUnavailable: string;
+    errorGeneric: string;
     diagramTitle: string;
     diagramSub: string;
     diagramPromptLabel: string;
@@ -422,6 +444,8 @@ export interface Translations {
       stepSolverInstruction: string;
       labCoachLabel: string;
       labCoachInstruction: string;
+      examCoachLabel: string;
+      examCoachInstruction: string;
     };
   };
   profile: {
@@ -1477,21 +1501,48 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
     },
     aiStudio: {
       title: 'Science AI Studio',
-      subtitle: 'Multi-turn Gemini study tutor and high-resolution (1K, 2K, 4K) science diagram generator.',
+      subtitle: 'Fast multilingual Grade 9 Science tutor (Kurdish, English, Arabic & more) and high-resolution science diagram generator.',
       tutorChatTab: 'Study Tutor Chat',
       diagramTab: 'Diagram Generator',
       modelLabel: 'Gemini Model',
       rolePresetLabel: 'Tutor Role Preset',
-      systemInstructionLabel: 'System Instruction',
-      clearHistory: 'Clear Conversation History',
-      threadTitle: 'Multi-Turn Study Thread',
-      emptyTitle: 'Ask a Grade 9 Science Question',
-      emptyDesc: 'Your conversation maintains full context across turns so you can ask follow-up questions on formulas, work, power, energy, or heat.',
-      thinking: 'Thinking...',
-      chatPlaceholder: 'Ask about work, power, kinetic energy, heat transfer...',
+      responseLangLabel: 'Reply Language',
+      langAuto: 'Auto (Match My Prompt)',
+      langAutoShort: 'Auto',
+      langKu: 'کوردی (سۆرانی)',
+      langEn: 'English',
+      langAr: 'العربية',
+      systemInstructionLabel: 'Tutor Focus / System Instruction',
+      clearHistory: 'Clear & Start New Chat',
+      newSessionBtn: 'New Chat',
+      tutorSettingsBtn: 'Settings',
+      tutorSettingsTitle: 'Tutor Settings & Language',
+      closeSettings: 'Close settings',
+      threadTitle: 'Grade 9 Science Tutor',
+      emptyTitle: 'Ask in Kurdish, English, Arabic, or Any Language',
+      emptyDesc: 'I automatically match your language and help step-by-step with concepts, Exercises, Section Reviews, Chapter Reviews, and exam prep.',
+      thinking: 'Preparing fast answer...',
+      streamingStatus: 'Streaming...',
+      chatPlaceholder: 'Ask any Grade 9 Science question in your language...',
       send: 'Send',
       retry: 'Retry',
       stop: 'Stop',
+      copyReply: 'Copy',
+      copiedReply: 'Copied',
+      dismissError: 'Dismiss error',
+      tapToZoom: 'Tap diagram to zoom full screen',
+      starterPromptsTitle: 'Try a quick Grade 9 topic',
+      starterPrompts: [
+        'Explain kinetic energy and potential energy with formulas and a simple example.',
+        'Solve step-by-step: A 40 kg student climbs 5 m in 10 s. Find work and power.',
+        'Compare conduction, convection, and radiation for Chapter Review.',
+        'Give me 3 quick Grade 9 exam practice questions on simple machines and levers.',
+      ],
+      errorTimeout: 'The request took too long on the current connection. Please tap Retry or ask a shorter question.',
+      errorOffline: 'You appear to be offline. Reconnect to the internet and tap Retry.',
+      errorUnreachable: 'Could not reach the AI tutor server right now. Please check your connection and tap Retry.',
+      errorUnavailable: 'The AI tutor service is temporarily busy. Please wait a moment and tap Retry.',
+      errorGeneric: 'Could not complete your request right now. Please tap Retry.',
       diagramTitle: 'High-Resolution Diagram Generator',
       diagramSub: 'Powered by Gemini 4 Hydrogen diagram engine with selectable 1K, 2K, and 4K PNG output.',
       diagramPromptLabel: 'Diagram or Visual Prompt',
@@ -1504,21 +1555,24 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
       noVisualsDesc: 'Describe a science concept, simple machine, or energy diagram and choose 1K, 2K, or 4K resolution.',
       download: 'Download',
       models: {
-        hydrogen: 'Gemini 4 Hydrogen (General Tasks)',
-        flashLite: 'Gemini 3.1 Flash Lite (Fast Responses)',
+        hydrogen: 'Gemini 4 Hydrogen (Deep Reasoning)',
+        flashLite: 'Gemini 3.5 Flash Lite (Fastest — Recommended)',
         argon: 'Gemini 4 Argon (Complex Interactive STEM)',
         carbon: 'Gemini 4 Carbon (Deep Reasoning & Proofs)',
       },
       roles: {
         physicsTutorLabel: 'Science Concept Tutor',
         physicsTutorInstruction:
-          'You are a concise Grade 9 Science Tutor. Explain concepts clearly with key formulas, Latin SI units (N, kg, m, s, m/s, J, W, Hz, Pa, °C, K), and a short real-world example.',
+          'Explain Grade 9 Science concepts clearly with key backticked formulas, standard Latin SI units (N, kg, m, s, m/s, J, W, Hz, Pa, °C, K), and a brief real-world example.',
         stepSolverLabel: 'Step-by-Step Problem Solver',
         stepSolverInstruction:
-          'You are a Grade 9 Science Problem Solver. List given values, state the formula, show clear steps, and keep standard Latin SI units (N, kg, m, s, m/s, J, W, Hz, Pa, °C, K).',
+          'Solve Grade 9 Exercises, Section Reviews, and numerical questions cleanly using Given -> Formula -> Substitution -> Final Answer with standard Latin SI units.',
         labCoachLabel: 'Lab & Experiment Coach',
         labCoachInstruction:
-          'You are a Grade 9 Lab Coach. Help design safe science experiments, identify variables, and explain measurements concisely.',
+          'Help design safe Grade 9 science experiments, identify independent/dependent/controlled variables, and explain measurements concisely.',
+        examCoachLabel: 'Chapter Review & Exam Coach',
+        examCoachInstruction:
+          'Focus on Chapter Review summaries, common exam mistakes, clear comparisons, and rapid self-test practice questions for Grade 9 Science.',
       },
     },
     profile: {
@@ -2577,21 +2631,48 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
     },
     aiStudio: {
       title: 'ستۆدیۆی زیرەکی زانست',
-      subtitle: 'مامۆستای زیرەکی خوێندن بە Gemini و دروستکەری وێنەی زانستی بە کوالێتی بەرز (1K, 2K, 4K).',
+      subtitle: 'مامۆستای زیرەکی خێرا بە کوردیی ناوەندی، ئینگلیزی، عەرەبی و هەر زمانێکی تر، لەگەڵ دروستکەری وێنەی زانستی (1K, 2K, 4K).',
       tutorChatTab: 'چاتی مامۆستای زیرەک',
       diagramTab: 'دروستکەری هێڵکاری و وێنە',
       modelLabel: 'مۆدێلی Gemini',
-      rolePresetLabel: 'ڕۆڵی مامۆستای زیرەک',
+      rolePresetLabel: 'شێوازی مامۆستای زیرەک',
+      responseLangLabel: 'زمانی وەڵامدانەوە',
+      langAuto: 'خۆکار (بەپێی زمانی پرسیار)',
+      langAutoShort: 'خۆکار',
+      langKu: 'کوردی (سۆرانی)',
+      langEn: 'English',
+      langAr: 'العربية',
       systemInstructionLabel: 'ڕێنمایی سیستەم',
-      clearHistory: 'سڕینەوەی مێژووی گفتوگۆ',
-      threadTitle: 'گفتوگۆی خوێندن',
-      emptyTitle: 'پرسیارێکی زانستی پۆلی ٩ بکە',
-      emptyDesc: 'گفتوگۆکە بیرەوەری تەواوی هەیە بۆ وەڵامدانەوەی پرسیارە یەک لە دوای یەکەکان لەسەر یاسا و هاوکێشە زانستییەکان.',
-      thinking: 'بیرکردنەوە...',
-      chatPlaceholder: 'پرسیار بکە لەسەر ئیش، توانا، وزەی جووڵە، گەرمی...',
+      clearHistory: 'سڕینەوە و چاتی نوێ',
+      newSessionBtn: 'چاتی نوێ',
+      tutorSettingsBtn: 'ڕێکخستن',
+      tutorSettingsTitle: 'ڕێکخستنی مامۆستا و زمان',
+      closeSettings: 'داخستنی ڕێکخستن',
+      threadTitle: 'مامۆستای زانستی پۆلی ٩',
+      emptyTitle: 'بە کوردی، ئینگلیزی، عەرەبی یان هەر زمانێک پرسیار بکە',
+      emptyDesc: 'زیرەکی دەستکرد خۆکارانە بە هەمان زمانی پرسیارەکەت وەڵام دەداتەوە و هەنگاو بە هەنگاو یارمەتیت دەدات لە چەمک و ئێکسەرسایس و ڕیڤیوەکاندا.',
+      thinking: 'ئامادەکردنی وەڵام...',
+      streamingStatus: 'وەڵام دەنووسرێت...',
+      chatPlaceholder: 'هەر پرسیارێکی زانستی پۆلی ٩ بە زمانەکەی خۆت بنووسە...',
       send: 'ناردن',
       retry: 'دووبارە هەوڵبدە',
       stop: 'وەستاندن',
+      copyReply: 'کۆپی',
+      copiedReply: 'کۆپی کرا',
+      dismissError: 'داخستنی هەڵە',
+      tapToZoom: 'دەست بدە لە وێنەکە بۆ گەورەکردن',
+      starterPromptsTitle: 'نموونەی پرسیارە خێراکان',
+      starterPrompts: [
+        'جیاوازی نێوان وزەی جووڵە و وزەی ماتە چییە بە هاوکێشە و نموونەیەکی سادەوە؟',
+        'هەنگاو بە هەنگاو شیکاری بکە: قوتابییەک بە هێزی 250 N تەنێک 4 m دەجووڵێنێت لە ماوەی 5 s دا، ئیش و توانا چەندە؟',
+        'بۆ چاپتەر ڕیڤیو، گواستنەوەی گەرمی بە گەیاندن، هەڵگرتن و تیشکدان بەراورد بکە.',
+        '٣ پرسیاری تاقیکردنەوەم بدەرێ لەسەر ئامێرە سادەکان و نوێڵەکان لەگەڵ وەڵامی پوخت.',
+      ],
+      errorTimeout: 'وەڵامدانەوە لەم هێڵەدا کاتی زۆری خایاند. تکایە «دووبارە هەوڵبدە» دابگرە یان پرسیارێکی کورتتر بنووسە.',
+      errorOffline: 'پەیوەندیت بە ئینتەرنێتەوە نییە. تکایە پەیوەندی ببەستە و «دووبارە هەوڵبدە» دابگرە.',
+      errorUnreachable: 'لە ئێستادا نەتوانرا بگەینە سێرڤەری مامۆستای زیرەک. تکایە دڵنیابە لە هێڵەکەت و دووبارە هەوڵبدە.',
+      errorUnavailable: 'خزمەتگوزاری مامۆستای زیرەک کاتییانە سەرقاڵە. تکایە کەمێک چاوەڕێ بکە و دووبارە هەوڵبدە.',
+      errorGeneric: 'لە ئێستادا نەتوانرا داواکارییەکە جێبەجێ بکرێت. تکایە دووبارە هەوڵبدە.',
       diagramTitle: 'دروستکەری هێڵکاری بە کوالێتی بەرز',
       diagramSub: 'کار دەکات بە بزوێنەری هێڵکاری Gemini 4 Hydrogen بە کوالێتی هەڵبژاردراوی 1K، 2K، و 4K.',
       diagramPromptLabel: 'وەسفی هێڵکاری یان وێنەکە',
@@ -2604,21 +2685,24 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
       noVisualsDesc: 'چەمکێکی زانستی یان ئامێرێکی سادە وەسف بکە و کوالێتی 1K، 2K یان 4K هەڵبژێرە.',
       download: 'دابەزاندن',
       models: {
-        hydrogen: 'Gemini 4 Hydrogen (ئەرکە گشتییەکان)',
-        flashLite: 'Gemini 3.1 Flash Lite (وەڵامی خێرا)',
+        hydrogen: 'Gemini 4 Hydrogen (شیکاری قووڵ)',
+        flashLite: 'Gemini 3.5 Flash Lite (خێراترین — پێشنیارکراو)',
         argon: 'Gemini 4 Argon (زانستی پێشکەوتوو)',
         carbon: 'Gemini 4 Carbon (شیکاری قووڵ)',
       },
       roles: {
         physicsTutorLabel: 'مامۆستای چەمکە زانستییەکان',
         physicsTutorInstruction:
-          'تۆ مامۆستایەکی پوخت و ڕوونی زانستی پۆلی ٩یت. بە کوردی یاسا و نموونەیەکی کورت ڕوون بکەرەوە و هێمای یەکە زانستییەکان بە لاتینی بهێڵەرەوە (N, kg, m, s, m/s, J, W, Hz, Pa, °C, K).',
+          'چەمکەکانی زانستی پۆلی ٩ بە ڕوونی و کورتی ڕوون بکەرەوە لەگەڵ هاوکێشەی ناو backtick و یەکە پێوانەییە لاتینییەکان (N, kg, m, s, m/s, J, W, Hz, Pa, °C, K) و نموونەیەکی ژیانی ڕۆژانە.',
         stepSolverLabel: 'شیکارکەری هەنگاو بە هەنگاو',
         stepSolverInstruction:
-          'تۆ شیکارکەری پرسیارەکانی زانستی پۆلی ٩یت. دراوەکان و یاسا و هەنگاوەکان بە کوردی و کورتی بنووسە و یەکە لاتینییەکان بپارێزە (N, kg, m, s, m/s, J, W, Hz, Pa, °C, K).',
+          'پرسیارەکانی ئێکسەرسایس، سێکشن ڕیڤیو و ژمێریاری پۆلی ٩ بە ڕێکی شیکار بکە بە شێوەی: دراوەکان -> یاسا -> جێگرکردن -> ئەنجامی کۆتایی بە یەکەی لاتینی.',
         labCoachLabel: 'ڕاهێنەری تاقیگە و تاقیکردنەوە',
         labCoachInstruction:
-          'تۆ ڕاهێنەری تاقیگەی زانستی پۆلی ٩یت. بە کوردی و کورتی یارمەتی دیزاینی تاقیکردنەوە و دیاریکردنی گۆڕاوەکان بدە.',
+          'یارمەتیدەر بە لە دیزاینی تاقیکردنەوەی سەلامەت و دیاریکردنی گۆڕاوەکان و ڕوونکردنەوەی پێوانە زانستییەکان بە شێوەیەکی پوخت.',
+        examCoachLabel: 'ڕاهێنەری چاپتەر ڕیڤیو و تاقیکردنەوە',
+        examCoachInstruction:
+          'تیشک بخەرە سەر کورتەی چاپتەر ڕیڤیو، هەڵە باوەکانی تاقیکردنەوە، بەراوردکاری خێرا و پرسیاری مەشقکردن بۆ زانستی پۆلی ٩.',
       },
     },
     profile: {
@@ -3677,21 +3761,48 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
     },
     aiStudio: {
       title: 'استوديو الذكاء العلمي',
-      subtitle: 'معلم ذكي متعدد المحادثات بـ Gemini ومولّد مخططات علمية عالية الدقة (1K, 2K, 4K).',
+      subtitle: 'معلم ذكي سريع بالكردية السورانية والعربية والإنجليزية وأي لغة أخرى، مع مولّد مخططات علمية (1K, 2K, 4K).',
       tutorChatTab: 'محادثة المعلم الذكي',
       diagramTab: 'مولّد المخططات العلمية',
       modelLabel: 'نموذج Gemini',
       rolePresetLabel: 'دور المعلم الذكي',
+      responseLangLabel: 'لغة الإجابة',
+      langAuto: 'تلقائي (حسب لغة سؤالك)',
+      langAutoShort: 'تلقائي',
+      langKu: 'کوردی (سۆرانی)',
+      langEn: 'English',
+      langAr: 'العربية',
       systemInstructionLabel: 'تعليمات النظام',
-      clearHistory: 'مسح سجل المحادثة',
-      threadTitle: 'سلسلة الدراسة التفاعلية',
-      emptyTitle: 'اسأل سؤالاً في علوم الصف التاسع',
-      emptyDesc: 'تحفظ المحادثة السياق الكامل عبر الأدوار لمتابعة أسئلتك حول القوانين والحسابات العلمية.',
-      thinking: 'جاري التفكير...',
-      chatPlaceholder: 'اسأل عن الشغل، القدرة، الطاقة الحركية، انتقال الحرارة...',
+      clearHistory: 'مسح وبدء محادثة جديدة',
+      newSessionBtn: 'محادثة جديدة',
+      tutorSettingsBtn: 'الإعدادات',
+      tutorSettingsTitle: 'إعدادات المعلم واللغة',
+      closeSettings: 'إغلاق الإعدادات',
+      threadTitle: 'معلم علوم الصف التاسع',
+      emptyTitle: 'اسأل بالكردية أو العربية أو الإنجليزية أو أي لغة',
+      emptyDesc: 'يطابق المعلم الذكي لغة سؤالك تلقائياً ويساعدك خطوة بخطوة في المفاهيم والتمارين ومراجعات الأقسام والفصول.',
+      thinking: 'جاري تجهيز إجابة سريعة...',
+      streamingStatus: 'يكتب الآن...',
+      chatPlaceholder: 'اكتب أي سؤال في علوم الصف التاسع بلغتك...',
       send: 'إرسال',
       retry: 'إعادة المحاولة',
       stop: 'إيقاف',
+      copyReply: 'نسخ',
+      copiedReply: 'تم النسخ',
+      dismissError: 'إغلاق التنبيه',
+      tapToZoom: 'اضغط على المخطط للتكبير بملء الشاشة',
+      starterPromptsTitle: 'جرّب سؤالاً سريعاً للصف التاسع',
+      starterPrompts: [
+        'اشرح الطاقة الحركية وطاقة الوضع مع القوانين ومثال واقعي بسيط.',
+        'حل خطوة بخطوة: طالب يرفع جسماً بقوة 250 N لمسافة 4 m خلال 5 s، احسب الشغل والقدرة.',
+        'قارن بين التوصيل والحمل الحراري والإشعاع لمراجعة الفصل.',
+        'أعطني 3 أسئلة تدريبية قصيرة للامتحان حول الآلات البسيطة والروافع مع الحل.',
+      ],
+      errorTimeout: 'استغرق الطلب وقتاً طويلاً على الاتصال الحالي. يرجى الضغط على إعادة المحاولة أو كتابة سؤال أقصر.',
+      errorOffline: 'يبدو أنك غير متصل بالإنترنت. يرجى إعادة الاتصال ثم الضغط على إعادة المحاولة.',
+      errorUnreachable: 'تعذر الوصول إلى خادم المعلم الذكي الآن. يرجى التحقق من الاتصال وإعادة المحاولة.',
+      errorUnavailable: 'خدمة المعلم الذكي مشغولة مؤقتاً. انتظر لحظة ثم أعد المحاولة.',
+      errorGeneric: 'تعذر إكمال طلبك الآن. يرجى الضغط على إعادة المحاولة.',
       diagramTitle: 'مولّد المخططات عالية الدقة',
       diagramSub: 'مدعوم بمحرك المخططات Gemini 4 Hydrogen مع اختيار دقة PNG 1K و 2K و 4K.',
       diagramPromptLabel: 'وصف المخطط أو الصورة العلمية',
@@ -3704,21 +3815,24 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
       noVisualsDesc: 'صف مفهوماً علمياً أو آلة بسيطة أو مخطط طاقة واختر دقة 1K أو 2K أو 4K.',
       download: 'تنزيل',
       models: {
-        hydrogen: 'Gemini 4 Hydrogen (المهام العامة)',
-        flashLite: 'Gemini 3.1 Flash Lite (استجابة سريعة)',
+        hydrogen: 'Gemini 4 Hydrogen (تحليل أعمق)',
+        flashLite: 'Gemini 3.5 Flash Lite (الأسرع — موصى به)',
         argon: 'Gemini 4 Argon (العلوم المتقدمة)',
         carbon: 'Gemini 4 Carbon (التحليل العميق والبراهين)',
       },
       roles: {
         physicsTutorLabel: 'معلم مفاهيم العلوم',
         physicsTutorInstruction:
-          'أنت معلم علوم للصف التاسع تشرح بإيجاز ووضوح باللغة العربية مع القانون ومثال يومي قصير، مع إبقاء رموز الوحدات الدولية باللاتينية (N, kg, m, s, m/s, J, W, Hz, Pa, °C, K).',
+          'اشرح مفاهيم علوم الصف التاسع بوضوح وإيجاز مع القوانين داخل backticks والوحدات الدولية باللاتينية (N, kg, m, s, m/s, J, W, Hz, Pa, °C, K) ومثال يومي قصير.',
         stepSolverLabel: 'حلّال المسائل خطوة بخطوة',
         stepSolverInstruction:
-          'أنت حلّال مسائل علوم للصف التاسع. اكتب المعطيات والقانون وخطوات الحل بإيجاز باللغة العربية مع إبقاء رموز الوحدات الدولية باللاتينية (N, kg, m, s, m/s, J, W, Hz, Pa, °C, K).',
+          'حل تمارين ومسائل الصف التاسع بترتيب واضح: المعطيات -> القانون -> التعويض -> الناتج النهائي مع الوحدات الدولية باللاتينية.',
         labCoachLabel: 'مدرّب المختبر والتجارب',
         labCoachInstruction:
-          'أنت مدرّب مختبر علوم للصف التاسع. ساعد بإيجاز بالعربية في تصميم تجارب آمنة وتحديد المتغيرات وتحليل القياسات.',
+          'ساعد في تصميم تجارب علمية آمنة للصف التاسع وتحديد المتغيرات وشرح القياسات بإيجاز.',
+        examCoachLabel: 'مدرّب مراجعة الفصل والامتحان',
+        examCoachInstruction:
+          'ركّز على ملخصات مراجعة الفصل، والأخطاء الشائعة في الامتحانات، والمقارنات الواضحة، وأسئلة التدريب السريعة للصف التاسع.',
       },
     },
     profile: {

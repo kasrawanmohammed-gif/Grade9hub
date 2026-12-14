@@ -1,6 +1,11 @@
 import { GoogleGenAI, GenerateContentResponse, ThinkingLevel, Type } from '@google/genai';
 import sharp from 'sharp';
 
+import {
+  detectPromptLanguage,
+  type AiResponseLanguageMode,
+} from '../src/lib/aiLanguage.ts';
+
 function getClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
@@ -16,13 +21,17 @@ function getClient(): GoogleGenAI {
   });
 }
 
-export type TutorModelId = 'gemini-3.1-flash-lite' | 'gemini-4-hydrogen';
+export type TutorModelId = 'gemini-3.5-flash-lite' | 'gemini-4-hydrogen';
 
-const DEFAULT_TUTOR_MODEL: TutorModelId = 'gemini-3.1-flash-lite';
-const ALLOWED_TUTOR_MODELS = new Set<TutorModelId>([
-  'gemini-3.1-flash-lite',
-  'gemini-4-hydrogen',
-]);
+const DEFAULT_TUTOR_MODEL: TutorModelId = 'gemini-3.5-flash-lite';
+
+function normalizeTutorModel(rawModel: string): TutorModelId {
+  const trimmed = String(rawModel || '').trim();
+  if (trimmed === 'gemini-4-hydrogen') return 'gemini-4-hydrogen';
+  if (trimmed === 'gemini-3.5-flash-lite') return 'gemini-3.5-flash-lite';
+  // Gracefully map legacy 'gemini-3.1-flash-lite' or unknown aliases to fast flash-lite
+  return DEFAULT_TUTOR_MODEL;
+}
 
 export interface ChatHistoryTurn {
   role: 'user' | 'model';
@@ -47,23 +56,43 @@ function formatGeminiError(err: unknown): Error {
   }
 
   if (raw.includes('GEMINI_API_KEY')) {
-    return new Error('GEMINI_API_KEY is not configured. Please check Settings > Secrets to use Science AI Studio.');
+    return new Error(
+      'GEMINI_API_KEY is not configured. Please check Settings > Secrets to use Science AI Studio.'
+    );
   }
   if (
     raw.toLowerCase().includes('timed out') ||
     raw.toLowerCase().includes('timeout') ||
     (err instanceof DOMException && err.name === 'AbortError')
   ) {
-    return new Error('The AI response timed out. Please try again or switch to Gemini 3.1 Flash Lite.');
+    return new Error(
+      'The AI response timed out. Please try again or switch to Gemini 3.5 Flash Lite.'
+    );
   }
   if (raw.includes('404') || raw.includes('NOT_FOUND')) {
-    return new Error(`The selected AI model is temporarily unavailable (${extracted}). Please try again.`);
+    return new Error(
+      `The selected AI model is temporarily unavailable (${extracted}). Please try again.`
+    );
   }
   if (raw.includes('403') || raw.includes('PERMISSION_DENIED') || raw.includes('API_KEY_INVALID')) {
-    return new Error('The Gemini API key does not have permission for this model. Please verify Settings > Secrets.');
+    return new Error(
+      'The Gemini API key does not have permission for this model. Please verify Settings > Secrets.'
+    );
   }
   if (raw.includes('429') || raw.includes('RESOURCE_EXHAUSTED') || raw.includes('quota')) {
-    return new Error('Gemini API rate limit or quota reached. Please wait a moment and try again.');
+    return new Error(
+      'Gemini API rate limit or quota reached. Please wait a moment and try again.'
+    );
+  }
+  if (
+    raw.includes('503') ||
+    raw.includes('UNAVAILABLE') ||
+    raw.toLowerCase().includes('high demand') ||
+    raw.toLowerCase().includes('overloaded')
+  ) {
+    return new Error(
+      'The AI service is temporarily experiencing high demand. Please try again in a moment.'
+    );
   }
   return new Error(extracted);
 }
@@ -71,11 +100,29 @@ function formatGeminiError(err: unknown): Error {
 export function getGeminiErrorStatus(err: unknown): number {
   const msg = err instanceof Error ? err.message : String(err || '');
   if (msg.includes('GEMINI_API_KEY')) return 503;
+  if (
+    msg.includes('high demand') ||
+    msg.includes('503') ||
+    msg.includes('UNAVAILABLE') ||
+    msg.toLowerCase().includes('overloaded')
+  ) {
+    return 503;
+  }
   if (msg.toLowerCase().includes('timed out') || msg.toLowerCase().includes('timeout')) return 504;
-  if (msg.includes('permission') || msg.includes('403') || msg.includes('PERMISSION_DENIED') || msg.includes('API_KEY_INVALID')) {
+  if (
+    msg.includes('permission') ||
+    msg.includes('403') ||
+    msg.includes('PERMISSION_DENIED') ||
+    msg.includes('API_KEY_INVALID')
+  ) {
     return 403;
   }
-  if (msg.includes('rate limit') || msg.includes('quota') || msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) {
+  if (
+    msg.includes('rate limit') ||
+    msg.includes('quota') ||
+    msg.includes('429') ||
+    msg.includes('RESOURCE_EXHAUSTED')
+  ) {
     return 429;
   }
   if (msg.includes('temporarily unavailable') || msg.includes('404') || msg.includes('NOT_FOUND')) {
@@ -84,60 +131,109 @@ export function getGeminiErrorStatus(err: unknown): number {
   return 500;
 }
 
+function isTransientGeminiError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return (
+    msg.includes('500') ||
+    msg.includes('503') ||
+    msg.includes('UNAVAILABLE') ||
+    msg.toLowerCase().includes('high demand') ||
+    msg.toLowerCase().includes('overloaded') ||
+    msg.includes('ECONNRESET') ||
+    msg.includes('fetch failed')
+  );
+}
+
 async function withRetry<T>(fn: () => Promise<T>): Promise<T> {
   try {
     return await fn();
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err || '');
-    const isTransient =
-      msg.includes('500') ||
-      msg.includes('503') ||
-      msg.includes('UNAVAILABLE') ||
-      msg.includes('ECONNRESET') ||
-      msg.includes('fetch failed');
-    if (!isTransient) throw err;
+    if (!isTransientGeminiError(err)) throw err;
     await new Promise((resolve) => setTimeout(resolve, 400));
     return await fn();
   }
 }
 
-const MAX_HISTORY_TURNS = 6;
-const MAX_HISTORY_TURN_CHARS = 650;
-const MAX_SYSTEM_INSTRUCTION_CHARS = 240;
-const MAX_MESSAGE_CHARS = 2000;
-const UPSTREAM_CHAT_TIMEOUT_MS = 24000;
-const CONCISE_SI_RULE =
-  'Grade 9 Science Tutor: give clear, concise answers (about 120-200 words unless asked for more). Use Latin SI symbols (N, kg, m, s, m/s, m/s², J, W, Hz, Pa, °C, K, A, V, Ω) and digits 0-9.';
+const MAX_HISTORY_TURNS = 8;
+const MAX_HISTORY_TURN_CHARS = 700;
+const MAX_SYSTEM_INSTRUCTION_CHARS = 800;
+const MAX_MESSAGE_CHARS = 2400;
+const UPSTREAM_FAST_TIMEOUT_MS = 15000;
+const UPSTREAM_HYDROGEN_TIMEOUT_MS = 22000;
+
+const TUTOR_PEDAGOGY_RULE = [
+  'You are the Grade 9 Hub Science Tutor helping Grade 9 students with science concepts, Exercises, Section Reviews, Chapter Reviews, and exam preparation.',
+  'Format responses cleanly for mobile readability using short headings, bullet points, and step-by-step problem solving (Given -> Formula -> Substitution -> Final Answer with units).',
+  'Always write formulas cleanly inside backticks (e.g. `W = F × d`, `P = W / Δt`, `KE = ½ m v²`) instead of raw LaTeX `$` or `$$` syntax, and keep standard Latin SI units (N, kg, m, s, m/s, m/s², J, W, Hz, Pa, °C, K, A, V, Ω) and digits 0-9 inside calculations.',
+  'Keep conceptual explanations focused and concise (~120-240 words) unless the student asks for deeper detail or multi-step exercises.',
+].join(' ');
+
+function buildLanguageDirective(
+  message: string,
+  history: ChatHistoryTurn[],
+  responseLanguage: AiResponseLanguageMode
+): string {
+  if (responseLanguage === 'ku') {
+    return 'LANGUAGE RULE: Reply strictly in natural, fluent Central Kurdish (Sorani / کوردیی ناوەندی) using ONLY proper Sorani Arabic-script letters (ڕ، ڵ، ۆ، ێ، ە، ک، گ، چ، پ، ژ، ڤ) and accurate Sorani spelling (e.g., فیزیا، وزەی جووڵە، وزەی ماتە، ئیش، توانا، هێز). Never use non-Kurdish scripts (such as Hebrew/Persian characters). Keep only mathematical formulas and SI units in Latin characters.';
+  }
+  if (responseLanguage === 'en') {
+    return 'LANGUAGE RULE: Reply strictly in clear, structured academic English.';
+  }
+  if (responseLanguage === 'ar') {
+    return 'LANGUAGE RULE: Reply strictly in clear, natural Modern Standard Arabic (العربية الفصحى). Keep mathematical formulas and SI units in Latin characters.';
+  }
+
+  const detected = detectPromptLanguage(message, history);
+  if (detected.explicitTarget) {
+    return `LANGUAGE RULE: The student explicitly asked to reply in ${detected.explicitTarget}. Follow that request and write the full explanation naturally in ${detected.explicitTarget} using clean, accurate orthography (never mixing unrelated scripts).`;
+  }
+  if (detected.language === 'ku') {
+    return 'LANGUAGE RULE: The student wrote in Central Kurdish (Sorani). Reply ONLY in natural, clear Central Kurdish (Sorani / کوردیی ناوەندی) using ONLY proper Sorani Arabic-script letters (ڕ، ڵ، ۆ، ێ، ە، ک، گ، چ، پ، ژ، ڤ) and accurate terms (فیزیا، وزەی جووڵە، وزەی ماتە، ئیش، توانا، هێز). Do NOT answer in Arabic, Persian, Hebrew, or English sentences (use English only inside backticked equations/SI units or optional key term in parentheses).';
+  }
+  if (detected.language === 'ar') {
+    return 'LANGUAGE RULE: The student wrote in Arabic. Reply ONLY in clear, fluent Modern Standard Arabic. Keep equations and SI units in Latin characters.';
+  }
+  if (detected.language === 'en') {
+    return 'LANGUAGE RULE: The student wrote in English. Reply ONLY in clear, structured academic English.';
+  }
+  return 'LANGUAGE RULE: Automatically detect the exact language of the student’s latest message and reply ONLY in that exact same language (unless they explicitly ask to translate or answer in another language).';
+}
 
 function buildTutorChatConfig(
   selectedModel: TutorModelId,
   systemInstruction: string,
   abortSignal?: AbortSignal
 ) {
-  if (selectedModel === 'gemini-3.1-flash-lite') {
+  if (selectedModel === 'gemini-3.5-flash-lite') {
     return {
       systemInstruction,
-      maxOutputTokens: 700,
       thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
       ...(abortSignal ? { abortSignal } : {}),
     };
   }
   return {
     systemInstruction,
-    maxOutputTokens: 1200,
     thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
     ...(abortSignal ? { abortSignal } : {}),
   };
+}
+
+function normalizeResponseLanguage(raw?: string): AiResponseLanguageMode {
+  if (raw === 'ku' || raw === 'en' || raw === 'ar' || raw === 'auto') {
+    return raw;
+  }
+  return 'auto';
 }
 
 function prepareChatContext(params: {
   model: string;
   systemInstruction: string;
   history: ChatHistoryTurn[];
+  message: string;
+  responseLanguage?: string;
 }) {
-  const selectedModel: TutorModelId = ALLOWED_TUTOR_MODELS.has(params.model as TutorModelId)
-    ? (params.model as TutorModelId)
-    : DEFAULT_TUTOR_MODEL;
+  const selectedModel = normalizeTutorModel(params.model);
+  const responseLanguage = normalizeResponseLanguage(params.responseLanguage);
 
   const recentSlice = Array.isArray(params.history)
     ? params.history.slice(-MAX_HISTORY_TURNS)
@@ -173,9 +269,19 @@ function prepareChatContext(params: {
   const trimmedInstruction = String(params.systemInstruction || '')
     .trim()
     .slice(0, MAX_SYSTEM_INSTRUCTION_CHARS);
-  const combinedSystemInstruction = trimmedInstruction
-    ? `${trimmedInstruction}\n${CONCISE_SI_RULE}`
-    : CONCISE_SI_RULE;
+  const languageDirective = buildLanguageDirective(
+    params.message,
+    cleanTurns,
+    responseLanguage
+  );
+
+  const combinedSystemInstruction = [
+    languageDirective,
+    TUTOR_PEDAGOGY_RULE,
+    trimmedInstruction ? `Additional tutor focus: ${trimmedInstruction}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n\n');
 
   return {
     selectedModel,
@@ -189,48 +295,74 @@ export async function runTutorChat(params: {
   systemInstruction: string;
   history: ChatHistoryTurn[];
   message: string;
+  responseLanguage?: string;
   signal?: AbortSignal;
 }): Promise<{ reply: string; model: TutorModelId }> {
-  const { selectedModel, formattedHistory, combinedSystemInstruction } = prepareChatContext(params);
   const message = String(params.message || '').trim().slice(0, MAX_MESSAGE_CHARS);
+  const { selectedModel, formattedHistory, combinedSystemInstruction } = prepareChatContext({
+    ...params,
+    message,
+  });
 
-  const controller = new AbortController();
-  let timedOut = false;
-  const timeoutTimer = setTimeout(() => {
-    timedOut = true;
-    controller.abort();
-  }, UPSTREAM_CHAT_TIMEOUT_MS);
-  const onExternalAbort = () => controller.abort();
-  params.signal?.addEventListener('abort', onExternalAbort, { once: true });
+  const executeWithModel = async (
+    targetModel: TutorModelId
+  ): Promise<{ reply: string; model: TutorModelId }> => {
+    const controller = new AbortController();
+    let timedOut = false;
+    const timeoutMs =
+      targetModel === 'gemini-4-hydrogen'
+        ? UPSTREAM_HYDROGEN_TIMEOUT_MS
+        : UPSTREAM_FAST_TIMEOUT_MS;
+    const timeoutTimer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+    const onExternalAbort = () => controller.abort();
+    params.signal?.addEventListener('abort', onExternalAbort, { once: true });
+
+    try {
+      const ai = getClient();
+      const response: GenerateContentResponse = await withRetry(async () => {
+        const chat = ai.chats.create({
+          model: targetModel,
+          config: buildTutorChatConfig(targetModel, combinedSystemInstruction, controller.signal),
+          history: formattedHistory,
+        });
+
+        return await chat.sendMessage({
+          message,
+          config: { abortSignal: controller.signal },
+        });
+      });
+
+      return {
+        reply: response.text?.trim() || 'I could not generate a response for that question.',
+        model: targetModel,
+      };
+    } catch (err) {
+      if (timedOut) {
+        throw new Error(
+          'The AI response timed out. Please try again or switch to Gemini 3.5 Flash Lite.'
+        );
+      }
+      throw err;
+    } finally {
+      clearTimeout(timeoutTimer);
+      params.signal?.removeEventListener('abort', onExternalAbort);
+    }
+  };
 
   try {
-    const ai = getClient();
-
-    const response: GenerateContentResponse = await withRetry(async () => {
-      const chat = ai.chats.create({
-        model: selectedModel,
-        config: buildTutorChatConfig(selectedModel, combinedSystemInstruction, controller.signal),
-        history: formattedHistory,
-      });
-
-      return await chat.sendMessage({
-        message,
-        config: { abortSignal: controller.signal },
-      });
-    });
-
-    return {
-      reply: response.text?.trim() || 'I could not generate a response for that question.',
-      model: selectedModel,
-    };
+    return await executeWithModel(selectedModel);
   } catch (err) {
-    if (timedOut) {
-      throw new Error('The AI response timed out. Please try again or switch to Gemini 3.1 Flash Lite.');
+    if (selectedModel !== DEFAULT_TUTOR_MODEL && !params.signal?.aborted) {
+      try {
+        return await executeWithModel(DEFAULT_TUTOR_MODEL);
+      } catch (fallbackErr) {
+        throw formatGeminiError(fallbackErr);
+      }
     }
     throw formatGeminiError(err);
-  } finally {
-    clearTimeout(timeoutTimer);
-    params.signal?.removeEventListener('abort', onExternalAbort);
   }
 }
 
@@ -239,58 +371,114 @@ export async function* runTutorChatStream(params: {
   systemInstruction: string;
   history: ChatHistoryTurn[];
   message: string;
+  responseLanguage?: string;
   signal?: AbortSignal;
 }): AsyncGenerator<{ chunk?: string; model: TutorModelId }> {
-  const { selectedModel, formattedHistory, combinedSystemInstruction } = prepareChatContext(params);
   const message = String(params.message || '').trim().slice(0, MAX_MESSAGE_CHARS);
+  const { selectedModel, formattedHistory, combinedSystemInstruction } = prepareChatContext({
+    ...params,
+    message,
+  });
 
-  const controller = new AbortController();
-  let timedOut = false;
-  let idleTimer: ReturnType<typeof setTimeout> | null = null;
-  const resetIdleTimer = () => {
-    if (idleTimer) clearTimeout(idleTimer);
-    idleTimer = setTimeout(() => {
-      timedOut = true;
-      controller.abort();
-    }, UPSTREAM_CHAT_TIMEOUT_MS);
-  };
-  const onExternalAbort = () => controller.abort();
-  params.signal?.addEventListener('abort', onExternalAbort, { once: true });
-  resetIdleTimer();
+  async function* streamWithModel(
+    targetModel: TutorModelId
+  ): AsyncGenerator<{ chunk?: string; model: TutorModelId }> {
+    const controller = new AbortController();
+    let timedOut = false;
+    let idleTimer: ReturnType<typeof setTimeout> | null = null;
+    const timeoutMs =
+      targetModel === 'gemini-4-hydrogen'
+        ? UPSTREAM_HYDROGEN_TIMEOUT_MS
+        : UPSTREAM_FAST_TIMEOUT_MS;
+    const resetIdleTimer = () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, timeoutMs);
+    };
+    const onExternalAbort = () => controller.abort();
+    params.signal?.addEventListener('abort', onExternalAbort, { once: true });
+    resetIdleTimer();
 
-  try {
-    const ai = getClient();
+    try {
+      const ai = getClient();
+      const chat = ai.chats.create({
+        model: targetModel,
+        config: buildTutorChatConfig(targetModel, combinedSystemInstruction, controller.signal),
+        history: formattedHistory,
+      });
 
-    const chat = ai.chats.create({
-      model: selectedModel,
-      config: buildTutorChatConfig(selectedModel, combinedSystemInstruction, controller.signal),
-      history: formattedHistory,
-    });
+      const streamResponse = await chat.sendMessageStream({
+        message,
+        config: { abortSignal: controller.signal },
+      });
 
-    const streamResponse = await chat.sendMessageStream({
-      message,
-      config: { abortSignal: controller.signal },
-    });
-
-    for await (const chunk of streamResponse) {
-      if (params.signal?.aborted) break;
-      resetIdleTimer();
-      const c = chunk as GenerateContentResponse;
-      if (c.text) {
-        yield { chunk: c.text, model: selectedModel };
+      for await (const chunk of streamResponse) {
+        if (params.signal?.aborted) break;
+        resetIdleTimer();
+        const c = chunk as GenerateContentResponse;
+        if (c.text) {
+          yield { chunk: c.text, model: targetModel };
+        }
       }
+      if (timedOut) {
+        throw new Error(
+          'The AI response timed out. Please try again or switch to Gemini 3.5 Flash Lite.'
+        );
+      }
+    } catch (err) {
+      if (timedOut) {
+        throw new Error(
+          'The AI response timed out. Please try again or switch to Gemini 3.5 Flash Lite.'
+        );
+      }
+      throw err;
+    } finally {
+      if (idleTimer) clearTimeout(idleTimer);
+      params.signal?.removeEventListener('abort', onExternalAbort);
     }
-    if (timedOut) {
-      throw new Error('The AI response timed out. Please try again or switch to Gemini 3.1 Flash Lite.');
+  }
+
+  let emittedAnyChunk = false;
+  try {
+    for await (const part of streamWithModel(selectedModel)) {
+      if (part.chunk) emittedAnyChunk = true;
+      yield part;
     }
   } catch (err) {
-    if (timedOut) {
-      throw new Error('The AI response timed out. Please try again or switch to Gemini 3.1 Flash Lite.');
+    if (!emittedAnyChunk && !params.signal?.aborted) {
+      // Quick retry on transient 503/high-demand spikes before falling back
+      if (isTransientGeminiError(err)) {
+        for (const delayMs of [350, 750]) {
+          if (params.signal?.aborted) break;
+          try {
+            await new Promise((resolve) => setTimeout(resolve, delayMs));
+            for await (const part of streamWithModel(selectedModel)) {
+              if (part.chunk) emittedAnyChunk = true;
+              yield part;
+            }
+            return;
+          } catch (retryErr) {
+            if (emittedAnyChunk || !isTransientGeminiError(retryErr)) {
+              break;
+            }
+          }
+        }
+      }
+
+      if (selectedModel !== DEFAULT_TUTOR_MODEL) {
+        try {
+          for await (const part of streamWithModel(DEFAULT_TUTOR_MODEL)) {
+            yield part;
+          }
+          return;
+        } catch (fallbackErr) {
+          throw formatGeminiError(fallbackErr);
+        }
+      }
     }
     throw formatGeminiError(err);
-  } finally {
-    if (idleTimer) clearTimeout(idleTimer);
-    params.signal?.removeEventListener('abort', onExternalAbort);
   }
 }
 

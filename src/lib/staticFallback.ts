@@ -4,6 +4,7 @@ import {
   DefaultChapterSectionQAItem,
 } from './chapterSectionQaDefaults';
 import { STATIC_CHAPTER_QA_ATTACHMENTS } from './chapterQaAttachments';
+import { detectPromptLanguage } from './aiLanguage';
 import {
   broadcastHeroBannersUpdated,
   sanitizeHeroSlidesList,
@@ -4359,7 +4360,7 @@ async function triggerVercelPushSend(payload: Record<string, unknown>): Promise<
   // 15b. Offline/Static Curriculum Study Assistant Fallback for /api/ai/chat
   if (pathname === '/api/ai/chat' && method === 'POST') {
     const docLang = typeof document !== 'undefined' ? document.documentElement.lang : 'en';
-    const lang = normalizeLang(typeof body.lang === 'string' ? body.lang : docLang);
+    const uiLang = normalizeLang(typeof body.lang === 'string' ? body.lang : docLang);
     const messageText = String(body.message || '').trim();
     const historyTurns = Array.isArray(body.history)
       ? (body.history as Array<{ role?: string; text?: string }>)
@@ -4368,6 +4369,20 @@ async function triggerVercelPushSend(payload: Record<string, unknown>): Promise<
     if (!messageText) {
       throw new StaticFallbackHttpError('Please enter a message for the AI tutor.', 400);
     }
+
+    const reqRespLang = typeof body.responseLanguage === 'string' ? body.responseLanguage : 'auto';
+    const detectedPrompt = detectPromptLanguage(
+      messageText,
+      historyTurns.map((h) => ({ role: String(h?.role || 'user'), text: String(h?.text || '') }))
+    );
+    const lang: 'en' | 'ku' | 'ar' =
+      reqRespLang === 'ku' || reqRespLang === 'ar' || reqRespLang === 'en'
+        ? reqRespLang
+        : detectedPrompt.language === 'ku' ||
+          detectedPrompt.language === 'ar' ||
+          detectedPrompt.language === 'en'
+        ? detectedPrompt.language
+        : uiLang;
 
     const recentContextText = historyTurns
       .slice(-4)
@@ -4516,13 +4531,13 @@ async function triggerVercelPushSend(payload: Record<string, unknown>): Promise<
           : 'I am ready to help with your Grade 9 Science studies! Ask about any chapter, concept, or SI formula (for example: Chapter 1, speed, force, density, energy, circuits, or waves):';
       return {
         reply: `${greeting}\n\n${chapterList}`,
-        model: String(body.model || 'gemini-4-hydrogen'),
+        model: String(body.model || 'gemini-3.5-flash-lite'),
       };
     }
 
     return {
       reply: parts.join('\n\n---\n\n'),
-      model: String(body.model || 'gemini-4-hydrogen'),
+      model: String(body.model || 'gemini-3.5-flash-lite'),
     };
   }
 
