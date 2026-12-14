@@ -832,6 +832,7 @@ export type TabId =
   | 'multiple-choice'
   | 'textbooks-qa'
   | 'general-questions'
+  | 'videos'
   | 'ask-teacher'
   | 'notifications'
   | 'ai-studio'

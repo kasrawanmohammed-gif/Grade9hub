@@ -555,6 +555,41 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidVideoCuration(data, curationId) {
+      return data.keys().hasAll([
+          'curationId',
+          'scope',
+          'orderedIds',
+          'deletedIds',
+          'updatedAtMs',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'curationId',
+          'scope',
+          'orderedIds',
+          'deletedIds',
+          'updatedAtMs',
+          'updatedAt'
+        ]) &&
+        data.curationId is string && data.curationId == curationId && isValidId(data.curationId) &&
+        data.scope == 'public' &&
+        data.orderedIds is list &&
+        data.orderedIds.size() <= 500 &&
+        (
+          data.orderedIds.size() == 0 ||
+          (data.orderedIds[0] is string && data.orderedIds[0].size() >= 1 && data.orderedIds[0].size() <= 32)
+        ) &&
+        data.deletedIds is list &&
+        data.deletedIds.size() <= 500 &&
+        (
+          data.deletedIds.size() == 0 ||
+          (data.deletedIds[0] is string && data.deletedIds[0].size() >= 1 && data.deletedIds[0].size() <= 32)
+        ) &&
+        data.updatedAtMs is number && data.updatedAtMs >= 0 && data.updatedAtMs <= 9999999999999 &&
+        data.updatedAt is timestamp;
+    }
+
     // 1. Private User Accounts (/users/{userId}) - PII isolated to Owner or Admin
     match /users/{userId} {
       allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
@@ -932,6 +967,18 @@ service cloud.firestore {
       allow delete: if isValidId(tokenHash) &&
         isSignedIn() &&
         (existing().uid == request.auth.uid || isAdmin());
+    }
+
+    // 12. Global Video Ordering & Deletion Curation (/video_curation/{curationId})
+    match /video_curation/{curationId} {
+      allow get: if isValidId(curationId) && curationId == 'global';
+      allow list: if isSignedIn() && resource.data.scope == 'public';
+      allow create, update: if isValidId(curationId) &&
+        curationId == 'global' &&
+        (isAdmin() || isTeacherUser()) &&
+        isValidVideoCuration(incoming(), curationId) &&
+        incoming().updatedAt == request.time;
+      allow delete: if false;
     }
   }
 }

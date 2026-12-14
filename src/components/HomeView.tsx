@@ -9,6 +9,7 @@ import {
   Library,
   Megaphone,
   Paperclip,
+  Play,
   Plus,
   Sparkles,
   Trash2,
@@ -265,6 +266,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
       '/textbooks': 'textbooks-qa',
       '/general-questions': 'general-questions',
       '/chapter-qa': 'general-questions',
+      '/videos': 'videos',
+      '/youtube': 'videos',
       '/ask-teacher': 'ask-teacher',
       '/notifications': 'notifications',
       '/ai-studio': 'ai-studio',
@@ -440,6 +443,45 @@ export const HomeView: React.FC<HomeViewProps> = ({
           <p className="mt-1 text-xs text-[#57534E]">{t.home.studioDesc}</p>
         </button>
       </section>
+
+      {/* ڤیدیۆ (Videos) In-App Section Card */}
+      <button
+        type="button"
+        onClick={() => onNavigate('videos')}
+        className="group block w-full text-start rounded-2xl bg-gradient-to-br from-[#4E0B11] via-[#340B10] to-[#1A1616] border border-[#6B1118]/75 hover:border-[#E5B742]/70 p-6 sm:p-7 text-[#F5F1EB] transition-colors duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E5B742]"
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 sm:gap-6">
+          <div className="flex items-start gap-3.5 sm:gap-4 max-w-2xl">
+            <div className="w-12 h-12 rounded-xl bg-[#6B1118] border border-[#E5B742]/40 group-hover:bg-[#7D151E] flex items-center justify-center shrink-0 transition-colors">
+              <Play className="w-5 h-5 text-[#E5B742] fill-current" />
+            </div>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-baseline gap-2.5">
+                <h3 className="text-xl sm:text-2xl font-bold text-white tracking-tight">
+                  {t.home.videosTitle}
+                </h3>
+                <span aria-hidden="true" className="text-white/40">
+                  ·
+                </span>
+                <span className="text-sm font-semibold text-[#E5B742]">
+                  {t.home.videosSubtitle}
+                </span>
+              </div>
+              <p className="mt-1.5 text-sm text-[#D6CFC7] leading-relaxed">
+                {t.home.videosDesc}
+              </p>
+              <p dir="ltr" className="mt-2 text-xs font-medium text-[#B8B0A6]">
+                {t.home.videosChannelMeta}
+              </p>
+            </div>
+          </div>
+
+          <span className="inline-flex items-center justify-center gap-2 rounded-xl bg-[#6B1118] group-hover:bg-[#82161E] border border-[#E5B742]/45 px-5 py-2.5 text-sm font-semibold text-white transition-colors min-h-[44px] whitespace-nowrap shrink-0 self-start sm:self-center">
+            <span>{t.home.videosOpenBtn}</span>
+            <ForwardIcon className="w-4 h-4 text-[#E5B742]" />
+          </span>
+        </div>
+      </button>
 
       {/* Textbooks & Study Q&A Quick-Access Card */}
       <section className="rounded-2xl bg-white border border-[#E6DFD5] p-6 sm:p-8">

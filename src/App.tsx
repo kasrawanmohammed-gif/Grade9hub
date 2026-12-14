@@ -16,6 +16,7 @@ import {
   LogOut,
   Menu,
   MessageSquare,
+  PlayCircle,
   Search,
   Settings,
   ShieldCheck,
@@ -84,6 +85,7 @@ import { AdminDashboardView } from './components/AdminDashboardView';
 import { MultipleChoiceView } from './components/MultipleChoiceView';
 import { TextbooksQAView } from './components/TextbooksQAView';
 import { ChapterSectionQAView } from './components/ChapterSectionQAView';
+import { VideosView } from './components/VideosView';
 import { AskTeacherView } from './components/AskTeacherView';
 import {
   InitialNotificationTarget,
@@ -132,6 +134,7 @@ const VALID_TABS: ReadonlySet<TabId> = new Set<TabId>([
   'multiple-choice',
   'textbooks-qa',
   'general-questions',
+  'videos',
   'ask-teacher',
   'notifications',
   'ai-studio',
@@ -1809,6 +1812,7 @@ export default function App() {
     { id: 'multiple-choice', label: t.nav.multipleChoice, icon: BookOpen },
     { id: 'textbooks-qa', label: t.nav.textbooksQa, icon: Library },
     { id: 'general-questions', label: t.nav.generalQuestions, icon: HelpCircle },
+    { id: 'videos', label: t.nav.videos, icon: PlayCircle },
     { id: 'ask-teacher', label: t.nav.askTeacher, icon: MessageSquare },
     {
       id: 'notifications',
@@ -1926,11 +1930,12 @@ export default function App() {
           {navItems.map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.id;
+            const targetTab = item.id;
             return (
               <button
                 key={item.id}
                 type="button"
-                onClick={() => navigateTo(item.id)}
+                onClick={() => navigateTo(targetTab)}
                 title={sidebarCollapsed ? item.label : undefined}
                 className={`w-full flex items-center justify-between gap-3 rounded-xl px-3 py-2.5 text-sm font-medium transition-colors cursor-pointer min-h-[44px] ${
                   active
@@ -2057,11 +2062,12 @@ export default function App() {
                 {navItems.map((item) => {
                   const Icon = item.icon;
                   const active = activeTab === item.id;
+                  const targetTab = item.id;
                   return (
                     <button
                       key={item.id}
                       type="button"
-                      onClick={() => navigateTo(item.id)}
+                      onClick={() => navigateTo(targetTab)}
                       className={`w-full flex items-center justify-between gap-3 rounded-xl px-3.5 py-3 text-sm font-medium cursor-pointer min-h-[44px] ${
                         active
                           ? 'bg-[#6B1118] text-white'
@@ -2382,6 +2388,8 @@ export default function App() {
                 />
               )}
 
+              {activeTab === 'videos' && <VideosView />}
+
               {activeTab === 'ask-teacher' && (
                 <AskTeacherView
                   user={user}
@@ -2497,7 +2505,7 @@ export default function App() {
             <button
               key={item.id}
               type="button"
-              onClick={() => navigateTo(item.id)}
+              onClick={() => navigateTo(item.id as TabId)}
               className="relative flex flex-col items-center justify-center h-full cursor-pointer"
             >
               <Icon

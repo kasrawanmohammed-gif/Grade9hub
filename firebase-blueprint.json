@@ -984,6 +984,49 @@
         }
       },
       "required": ["tokenHash", "uid", "token", "role", "lang", "notificationsEnabled", "updatedAtMs", "createdAt", "updatedAt"]
+    },
+    "VideoCurationDoc": {
+      "title": "VideoCurationDoc",
+      "description": "Global video ordering and hidden/deleted video IDs managed by administrators and teachers for the Videos section.",
+      "type": "object",
+      "properties": {
+        "curationId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Fixed document ID 'global'."
+        },
+        "scope": {
+          "type": "string",
+          "enum": ["public"],
+          "description": "Fixed public visibility scope tag."
+        },
+        "orderedIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Ordered list of YouTube video IDs controlled by admins."
+        },
+        "deletedIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Globally deleted/hidden YouTube video IDs."
+        },
+        "updatedAtMs": {
+          "type": "number",
+          "description": "Epoch milliseconds timestamp of the latest admin video curation update."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest video curation update."
+        }
+      },
+      "required": ["curationId", "scope", "orderedIds", "deletedIds", "updatedAtMs", "updatedAt"]
     }
   },
   "firestore": {
@@ -1058,6 +1101,12 @@
         "$ref": "#/entities/FcmTokenRecord"
       },
       "description": "Owner-scoped PII-free Firebase Cloud Messaging device tokens."
+    },
+    "/video_curation/{curationId}": {
+      "schema": {
+        "$ref": "#/entities/VideoCurationDoc"
+      },
+      "description": "Global video ordering and deletion curation state managed by admins and teachers."
     }
   }
 }

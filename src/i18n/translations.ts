@@ -52,6 +52,7 @@ export interface Translations {
     multipleChoice: string;
     textbooksQa: string;
     generalQuestions: string;
+    videos: string;
     askTeacher: string;
     notifications: string;
     scienceStudio: string;
@@ -182,6 +183,11 @@ export interface Translations {
     openTextbooksBtn: string;
     textbooksGuidesLabel: string;
     textbooksQaLabel: string;
+    videosTitle: string;
+    videosSubtitle: string;
+    videosDesc: string;
+    videosOpenBtn: string;
+    videosChannelMeta: string;
     heroSliderLabel: string;
     prevSlideBtn: string;
     nextSlideBtn: string;
@@ -1112,6 +1118,39 @@ export interface Translations {
     pdfLabel: string;
     imageLabel: string;
   };
+  videos: {
+    title: string;
+    subtitle: string;
+    channelDesc: string;
+    videosCountLabel: string;
+    channelExternalBtn: string;
+    allFilter: string;
+    generalTopic: string;
+    searchPlaceholder: string;
+    clearSearch: string;
+    loadError: string;
+    retryBtn: string;
+    noVideosTitle: string;
+    noVideosDesc: string;
+    watchInAppBtn: string;
+    closePlayer: string;
+    openOnYoutubeSecondary: string;
+    moveUpBtn: string;
+    deleteBtn: string;
+    deleteConfirmTitle: string;
+    deleteConfirmDesc: string;
+    confirmDeleteBtn: string;
+    cancelBtn: string;
+    savingOrderMsg: string;
+    savedGlobalMsg: string;
+    saveErrorMsg: string;
+    deletedCountLabel: string;
+    restoreBtn: string;
+    manageVideosTitle: string;
+    manageVideosSub: string;
+    openVideosBtn: string;
+    searchReorderHint: string;
+  };
 }
 
 export const TRANSLATIONS: Record<AppLanguage, Translations> = {
@@ -1156,6 +1195,7 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
       multipleChoice: 'Multiple Choice',
       textbooksQa: 'Textbooks & Study Q&A',
       generalQuestions: 'Chapter & Section Q&A',
+      videos: 'Videos',
       askTeacher: 'Ask Your Teacher',
       notifications: 'Notifications',
       scienceStudio: 'Science AI Studio',
@@ -1293,6 +1333,11 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
       openTextbooksBtn: 'Open Textbooks & Q&A',
       textbooksGuidesLabel: 'Chapter Guides & Formulas',
       textbooksQaLabel: 'Solved Study Q&A Bank',
+      videosTitle: 'Videos',
+      videosSubtitle: 'Science Channel',
+      videosDesc: 'Watch Grade 9 Science video lessons, worked exercises, and clear explanations right inside the app.',
+      videosOpenBtn: 'Watch Videos',
+      videosChannelMeta: 'YouTube · @curiosity1179',
       heroSliderLabel: 'Featured science showcase',
       prevSlideBtn: 'Previous slide',
       nextSlideBtn: 'Next slide',
@@ -2244,6 +2289,39 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
       pdfLabel: 'PDF',
       imageLabel: 'Image',
     },
+    videos: {
+      title: 'Videos',
+      subtitle: 'Science Channel',
+      channelDesc: 'Grade 9 Science video lessons, worked examples, and visual explanations played directly inside Grade 9 Hub.',
+      videosCountLabel: 'videos',
+      channelExternalBtn: 'Open on YouTube',
+      allFilter: 'All Videos',
+      generalTopic: 'General Science',
+      searchPlaceholder: 'Search videos...',
+      clearSearch: 'Clear search',
+      loadError: 'Could not load video lessons. Check your connection and try again.',
+      retryBtn: 'Try Again',
+      noVideosTitle: 'No matching videos found',
+      noVideosDesc: 'Try clearing your search query.',
+      watchInAppBtn: 'Watch in App',
+      closePlayer: 'Close Video',
+      openOnYoutubeSecondary: 'Watch on YouTube',
+      moveUpBtn: 'Move Up',
+      deleteBtn: 'Delete',
+      deleteConfirmTitle: 'Delete Video Globally?',
+      deleteConfirmDesc: 'This will remove "{title}" from the Videos section for all students and visitors.',
+      confirmDeleteBtn: 'Delete Video',
+      cancelBtn: 'Cancel',
+      savingOrderMsg: 'Saving global video changes...',
+      savedGlobalMsg: 'Video list updated globally for all users.',
+      saveErrorMsg: 'Could not save video changes globally. Please check your connection and permissions.',
+      deletedCountLabel: '{count} deleted globally',
+      restoreBtn: 'Restore All',
+      manageVideosTitle: 'Videos Management (Global)',
+      manageVideosSub: 'Move videos up or delete them globally so all students see the updated list.',
+      openVideosBtn: 'Manage Videos',
+      searchReorderHint: 'Clear search to change video order',
+    },
   },
 
   ku: {
@@ -2286,6 +2364,7 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
       multipleChoice: 'هەڵبژاردنی فرە',
       textbooksQa: 'پەرتووک و پرسیار و وەڵام',
       generalQuestions: 'پرسیار و وەڵامی بەش و کەرتەکان',
+      videos: 'ڤیدیۆ',
       askTeacher: 'پرسیار لە مامۆستا',
       notifications: 'ئاگادارکردنەوەکان',
       scienceStudio: 'ستۆدیۆی زیرەکی زانست',
@@ -2423,6 +2502,11 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
       openTextbooksBtn: 'کردنەوەی پەرتووک و وەڵامەکان',
       textbooksGuidesLabel: 'ڕێبەری بەشەکان و هاوکێشەکان',
       textbooksQaLabel: 'بانکی پرسیار و وەڵامی شیکارکراو',
+      videosTitle: 'ڤیدیۆ',
+      videosSubtitle: 'وانە ڤیدیۆییەکان',
+      videosDesc: 'سەیری وانە ڤیدیۆییەکانی زانستی پۆلی ٩ و شیکارکردنی پرسیارەکان بکە ڕاستەوخۆ لەناو ئەپەکەدا.',
+      videosOpenBtn: 'بینینی ڤیدیۆکان',
+      videosChannelMeta: 'YouTube · @curiosity1179',
       heroSliderLabel: 'پێشانگای وێنە زانستییەکان',
       prevSlideBtn: 'وێنەی پێشوو',
       nextSlideBtn: 'وێنەی داهاتوو',
@@ -3374,6 +3458,39 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
       pdfLabel: 'PDF',
       imageLabel: 'وێنە',
     },
+    videos: {
+      title: 'ڤیدیۆ',
+      subtitle: 'وانە ڤیدیۆییەکان',
+      channelDesc: 'وانە ڤیدیۆییەکانی زانستی پۆلی ٩ و شیکارکردنی نموونە و پرسیارەکان ڕاستەوخۆ لەناو ناوەندی پۆلی ٩دا سەیر بکە.',
+      videosCountLabel: 'ڤیدیۆ',
+      channelExternalBtn: 'کردنەوە لە یوتیوب',
+      allFilter: 'هەموو ڤیدیۆکان',
+      generalTopic: 'زانستی گشتی',
+      searchPlaceholder: 'گەڕان لە ڤیدیۆکاندا...',
+      clearSearch: 'پاککردنەوەی گەڕان',
+      loadError: 'نەتوانرا لیستی ڤیدیۆکان بار بکرێت. پەیوەندی ئینتەرنێت بپشکنە و دووبارە هەوڵبدە.',
+      retryBtn: 'دووبارە هەوڵبدە',
+      noVideosTitle: 'هیچ ڤیدیۆیەکی گونجاو نەدۆزرایەوە',
+      noVideosDesc: 'وشەی گەڕانەکە بگۆڕە یان بسڕەوە.',
+      watchInAppBtn: 'بینین لەناو ئەپ',
+      closePlayer: 'داخستنی ڤیدیۆ',
+      openOnYoutubeSecondary: 'بینین لە یوتیوب',
+      moveUpBtn: 'بردنە سەرەوە',
+      deleteBtn: 'سڕینەوە',
+      deleteConfirmTitle: 'سڕینەوەی ڤیدیۆ بۆ هەموو کەسێک؟',
+      deleteConfirmDesc: 'ئەم کردارە ڤیدیۆی «{title}» لە بەشی ڤیدیۆکان دەسڕێتەوە بۆ هەموو قوتابیان و سەردانیکەران.',
+      confirmDeleteBtn: 'سڕینەوەی ڤیدیۆ',
+      cancelBtn: 'پاشگەزبوونەوە',
+      savingOrderMsg: 'گۆڕانکارییە گشتییەکان پاشەکەوت دەکرێن...',
+      savedGlobalMsg: 'لیستی ڤیدیۆکان بە شێوەی گشتی بۆ هەموو بەکارهێنەران نوێکرایەوە.',
+      saveErrorMsg: 'نەتوانرا گۆڕانکارییەکان بە شێوەی گشتی پاشەکەوت بکرێن. پەیوەندی و دەسەڵاتەکەت بپشکنە.',
+      deletedCountLabel: '{count} ڤیدیۆ سڕدراوەتەوە',
+      restoreBtn: 'گەڕاندنەوەی هەمووی',
+      manageVideosTitle: 'بەڕێوەبردنی ڤیدیۆکان (گشتی)',
+      manageVideosSub: 'ڤیدیۆکان ببە سەرەوە یان بیانسڕەوە تا هەموو قوتابیان هەمان ڕیزبەندی ببینن.',
+      openVideosBtn: 'بەڕێوەبردنی ڤیدیۆکان',
+      searchReorderHint: 'گەڕان بسڕەوە بۆ گۆڕینی ڕیزبەندی',
+    },
   },
 
   ar: {
@@ -3416,6 +3533,7 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
       multipleChoice: 'الاختيار من متعدد',
       textbooksQa: 'الكتب المدرسية والأسئلة والأجوبة',
       generalQuestions: 'أسئلة وأجوبة الفصول والأقسام',
+      videos: 'فيديوهات',
       askTeacher: 'اسأل معلمك',
       notifications: 'الإشعارات',
       scienceStudio: 'استوديو الذكاء العلمي',
@@ -3553,6 +3671,11 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
       openTextbooksBtn: 'فتح الكتب والأسئلة والأجوبة',
       textbooksGuidesLabel: 'أدلة الفصول والقوانين',
       textbooksQaLabel: 'بنك الأسئلة المحلولة',
+      videosTitle: 'فيديوهات',
+      videosSubtitle: 'قناة العلوم',
+      videosDesc: 'شاهد دروس علوم الصف التاسع وحلول التمارين بالفيديو مباشرة داخل التطبيق.',
+      videosOpenBtn: 'مشاهدة الفيديوهات',
+      videosChannelMeta: 'YouTube · @curiosity1179',
       heroSliderLabel: 'معرض صور العلوم',
       prevSlideBtn: 'الشريحة السابقة',
       nextSlideBtn: 'الشريحة التالية',
@@ -4503,6 +4626,39 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
       fileDeletedMsg: 'تم حذف الملف المرفق.',
       pdfLabel: 'PDF',
       imageLabel: 'صورة',
+    },
+    videos: {
+      title: 'فيديوهات',
+      subtitle: 'قناة العلوم',
+      channelDesc: 'شاهد دروس علوم الصف التاسع والشروحات وحلول التمارين بالفيديو مباشرة داخل منصة الصف التاسع.',
+      videosCountLabel: 'فيديو',
+      channelExternalBtn: 'فتح في يوتيوب',
+      allFilter: 'جميع الفيديوهات',
+      generalTopic: 'علوم عامة',
+      searchPlaceholder: 'ابحث في الفيديوهات...',
+      clearSearch: 'مسح البحث',
+      loadError: 'تعذّر تحميل دروس الفيديو. تحقق من اتصالك وحاول مجدداً.',
+      retryBtn: 'حاول مجدداً',
+      noVideosTitle: 'لا توجد فيديوهات مطابقة',
+      noVideosDesc: 'جرّب تغيير أو مسح عبارة البحث.',
+      watchInAppBtn: 'مشاهدة داخل التطبيق',
+      closePlayer: 'إغلاق الفيديو',
+      openOnYoutubeSecondary: 'المشاهدة على يوتيوب',
+      moveUpBtn: 'نقل للأعلى',
+      deleteBtn: 'حذف',
+      deleteConfirmTitle: 'حذف الفيديو للجميع؟',
+      deleteConfirmDesc: 'سيؤدي هذا إلى إزالة "{title}" من قسم الفيديوهات لجميع الطلاب والزوار.',
+      confirmDeleteBtn: 'حذف الفيديو',
+      cancelBtn: 'إلغاء',
+      savingOrderMsg: 'جاري حفظ التغييرات للجميع...',
+      savedGlobalMsg: 'تم تحديث قائمة الفيديوهات عالمياً لجميع المستخدمين.',
+      saveErrorMsg: 'تعذّر حفظ تغييرات الفيديو للجميع. تحقق من الاتصال والصلاحيات.',
+      deletedCountLabel: '{count} فيديو محذوف',
+      restoreBtn: 'استعادة الكل',
+      manageVideosTitle: 'إدارة الفيديوهات (عالمياً)',
+      manageVideosSub: 'حرّك الفيديوهات للأعلى أو احذفها عالمياً لتظهر القائمة المحدّثة لجميع الطلاب.',
+      openVideosBtn: 'إدارة الفيديوهات',
+      searchReorderHint: 'امسح البحث لتغيير الترتيب',
     },
   },
 };

@@ -712,6 +712,12 @@ interface ServerHeroSlide {
   objectPosition?: string;
 }
 
+interface ServerVideoCuration {
+  orderedIds: string[];
+  deletedIds: string[];
+  updatedAtMs: number;
+}
+
 interface ServerAppSettings {
   allowStudentRegistration: boolean;
   communityEnabled: boolean;
@@ -720,6 +726,7 @@ interface ServerAppSettings {
   defaultLanguage: 'en' | 'ku' | 'ar';
   maintenanceMessage: string;
   heroSlides?: ServerHeroSlide[];
+  videoCuration?: ServerVideoCuration;
   updatedAt?: string;
 }
 
@@ -731,6 +738,70 @@ const DEFAULT_SERVER_APP_SETTINGS: ServerAppSettings = {
   defaultLanguage: 'en',
   maintenanceMessage: '',
 };
+
+const VIDEO_CURATION_SETTINGS_KEY = 'video_curation_v1';
+const SERVER_VIDEO_ID_REGEX = /^[A-Za-z0-9_-]{1,32}$/;
+
+function sanitizeServerVideoIdList(raw: unknown, maxLen: number = 500): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const clean: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!SERVER_VIDEO_ID_REGEX.test(trimmed) || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    clean.push(trimmed);
+    if (clean.length >= maxLen) break;
+  }
+  return clean;
+}
+
+function sanitizeServerVideoCuration(raw: unknown): ServerVideoCuration {
+  if (!raw || typeof raw !== 'object') {
+    return { orderedIds: [], deletedIds: [], updatedAtMs: 0 };
+  }
+  const rec = raw as Record<string, unknown>;
+  const deletedIds = sanitizeServerVideoIdList(rec.deletedIds, 500);
+  const deletedSet = new Set(deletedIds);
+  const orderedIds = sanitizeServerVideoIdList(rec.orderedIds, 500).filter(
+    (id) => !deletedSet.has(id)
+  );
+  const updatedAtMs =
+    typeof rec.updatedAtMs === 'number' &&
+    Number.isFinite(rec.updatedAtMs) &&
+    rec.updatedAtMs >= 0
+      ? Math.min(9_999_999_999_999, Math.round(rec.updatedAtMs))
+      : 0;
+  return { orderedIds, deletedIds, updatedAtMs };
+}
+
+function getVideoCuration(): ServerVideoCuration {
+  try {
+    const row = db
+      .prepare('SELECT value FROM app_settings WHERE key = ?')
+      .get(VIDEO_CURATION_SETTINGS_KEY) as { value: string } | undefined;
+    if (!row?.value) return { orderedIds: [], deletedIds: [], updatedAtMs: 0 };
+    return sanitizeServerVideoCuration(JSON.parse(row.value));
+  } catch {
+    return { orderedIds: [], deletedIds: [], updatedAtMs: 0 };
+  }
+}
+
+function saveVideoCuration(raw: unknown): ServerVideoCuration {
+  const current = getVideoCuration();
+  const clean = sanitizeServerVideoCuration(raw);
+  const next: ServerVideoCuration = {
+    orderedIds: clean.orderedIds,
+    deletedIds: clean.deletedIds,
+    updatedAtMs: Math.max(current.updatedAtMs + 1, clean.updatedAtMs, Date.now()),
+  };
+  db.prepare(
+    `INSERT INTO app_settings (key, value) VALUES (?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value`
+  ).run(VIDEO_CURATION_SETTINGS_KEY, JSON.stringify(next));
+  return next;
+}
 
 function isValidServerHeroSlideSrc(src: unknown): src is string {
   if (typeof src !== 'string') return false;
@@ -847,10 +918,11 @@ function getAppSettings(): ServerAppSettings {
           ? parsed.maintenanceMessage.slice(0, 300)
           : '',
       ...(heroSlides ? { heroSlides } : {}),
+      videoCuration: getVideoCuration(),
       updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : undefined,
     };
   } catch {
-    return { ...DEFAULT_SERVER_APP_SETTINGS };
+    return { ...DEFAULT_SERVER_APP_SETTINGS, videoCuration: getVideoCuration() };
   }
 }
 
@@ -3722,11 +3794,26 @@ async function startServer() {
 
   app.put('/api/admin/settings', requireTeacher, (req: AuthenticatedRequest, res: Response) => {
     const patch = (req.body || {}) as Partial<ServerAppSettings>;
+    if (patch.videoCuration !== undefined) {
+      saveVideoCuration(patch.videoCuration);
+    }
     const updated = saveAppSettings(patch);
     checkpointDatabase();
     writeRecoverySnapshotSync('admin-settings-update');
     broadcastToAllUsers({ type: 'app:settings', payload: updated });
     res.json({ ok: true, settings: updated });
+  });
+
+  app.get('/api/videos/curation', (_req: Request, res: Response) => {
+    res.json({ curation: getVideoCuration() });
+  });
+
+  app.put('/api/admin/videos/curation', requireTeacher, (req: AuthenticatedRequest, res: Response) => {
+    const updated = saveVideoCuration(req.body || {});
+    checkpointDatabase();
+    writeRecoverySnapshotSync('admin-video-curation-update');
+    broadcastToAllUsers({ type: 'videos:curation', payload: updated });
+    res.json({ ok: true, curation: updated });
   });
 
   app.get('/api/admin/users', requireTeacher, (req: AuthenticatedRequest, res: Response) => {

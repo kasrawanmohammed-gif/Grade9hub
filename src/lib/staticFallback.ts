@@ -10,6 +10,13 @@ import {
   sanitizeHeroSlidesList,
 } from './heroSlidesStore';
 import {
+  broadcastVideoCurationUpdated,
+  pickNewerVideoCuration,
+  readCachedVideoCuration,
+  sanitizeVideoCuration,
+  writeCachedVideoCuration,
+} from './videoCatalog';
+import {
   AdminStudentPerformance,
   AdminUserRecord,
   Announcement,
@@ -56,6 +63,7 @@ import {
   fetchCloudAppSettings,
   fetchCloudDirectMessages,
   fetchCloudHeroBanners,
+  fetchCloudVideoCuration,
   fetchCloudRegisteredUsersAsAdmin,
   fetchFirestoreLeaderboard,
   getLastCloudSyncDiagnostics,
@@ -68,6 +76,7 @@ import {
   recordQuizAttemptToCloud,
   saveCloudAppSettings,
   saveCloudHeroBanners,
+  saveCloudVideoCuration,
   sendCloudDirectMessage,
   syncCloudPeerPresence,
   syncCurrentUserToFirestore,
@@ -2795,6 +2804,42 @@ export async function handleStaticApiFallback(
       ok: true,
       cloudSynced: hasHeroPatch ? cloudBannersOk : cloudSettingsOk,
       settings: updated,
+    };
+  }
+
+  // 14c. Global Video Curation (/api/videos/curation, /api/admin/videos/curation)
+  if (pathname === '/api/videos/curation' && method === 'GET') {
+    const local = readCachedVideoCuration();
+    const cloud = await fetchCloudVideoCuration().catch(() => null);
+    const resolved = pickNewerVideoCuration(local, cloud);
+    if (cloud || resolved.updatedAtMs > 0) {
+      writeCachedVideoCuration(resolved);
+    }
+    return { curation: resolved };
+  }
+  if (pathname === '/api/admin/videos/curation' && method === 'PUT') {
+    if (!isPrivilegedCachedUser()) {
+      throw new StaticFallbackHttpError('Administrator privileges required.', 403);
+    }
+    const current = readCachedVideoCuration();
+    const incoming = sanitizeVideoCuration(body);
+    const next = sanitizeVideoCuration({
+      orderedIds: incoming.orderedIds,
+      deletedIds: incoming.deletedIds,
+      updatedAtMs: Math.max(current.updatedAtMs + 1, incoming.updatedAtMs, Date.now()),
+    });
+    const cloudSynced = await saveCloudVideoCuration(next).catch(() => false);
+    if (!cloudSynced && typeof navigator !== 'undefined' && navigator.onLine) {
+      throw new StaticFallbackHttpError(
+        'Could not save video changes globally to cloud database.',
+        500
+      );
+    }
+    broadcastVideoCurationUpdated(next);
+    return {
+      ok: true,
+      cloudSynced,
+      curation: next,
     };
   }
 

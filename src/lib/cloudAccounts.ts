@@ -24,7 +24,7 @@ import {
   where,
 } from 'firebase/firestore';
 import type { HeroSlide } from '../config/heroSlides';
-import { AppSettings, User } from '../types';
+import { AppSettings, User, VideoCurationState } from '../types';
 import { computeStudentFairMetrics } from '../utils/studentScoring';
 import { sanitizeHeroSlidesList } from './heroSlidesStore';
 import {
@@ -3714,6 +3714,136 @@ export function subscribeCloudHeroBanners(
     );
   } catch {
     // ignore snapshot setup error
+  }
+
+  return () => {
+    disposed = true;
+    if (unsubSnap) {
+      try {
+        unsubSnap();
+      } catch {
+        // ignore unsubscribe error
+      }
+    }
+  };
+}
+
+const VIDEO_ID_SAFE_REGEX = /^[A-Za-z0-9_-]{1,32}$/;
+
+function sanitizeCloudVideoIdList(raw: unknown, maxLen: number = 500): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const clean: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!VIDEO_ID_SAFE_REGEX.test(trimmed) || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    clean.push(trimmed);
+    if (clean.length >= maxLen) break;
+  }
+  return clean;
+}
+
+function parseCloudVideoCurationDoc(
+  data: Record<string, unknown> | undefined
+): VideoCurationState | null {
+  if (!data) return null;
+  const orderedIds = sanitizeCloudVideoIdList(data.orderedIds, 500);
+  const deletedIds = sanitizeCloudVideoIdList(data.deletedIds, 500);
+  const parsedIsoMs = Date.parse(toIsoFromTimestampOrString(data.updatedAt));
+  const updatedAtMs =
+    typeof data.updatedAtMs === 'number' &&
+    Number.isFinite(data.updatedAtMs) &&
+    data.updatedAtMs >= 0
+      ? Math.min(9_999_999_999_999, Math.round(data.updatedAtMs))
+      : Number.isFinite(parsedIsoMs) && parsedIsoMs > 0
+        ? parsedIsoMs
+        : 0;
+  return {
+    orderedIds,
+    deletedIds,
+    updatedAtMs,
+  };
+}
+
+export async function fetchCloudVideoCuration(): Promise<VideoCurationState | null> {
+  try {
+    const snap = await getDoc(doc(db, 'video_curation', 'global'));
+    if (!snap.exists()) return null;
+    clearCloudError('video_curation_read');
+    return parseCloudVideoCurationDoc(snap.data() as Record<string, unknown>);
+  } catch (err) {
+    recordCloudError('video_curation_read', err);
+    return null;
+  }
+}
+
+export async function saveCloudVideoCuration(
+  curation: VideoCurationState
+): Promise<boolean> {
+  if (!(await isCurrentUserCloudAdminOrTeacher())) {
+    return false;
+  }
+  const deletedIds = sanitizeCloudVideoIdList(curation.deletedIds, 500);
+  const deletedSet = new Set(deletedIds);
+  const orderedIds = sanitizeCloudVideoIdList(curation.orderedIds, 500).filter(
+    (id) => !deletedSet.has(id)
+  );
+  const updatedAtMs =
+    typeof curation.updatedAtMs === 'number' &&
+    Number.isFinite(curation.updatedAtMs) &&
+    curation.updatedAtMs >= 0
+      ? Math.min(9_999_999_999_999, Math.round(curation.updatedAtMs))
+      : Date.now();
+
+  try {
+    await setDoc(doc(db, 'video_curation', 'global'), {
+      curationId: 'global',
+      scope: 'public',
+      orderedIds,
+      deletedIds,
+      updatedAtMs,
+      updatedAt: serverTimestamp(),
+    });
+    clearCloudError('video_curation_write');
+    return true;
+  } catch (err) {
+    recordCloudError('video_curation_write', err);
+    if (isPermissionDeniedError(err)) {
+      try {
+        handleFirestoreError(err, OperationType.WRITE, 'video_curation/global');
+      } catch {
+        // Logged structured FirestoreErrorInfo for diagnostics; return false cleanly
+      }
+    }
+    return false;
+  }
+}
+
+export function subscribeCloudVideoCuration(
+  onChanged: (curation: VideoCurationState) => void
+): () => void {
+  let disposed = false;
+  let unsubSnap: (() => void) | null = null;
+
+  try {
+    unsubSnap = onSnapshot(
+      doc(db, 'video_curation', 'global'),
+      (snap) => {
+        if (disposed || !snap.exists()) return;
+        const parsed = parseCloudVideoCurationDoc(snap.data() as Record<string, unknown>);
+        if (parsed) {
+          clearCloudError('video_curation_live');
+          onChanged(parsed);
+        }
+      },
+      (err) => {
+        recordCloudError('video_curation_live', err);
+      }
+    );
+  } catch (err) {
+    recordCloudError('video_curation_live', err);
   }
 
   return () => {
