@@ -29,6 +29,7 @@ import {
   computeStudentFairMetrics,
 } from '../utils/studentScoring';
 import type { LiveCommunityEvent } from './CommunityView';
+import { StudentProfileModal, type StudentProfileModalData } from './StudentProfileModal';
 import { UserAvatar } from './UserAvatar';
 import { formatUtcDate } from '../utils/dateFormat';
 
@@ -84,6 +85,7 @@ export const CompetitionView: React.FC<CompetitionViewProps> = ({
   const [manualError, setManualError] = useState<string | null>(null);
   const [sortMode, setSortMode] = useState<LeaderboardSortMode>('fair');
   const [search, setSearch] = useState('');
+  const [selectedStudent, setSelectedStudent] = useState<StudentProfileModalData | null>(null);
 
   const isOnline = status.isOnline;
   const syncing = isSyncing || manualBusy;
@@ -127,6 +129,38 @@ export const CompetitionView: React.FC<CompetitionViewProps> = ({
   const isEntryOnline = useCallback(
     (entry: LeaderboardEntry) => Boolean(entry.online || entry.isCurrentUser),
     []
+  );
+
+  const openStudentProfile = useCallback(
+    (entry: LeaderboardEntry) => {
+      const isMe = entry.userId === user.id || Boolean(entry.isCurrentUser);
+      setSelectedStudent({
+        userId: entry.userId,
+        name: entry.name,
+        grade: entry.grade,
+        bio: isMe ? user.bio : undefined,
+        avatar_url: entry.avatar_url,
+        role: 'student',
+        isAdmin: false,
+        online: isEntryOnline(entry),
+        lastActiveAt: entry.lastActiveAt,
+        rank: entry.rank || null,
+        badge: entry.badge ?? null,
+        fairScore: entry.fairScore ?? 0,
+        totalPoints: entry.totalPoints ?? 0,
+        quizPoints: entry.quizPoints ?? 0,
+        activityPoints: entry.activityPoints ?? 0,
+        accuracyPercent: entry.accuracyPercent ?? 0,
+        avgScorePercent: entry.avgScorePercent,
+        bestScorePercent: entry.bestScorePercent,
+        quizzesCompleted: entry.quizzesCompleted ?? 0,
+        correctAnswers: entry.correctAnswers ?? 0,
+        questionsAnswered: entry.questionsAnswered ?? 0,
+        activityScore: entry.activityScore ?? 0,
+        isCurrentUser: isMe,
+      });
+    },
+    [isEntryOnline, user.bio, user.id]
   );
 
   const rules = data?.rules || DEFAULT_RULES;
@@ -570,7 +604,11 @@ export const CompetitionView: React.FC<CompetitionViewProps> = ({
       {(topFairLeader || mostActiveClassmate) && (
         <section className="grid grid-cols-1 md:grid-cols-2 gap-4">
           {topFairLeader && (
-            <div className="rounded-2xl bg-white border border-[#E6DFD5] p-5 flex items-center justify-between gap-4">
+            <button
+              type="button"
+              onClick={() => openStudentProfile(topFairLeader)}
+              className="w-full text-start rounded-2xl bg-white border border-[#E6DFD5] hover:border-[#D9A62E] p-5 flex items-center justify-between gap-4 transition-colors cursor-pointer"
+            >
               <div className="flex items-center gap-3.5 min-w-0">
                 <div className="relative shrink-0">
                   <UserAvatar
@@ -605,11 +643,15 @@ export const CompetitionView: React.FC<CompetitionViewProps> = ({
                   {topFairLeader.totalPoints} {t.competition.ptsUnit}
                 </p>
               </div>
-            </div>
+            </button>
           )}
 
           {mostActiveClassmate && (
-            <div className="rounded-2xl bg-white border border-[#E6DFD5] p-5 flex items-center justify-between gap-4">
+            <button
+              type="button"
+              onClick={() => openStudentProfile(mostActiveClassmate)}
+              className="w-full text-start rounded-2xl bg-white border border-[#E6DFD5] hover:border-[#6B1118] p-5 flex items-center justify-between gap-4 transition-colors cursor-pointer"
+            >
               <div className="flex items-center gap-3.5 min-w-0">
                 <div className="relative shrink-0">
                   <UserAvatar
@@ -644,7 +686,7 @@ export const CompetitionView: React.FC<CompetitionViewProps> = ({
                 </p>
                 <p className="text-xs text-[#57534E]">{t.competition.activityCol}</p>
               </div>
-            </div>
+            </button>
           )}
         </section>
       )}
@@ -696,9 +738,11 @@ export const CompetitionView: React.FC<CompetitionViewProps> = ({
                 : 'bg-[#FAF8F5] text-[#1C1917] border-[#E6DFD5]';
 
               return (
-                <div
+                <button
                   key={`${entry.userId}-${entry.rank}`}
-                  className={`rounded-2xl border p-5 flex flex-col items-center text-center transition-colors ${orderClass} ${surfaceClass}`}
+                  type="button"
+                  onClick={() => openStudentProfile(entry)}
+                  className={`w-full rounded-2xl border p-5 flex flex-col items-center text-center transition-all hover:shadow-md cursor-pointer ${orderClass} ${surfaceClass}`}
                 >
                   <div className="text-3xl leading-none mb-2" aria-hidden="true">
                     {medal}
@@ -763,7 +807,7 @@ export const CompetitionView: React.FC<CompetitionViewProps> = ({
                     {entry.correctAnswers}/{entry.questionsAnswered} ({entry.accuracyPercent}%) ·{' '}
                     {entry.totalPoints} {t.competition.ptsUnit}
                   </p>
-                </div>
+                </button>
               );
             })}
           </div>
@@ -856,7 +900,17 @@ export const CompetitionView: React.FC<CompetitionViewProps> = ({
                   return (
                     <tr
                       key={`${entry.userId}-${entry.rank}-${idx}`}
-                      className={isMe ? 'bg-[#F9EFF0]' : 'hover:bg-[#FAF8F5] transition-colors'}
+                      tabIndex={0}
+                      onClick={() => openStudentProfile(entry)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          openStudentProfile(entry);
+                        }
+                      }}
+                      className={`cursor-pointer transition-colors ${
+                        isMe ? 'bg-[#F9EFF0] hover:bg-[#F3E2E4]' : 'hover:bg-[#FAF8F5]'
+                      }`}
                     >
                       <td className="py-3.5 px-3 text-sm font-bold tabular-nums text-[#1C1917]">
                         {medal ? (
@@ -1042,6 +1096,13 @@ export const CompetitionView: React.FC<CompetitionViewProps> = ({
           )}
         </div>
       </section>
+
+      {selectedStudent && (
+        <StudentProfileModal
+          student={selectedStudent}
+          onClose={() => setSelectedStudent(null)}
+        />
+      )}
     </div>
   );
 };

@@ -9,6 +9,7 @@ import type {
   User,
 } from '../types';
 import {
+  applyPeerProfileDeltaToLocalCache,
   ensureAdminUsersDeltaProducer,
   ensureBackgroundDeltaProducers,
   flushPendingMutationsWithBackoff,
@@ -21,7 +22,6 @@ import {
   subscribeLocalStats,
   syncAdminStatsHybrid,
   syncUserStatsHybrid,
-  writeLocalCompetitionSnapshot,
 } from '../lib/dataSync';
 import { getQueuedPointsSummary, type QueuedPointsSummary } from '../lib/competitionQueue';
 import { compareLeaderboardEntries } from '../lib/competitionScoring';
@@ -151,22 +151,24 @@ export function useStats(
       liveEvent.payload &&
       typeof liveEvent.payload === 'object'
     ) {
-      const p = liveEvent.payload as { userId?: number; online?: boolean };
+      const p = liveEvent.payload as {
+        userId?: number;
+        online?: boolean;
+        name?: string;
+        grade?: string;
+        avatar_url?: string;
+        bio?: string;
+        lastActiveAt?: string;
+      };
       if (!p.userId) return;
-      const targetUserId = p.userId;
-      const isOnline = Boolean(p.online);
-      void getLocalCompetitionSnapshot(user.id).then((localRec) => {
-        if (!localRec?.snapshot) return;
-        const nextSnap: CompetitionLeaderboardResponse = {
-          ...localRec.snapshot,
-          leaderboard: localRec.snapshot.leaderboard.map((entry) =>
-            entry.userId === targetUserId ? { ...entry, online: isOnline } : entry
-          ),
-          topThree: localRec.snapshot.topThree.map((entry) =>
-            entry.userId === targetUserId ? { ...entry, online: isOnline } : entry
-          ),
-        };
-        void writeLocalCompetitionSnapshot(user.id, nextSnap);
+      void applyPeerProfileDeltaToLocalCache(user.id, {
+        userId: p.userId,
+        online: p.online,
+        name: p.name,
+        grade: p.grade,
+        avatar_url: p.avatar_url,
+        bio: p.bio,
+        lastActiveAt: p.lastActiveAt,
       });
     }
   }, [liveEvent, user?.id]);

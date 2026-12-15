@@ -49,6 +49,8 @@ import {
   COMPETITION_UPDATED_EVENT,
 } from './lib/competitionQueue';
 import {
+  applyPeerProfileDeltaToLocalCache,
+  applyUserProfileUpdateToLocalCache,
   flushPendingMutationsWithBackoff,
   startGlobalConsistencyChecker,
   subscribeAccountValidityLocal,
@@ -1129,6 +1131,28 @@ export default function App() {
                   : prev
               );
             }
+            if (msg.type === 'community:presence' && msg.payload) {
+              const p = msg.payload as {
+                userId?: number;
+                online?: boolean;
+                name?: string;
+                grade?: string;
+                avatar_url?: string;
+                bio?: string;
+                lastActiveAt?: string;
+              };
+              if (p.userId) {
+                void applyPeerProfileDeltaToLocalCache(user?.id || 0, {
+                  userId: p.userId,
+                  online: p.online,
+                  name: p.name,
+                  grade: p.grade,
+                  avatar_url: p.avatar_url,
+                  bio: p.bio,
+                  lastActiveAt: p.lastActiveAt,
+                });
+              }
+            }
             wsEventSeqRef.current += 1;
             setLiveCommunityEvent({
               seq: wsEventSeqRef.current,
@@ -1137,6 +1161,12 @@ export default function App() {
             });
           } else if (msg.type === 'leaderboard:update') {
             setLeaderboardVersion((v) => v + 1);
+            wsEventSeqRef.current += 1;
+            setLiveCommunityEvent({
+              seq: wsEventSeqRef.current,
+              type: msg.type,
+              payload: msg.payload,
+            });
           } else if (msg.type === 'app:settings' && msg.payload) {
             const nextSettings = msg.payload as AppSettings;
             const nextSlides = sanitizeHeroSlidesList(nextSettings.heroSlides);
@@ -2444,7 +2474,29 @@ export default function App() {
                   onUserUpdated={(updated) => {
                     setStoredCachedUser(updated);
                     setUser(updated);
-                    void syncCurrentUserToFirestore(updated).catch(() => {});
+                    void applyUserProfileUpdateToLocalCache(updated);
+                    wsEventSeqRef.current += 1;
+                    setLiveCommunityEvent({
+                      seq: wsEventSeqRef.current,
+                      type: 'community:presence',
+                      payload: {
+                        userId: updated.id,
+                        online: true,
+                        name: updated.name,
+                        grade: updated.grade,
+                        avatar_url: updated.avatar_url,
+                        bio: updated.bio,
+                      },
+                    });
+                    void syncCurrentUserToFirestore(updated)
+                      .catch(() => {})
+                      .finally(() => {
+                        void syncUserStatsHybrid(updated, {
+                          flushPending: false,
+                          reason: 'profile-updated',
+                        });
+                        setLeaderboardVersion((v) => v + 1);
+                      });
                     if (updated.role === 'teacher' || updated.isAdmin) {
                       void syncAdminVaultsNow(updated.email);
                     }

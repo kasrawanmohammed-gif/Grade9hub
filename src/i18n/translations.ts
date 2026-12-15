@@ -948,6 +948,12 @@ export interface Translations {
     topLeaderTitle: string;
     mostActiveClassmateTitle: string;
     syncErrorNotice: string;
+    studentProfileTitle: string;
+    viewProfileBtn: string;
+    statsSummaryTitle: string;
+    bioLabel: string;
+    avgScoreLabel: string;
+    bestScoreLabel: string;
   };
   textbooks: {
     title: string;
@@ -2120,6 +2126,12 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
       topLeaderTitle: 'Top Fair Leader',
       mostActiveClassmateTitle: 'Most Active Classmate',
       syncErrorNotice: 'Leaderboard sync diagnostic:',
+      studentProfileTitle: 'Student Profile',
+      viewProfileBtn: 'View Profile',
+      statsSummaryTitle: 'Academic Performance',
+      bioLabel: 'Bio',
+      avgScoreLabel: 'Average Score',
+      bestScoreLabel: 'Best Score',
     },
     textbooks: {
       title: 'Textbooks & Study Q&A',
@@ -3290,6 +3302,12 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
       topLeaderTitle: 'پێشەنگی دادپەروەر',
       mostActiveClassmateTitle: 'چالاکترین هاوپۆل',
       syncErrorNotice: 'پشکنینی هاوکاتکردنی ڕیزبەندی:',
+      studentProfileTitle: 'پرۆفایلی قوتابی',
+      viewProfileBtn: 'بینینی پرۆفایل',
+      statsSummaryTitle: 'ئەدای فێرکاری',
+      bioLabel: 'کورتەناساندن',
+      avgScoreLabel: 'تێکڕای نمرە',
+      bestScoreLabel: 'باشترین نمرە',
     },
     textbooks: {
       title: 'پەرتووک و پرسیار و وەڵامی خوێندن',
@@ -4460,6 +4478,12 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
       topLeaderTitle: 'المتصدر العادل',
       mostActiveClassmateTitle: 'الزميل الأكثر نشاطاً',
       syncErrorNotice: 'تشخيص مزامنة لوحة المتصدرين:',
+      studentProfileTitle: 'ملف الطالب',
+      viewProfileBtn: 'عرض الملف',
+      statsSummaryTitle: 'الأداء الأكاديمي',
+      bioLabel: 'نبذة شخصية',
+      avgScoreLabel: 'متوسط النتيجة',
+      bestScoreLabel: 'أعلى نتيجة',
     },
     textbooks: {
       title: 'الكتب المدرسية والأسئلة والأجوبة',

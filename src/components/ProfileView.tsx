@@ -33,6 +33,8 @@ import { formatMsg } from '../i18n/translations';
 import { AdminUserRecord, QuizAttempt, User } from '../types';
 import { UserAvatar } from './UserAvatar';
 import { AvatarCropModal } from './AvatarCropModal';
+import { PreviewPortal } from './PreviewModalShell';
+import { useModalScrollLock } from '../lib/modalScrollLock';
 import { type PushUnsupportedReason } from '../hooks/usePushNotifications';
 import { formatUtcDate } from '../utils/dateFormat';
 
@@ -71,7 +73,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   onDisablePush,
   onSendTestPush,
 }) => {
-  const { language, t } = useLanguage();
+  const { language, t, dir } = useLanguage();
   const isPrivileged = user.role === 'teacher' || Boolean(user.isAdmin);
   const isMainAdmin = user.email.trim().toLowerCase() === MAIN_ADMIN_EMAIL;
   const [name, setName] = useState(user.name);
@@ -114,6 +116,19 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const [inspectRole, setInspectRole] = useState<'student' | 'teacher'>('student');
   const [inspectSaving, setInspectSaving] = useState(false);
   const [inspectError, setInspectError] = useState<string | null>(null);
+
+  useModalScrollLock(Boolean(inspectUser));
+
+  useEffect(() => {
+    if (!inspectUser) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !inspectSaving) {
+        setInspectUser(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [inspectSaving, inspectUser]);
 
   const loadAdminUsers = async () => {
     if (!isPrivileged) return;
@@ -1196,55 +1211,62 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
 
       {/* Inspect & Edit Registered Account Modal */}
       {inspectUser && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="inspect-account-title"
-          onClick={() => {
-            if (!inspectSaving) setInspectUser(null);
-          }}
-          className="fixed inset-0 z-50 bg-black/60 backdrop-blur-[2px] flex items-center justify-center p-4"
-        >
-          <form
-            onSubmit={handleSaveInspectUser}
-            onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-2xl bg-white dark:bg-[#1E1A1A] border border-[#E6DFD5] dark:border-[#342D2D] p-6 space-y-4 shadow-2xl"
+        <PreviewPortal>
+          <div
+            dir={dir}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="inspect-account-title"
+            onClick={() => {
+              if (!inspectSaving) setInspectUser(null);
+            }}
+            className="fixed inset-0 z-[9998] bg-black/60 backdrop-blur-sm flex items-center justify-center p-3 sm:p-6 overflow-hidden overscroll-contain"
           >
-            <div className="flex items-start justify-between gap-3 border-b border-[#E6DFD5] dark:border-[#342D2D] pb-3.5">
-              <div className="flex items-center gap-3 min-w-0">
-                <div className="relative shrink-0">
-                  <UserAvatar
-                    name={inspectUser.name}
-                    avatarUrl={inspectUser.avatar_url}
-                    sizeClass="w-12 h-12"
-                    textClass="text-base"
-                  />
-                  <span
-                    className={`absolute bottom-0 end-0 w-3 h-3 rounded-full ring-2 ring-white ${
-                      inspectUser.online ? 'bg-[#059669]' : 'bg-[#A8A29E]'
-                    }`}
-                  />
+            <form
+              onSubmit={handleSaveInspectUser}
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-lg max-h-[90dvh] flex flex-col overflow-hidden rounded-2xl bg-white dark:bg-[#1E1A1A] border border-[#E6DFD5] dark:border-[#342D2D] shadow-2xl"
+            >
+              <header className="sticky top-0 z-10 flex items-center justify-between gap-3 border-b border-[#E6DFD5] dark:border-[#342D2D] bg-white/95 dark:bg-[#1E1A1A]/95 backdrop-blur px-5 py-3.5 shrink-0">
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="relative shrink-0">
+                    <UserAvatar
+                      name={inspectUser.name}
+                      avatarUrl={inspectUser.avatar_url}
+                      sizeClass="w-11 h-11"
+                      textClass="text-base"
+                    />
+                    <span
+                      className={`absolute bottom-0 end-0 w-3 h-3 rounded-full ring-2 ring-white dark:ring-[#1E1A1A] ${
+                        inspectUser.online ? 'bg-[#059669]' : 'bg-[#A8A29E]'
+                      }`}
+                    />
+                  </div>
+                  <div className="min-w-0">
+                    <h3
+                      id="inspect-account-title"
+                      className="text-base font-bold text-[#1C1917] dark:text-[#F5EFE9] truncate"
+                    >
+                      {t.profile.inspectModalTitle}
+                    </h3>
+                    <p className="text-xs text-[#57534E] dark:text-[#B8AEA5] truncate">
+                      {inspectUser.email}
+                    </p>
+                  </div>
                 </div>
-                <div className="min-w-0">
-                  <h3
-                    id="inspect-account-title"
-                    className="text-base font-bold text-[#1C1917] dark:text-[#F5EFE9] truncate"
-                  >
-                    {t.profile.inspectModalTitle}
-                  </h3>
-                  <p className="text-xs text-[#57534E] truncate">{inspectUser.email}</p>
-                </div>
-              </div>
-              <button
-                type="button"
-                disabled={inspectSaving}
-                onClick={() => setInspectUser(null)}
-                aria-label={t.profile.cancel}
-                className="p-1 text-[#57534E] hover:text-[#1C1917] cursor-pointer"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
+                <button
+                  type="button"
+                  disabled={inspectSaving}
+                  onClick={() => setInspectUser(null)}
+                  aria-label={t.profile.cancel}
+                  title={t.profile.cancel}
+                  className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] rounded-xl border border-[#E6DFD5] dark:border-[#342D2D] bg-[#FAF8F5] dark:bg-[#272222] text-[#1C1917] dark:text-[#F5EFE9] hover:border-[#6B1118] cursor-pointer disabled:opacity-50 shrink-0"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </header>
+
+              <div className="flex-1 min-h-0 overflow-y-auto p-5 sm:p-6 space-y-4">
 
             {/* Metadata & Activity KPIs */}
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
@@ -1408,8 +1430,10 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 </button>
               </div>
             </div>
-          </form>
-        </div>
+              </div>
+            </form>
+          </div>
+        </PreviewPortal>
       )}
     </div>
   );

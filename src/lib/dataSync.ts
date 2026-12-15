@@ -62,6 +62,7 @@ import {
   computeFairScoreMetrics,
 } from './competitionScoring';
 import { auth } from './firebase';
+import { sanitizePortableAvatarUrl } from '../utils/avatarCompact';
 
 const DATASYNC_DB_NAME = 'grade9hub_datasync_v2';
 const DATASYNC_DB_VERSION = 1;
@@ -612,6 +613,7 @@ export function mergeCompetitionSnapshots(
       grade: string;
       avatarUrl: string;
       online: boolean;
+      lastActiveAtIso?: string;
     }>;
     cloudAdminUsers?: Array<{
       uid?: string;
@@ -643,11 +645,22 @@ export function mergeCompetitionSnapshots(
   const base = remoteSnap || localSnap || emptyLeaderboardSnapshot();
   const byKey = new Map<
     string,
-    LeaderboardEntry & { uid?: string; hasQuestionsAnswered?: boolean; canonical: CanonicalStatsV2 }
+    LeaderboardEntry & {
+      uid?: string;
+      hasQuestionsAnswered?: boolean;
+      canonical: CanonicalStatsV2;
+      _profileRank: number;
+      _profileFreshMs: number;
+    }
   >();
   const uidToKey = new Map<string, string>();
   const idToKey = new Map<number, string>();
   const nameToKey = new Map<string, string>();
+
+  const isGenericDisplayName = (name?: string): boolean => {
+    const n = (name || '').trim().toLowerCase();
+    return !n || n === 'grade 9 student' || n === 'student' || /^student\s+[a-z0-9_-]{4,8}$/.test(n);
+  };
 
   const hasDistinctRealUid = (candidateKey: string, incomingUid?: string): boolean => {
     if (!isRealFirebaseUid(incomingUid)) return false;
@@ -661,8 +674,10 @@ export function mergeCompetitionSnapshots(
       uid?: string;
       hasQuestionsAnswered?: boolean;
     },
-    preferIncomingOnline = false
+    opts: { preferIncomingOnline?: boolean; sourceRank?: number } = {}
   ) => {
+    const preferIncomingOnline = Boolean(opts.preferIncomingOnline);
+    const sourceRank = opts.sourceRank ?? 0;
     const cleanName = (item.name || 'Grade 9 Student').trim() || 'Grade 9 Student';
     const normName = cleanName.toLowerCase();
     const numericId =
@@ -743,17 +758,58 @@ export function mergeCompetitionSnapshots(
       ),
     };
 
+    const incomingFreshMs = Math.max(
+      Number(item.updated_at_ms || 0),
+      parseTimestampMs(item.lastActiveAt)
+    );
+    const incomingAvatar =
+      item.avatar_url !== undefined ? sanitizePortableAvatarUrl(item.avatar_url) : undefined;
+    const prevAvatar = prev?.avatar_url ? sanitizePortableAvatarUrl(prev.avatar_url) : '';
+
+    // Higher-authority remote/cloud sources beat stale local IndexedDB cache; among remote sources, prefer fresher timestamp or higher authority.
+    const incomingWinsProfile =
+      !prev ||
+      sourceRank > prev._profileRank ||
+      (sourceRank === prev._profileRank && incomingFreshMs >= prev._profileFreshMs);
+
+    const resolvedName =
+      isMe && viewer?.name?.trim()
+        ? viewer.name.trim()
+        : !isGenericDisplayName(cleanName) && (incomingWinsProfile || isGenericDisplayName(prev?.name))
+        ? cleanName
+        : prev?.name || cleanName;
+
+    const resolvedGrade =
+      isMe && viewer?.grade !== undefined
+        ? viewer.grade || prev?.grade || ''
+        : incomingWinsProfile
+        ? item.grade !== undefined
+          ? item.grade
+          : prev?.grade || ''
+        : prev?.grade || item.grade || '';
+
+    const resolvedAvatar =
+      isMe && viewer
+        ? sanitizePortableAvatarUrl(viewer.avatar_url)
+        : incomingWinsProfile
+        ? incomingAvatar !== undefined
+          ? incomingAvatar
+          : prevAvatar
+        : prevAvatar || incomingAvatar || '';
+
     const next: LeaderboardEntry & {
       uid?: string;
       hasQuestionsAnswered?: boolean;
       canonical: CanonicalStatsV2;
+      _profileRank: number;
+      _profileFreshMs: number;
     } = {
       uid: resolvedUid,
       rank: 0,
       userId: prev?.userId || numericId,
-      name: cleanName.length >= (prev?.name.length || 0) ? cleanName : prev!.name,
-      grade: item.grade || prev?.grade || '',
-      avatar_url: item.avatar_url || prev?.avatar_url || '',
+      name: resolvedName,
+      grade: resolvedGrade,
+      avatar_url: resolvedAvatar,
       online,
       totalPoints: finalCanonical.total_points_v2,
       quizPoints: finalCanonical.quiz_points_v2,
@@ -783,6 +839,10 @@ export function mergeCompetitionSnapshots(
       isCurrentUser: isMe,
       hasQuestionsAnswered,
       canonical: finalCanonical,
+      _profileRank: prev ? Math.max(prev._profileRank, sourceRank) : sourceRank,
+      _profileFreshMs: incomingWinsProfile
+        ? Math.max(prev?._profileFreshMs || 0, incomingFreshMs)
+        : prev?._profileFreshMs || incomingFreshMs,
     };
 
     byKey.set(key, next);
@@ -795,10 +855,13 @@ export function mergeCompetitionSnapshots(
   };
 
   for (const row of localSnap?.leaderboard || []) {
-    upsert({ ...row, hasQuestionsAnswered: (row.questionsAnswered ?? 0) > 0 });
+    upsert({ ...row, hasQuestionsAnswered: (row.questionsAnswered ?? 0) > 0 }, { sourceRank: 0 });
   }
   for (const row of remoteSnap?.leaderboard || []) {
-    upsert({ ...row, hasQuestionsAnswered: (row.questionsAnswered ?? 0) > 0 }, true);
+    upsert(
+      { ...row, hasQuestionsAnswered: (row.questionsAnswered ?? 0) > 0 },
+      { preferIncomingOnline: true, sourceRank: 1 }
+    );
   }
 
   const viewerFbUid = extraCloud?.viewerFbUid || '';
@@ -814,54 +877,60 @@ export function mergeCompetitionSnapshots(
           !isRealFirebaseUid(cr.uid) &&
           cr.name.trim().toLowerCase() === viewer.name.trim().toLowerCase())
     );
-    upsert({
-      uid: cr.uid,
-      name: cr.name,
-      grade: cr.grade,
-      avatar_url: cr.avatarUrl,
-      online: isMe,
-      totalPoints: cr.totalPoints,
-      quizPoints: cr.quizPoints,
-      activityPoints: cr.activityPoints,
-      quizzesCompleted: cr.quizzesCompleted,
-      correctAnswers: cr.correctAnswers,
-      questionsAnswered: cr.questionsAnswered,
-      avgScorePercent: cr.avgScorePercent,
-      bestScorePercent: cr.bestScorePercent,
-      fairScore: cr.fairScore,
-      activityScore: cr.activityScore,
-      state_version_v2: cr.state_version_v2,
-      updated_at_ms: cr.updated_at_ms,
-      lastActiveAt: cr.lastActiveAt,
-      hasQuestionsAnswered: cr.questionsAnswered > 0,
-      isCurrentUser: isMe,
-    });
+    upsert(
+      {
+        uid: cr.uid,
+        name: cr.name,
+        grade: cr.grade,
+        avatar_url: cr.avatarUrl,
+        online: isMe,
+        totalPoints: cr.totalPoints,
+        quizPoints: cr.quizPoints,
+        activityPoints: cr.activityPoints,
+        quizzesCompleted: cr.quizzesCompleted,
+        correctAnswers: cr.correctAnswers,
+        questionsAnswered: cr.questionsAnswered,
+        avgScorePercent: cr.avgScorePercent,
+        bestScorePercent: cr.bestScorePercent,
+        fairScore: cr.fairScore,
+        activityScore: cr.activityScore,
+        state_version_v2: cr.state_version_v2,
+        updated_at_ms: cr.updated_at_ms,
+        lastActiveAt: cr.lastActiveAt,
+        hasQuestionsAnswered: cr.questionsAnswered > 0,
+        isCurrentUser: isMe,
+      },
+      { sourceRank: 3 }
+    );
   }
 
   for (const cu of extraCloud?.cloudAdminUsers || []) {
     if (cu.role !== 'student' || cu.isAdmin) continue;
     if (cu.email.trim().toLowerCase() === MAIN_ADMIN_EMAIL) continue;
-    upsert({
-      uid: cu.uid || cu.accountKey || cu.email,
-      name: cu.name,
-      grade: cu.grade,
-      avatar_url: cu.avatarUrl,
-      totalPoints: cu.totalPoints,
-      quizPoints: cu.quizPoints,
-      activityPoints: cu.activityPoints,
-      quizzesCompleted: cu.quizzesCompleted,
-      correctAnswers: cu.correctAnswers,
-      questionsAnswered: cu.questionsAnswered ?? cu.correctAnswers,
-      avgScorePercent: cu.avgScorePercent,
-      bestScorePercent: cu.bestScorePercent,
-      fairScore: cu.fairScore,
-      activityScore: cu.activityScore,
-      state_version_v2: cu.state_version_v2,
-      updated_at_ms: cu.updated_at_ms,
-      lastActiveAt: cu.lastActiveAt,
-      hasQuestionsAnswered: cu.questionsAnswered > 0,
-      isCurrentUser: Boolean(viewerFbUid && cu.uid && cu.uid === viewerFbUid),
-    });
+    upsert(
+      {
+        uid: cu.uid || cu.accountKey || cu.email,
+        name: cu.name,
+        grade: cu.grade,
+        avatar_url: cu.avatarUrl,
+        totalPoints: cu.totalPoints,
+        quizPoints: cu.quizPoints,
+        activityPoints: cu.activityPoints,
+        quizzesCompleted: cu.quizzesCompleted,
+        correctAnswers: cu.correctAnswers,
+        questionsAnswered: cu.questionsAnswered ?? cu.correctAnswers,
+        avgScorePercent: cu.avgScorePercent,
+        bestScorePercent: cu.bestScorePercent,
+        fairScore: cu.fairScore,
+        activityScore: cu.activityScore,
+        state_version_v2: cu.state_version_v2,
+        updated_at_ms: cu.updated_at_ms,
+        lastActiveAt: cu.lastActiveAt,
+        hasQuestionsAnswered: cu.questionsAnswered > 0,
+        isCurrentUser: Boolean(viewerFbUid && cu.uid && cu.uid === viewerFbUid),
+      },
+      { sourceRank: 4 }
+    );
   }
 
   for (const cp of extraCloud?.cloudPeers || []) {
@@ -875,14 +944,22 @@ export function mergeCompetitionSnapshots(
         grade: cp.grade,
         avatar_url: cp.avatarUrl,
         online: cp.online || isMe,
+        lastActiveAt: cp.lastActiveAtIso,
         isCurrentUser: isMe,
       },
-      true
+      { preferIncomingOnline: true, sourceRank: 2 }
     );
   }
 
   const merged: LeaderboardEntry[] = Array.from(byKey.values()).map((entry) => {
-    const { canonical: _c, hasQuestionsAnswered: _h, uid: _u, ...clean } = entry;
+    const {
+      canonical: _c,
+      hasQuestionsAnswered: _h,
+      uid: _u,
+      _profileRank: _pr,
+      _profileFreshMs: _pf,
+      ...clean
+    } = entry;
     return clean;
   });
 
@@ -2207,6 +2284,7 @@ export function mergeAdminStudents(
   }>
 ): AdminStudentPerformance[] {
   const byKey = new Map<string, AdminStudentPerformance>();
+  const metaByKey = new Map<string, { rank: number; freshMs: number }>();
   const emailToKey = new Map<string, string>();
   const nameToKey = new Map<string, string>();
   const uidToKey = new Map<string, string>();
@@ -2225,7 +2303,8 @@ export function mergeAdminStudents(
   };
 
   const upsert = (
-    item: Partial<AdminStudentPerformance> & { name: string; uid?: string; email?: string }
+    item: Partial<AdminStudentPerformance> & { name: string; uid?: string; email?: string },
+    sourceRank = 0
   ) => {
     const cleanEmail = (item.email || '').trim().toLowerCase();
     const cleanName = (item.name || 'Grade 9 Student').trim() || 'Grade 9 Student';
@@ -2255,6 +2334,7 @@ export function mergeAdminStudents(
     }
 
     const prev = byKey.get(key);
+    const prevMeta = metaByKey.get(key);
     const mergedCanon = prev
       ? resolveMonotonicStats(extractCanonicalStats(prev), extractCanonicalStats(item))
       : extractCanonicalStats(item);
@@ -2272,17 +2352,39 @@ export function mergeAdminStudents(
 
     const isGeneric = (n?: string) =>
       !n || n.toLowerCase() === 'grade 9 student' || n.toLowerCase().startsWith('student ');
+    const incomingFreshMs = Math.max(
+      Number(item.updated_at_ms || 0),
+      parseTimestampMs(item.lastActiveAt)
+    );
+    const incomingWinsProfile =
+      !prev ||
+      !prevMeta ||
+      sourceRank > prevMeta.rank ||
+      (sourceRank === prevMeta.rank && incomingFreshMs >= prevMeta.freshMs);
+
     const resolvedName =
-      !isGeneric(cleanName) && (isGeneric(prev?.name) || cleanName.length >= (prev?.name.length || 0))
+      !isGeneric(cleanName) && (incomingWinsProfile || isGeneric(prev?.name))
         ? cleanName
         : prev?.name || cleanName;
+    const incomingAvatar =
+      item.avatar_url !== undefined ? sanitizePortableAvatarUrl(item.avatar_url) : undefined;
+    const prevAvatar = prev?.avatar_url ? sanitizePortableAvatarUrl(prev.avatar_url) : '';
+    const resolvedAvatar = incomingWinsProfile
+      ? incomingAvatar !== undefined
+        ? incomingAvatar
+        : prevAvatar
+      : prevAvatar || incomingAvatar || '';
 
     const next: AdminStudentPerformance = {
       id: prev?.id || item.id || stableNumericId(cleanEmail || uid || normName),
       name: resolvedName,
       email: cleanEmail || prev?.email || '',
-      grade: item.grade || prev?.grade || 'Grade 9',
-      avatar_url: item.avatar_url || prev?.avatar_url || '',
+      grade: incomingWinsProfile
+        ? item.grade !== undefined
+          ? item.grade || 'Grade 9'
+          : prev?.grade || 'Grade 9'
+        : prev?.grade || item.grade || 'Grade 9',
+      avatar_url: resolvedAvatar,
       online: Boolean(prev?.online || item.online),
       currentSection: item.currentSection || prev?.currentSection || '',
       lastActiveAt: lastActive,
@@ -2315,6 +2417,12 @@ export function mergeAdminStudents(
     };
 
     byKey.set(key, next);
+    metaByKey.set(key, {
+      rank: prevMeta ? Math.max(prevMeta.rank, sourceRank) : sourceRank,
+      freshMs: incomingWinsProfile
+        ? Math.max(prevMeta?.freshMs || 0, incomingFreshMs)
+        : prevMeta?.freshMs || incomingFreshMs,
+    });
     if (next.email) emailToKey.set(next.email, key);
     if (uid) {
       uidToKey.set(uid, key);
@@ -2328,70 +2436,79 @@ export function mergeAdminStudents(
   };
 
   for (const s of baseStudents) {
-    upsert(s);
+    upsert(s, 0);
   }
   for (const ca of cloudAccounts) {
     if (ca.role === 'teacher' || ca.isAdmin) continue;
     if ((ca.email || '').toLowerCase() === MAIN_ADMIN_EMAIL) continue;
-    upsert({
-      uid: ca.uid || ca.accountKey,
-      id: ca.uid ? stableNumericId(ca.uid) : ca.email ? stableNumericId(ca.email) : stableNumericId(ca.name),
-      name: ca.name,
-      email: ca.email,
-      grade: ca.grade,
-      avatar_url: ca.avatarUrl,
-      isRestricted: ca.isRestricted,
-      restrictionReason: ca.restrictionReason,
-      totalPoints: ca.totalPoints,
-      quizPoints: ca.quizPoints,
-      activityPoints: ca.activityPoints,
-      quizzesCompleted: ca.quizzesCompleted,
-      correctAnswers: ca.correctAnswers,
-      questionsAnswered: ca.questionsAnswered,
-      avgScorePercent: ca.avgScorePercent,
-      bestScorePercent: ca.bestScorePercent,
-      fairScore: ca.fairScore,
-      activityScore: ca.activityScore,
-      state_version_v2: ca.state_version_v2,
-      updated_at_ms: ca.updated_at_ms,
-      lastLoginAt: ca.lastLoginAt,
-      lastActiveAt: ca.lastActiveAt,
-    });
+    upsert(
+      {
+        uid: ca.uid || ca.accountKey,
+        id: ca.uid ? stableNumericId(ca.uid) : ca.email ? stableNumericId(ca.email) : stableNumericId(ca.name),
+        name: ca.name,
+        email: ca.email,
+        grade: ca.grade,
+        avatar_url: ca.avatarUrl,
+        isRestricted: ca.isRestricted,
+        restrictionReason: ca.restrictionReason,
+        totalPoints: ca.totalPoints,
+        quizPoints: ca.quizPoints,
+        activityPoints: ca.activityPoints,
+        quizzesCompleted: ca.quizzesCompleted,
+        correctAnswers: ca.correctAnswers,
+        questionsAnswered: ca.questionsAnswered,
+        avgScorePercent: ca.avgScorePercent,
+        bestScorePercent: ca.bestScorePercent,
+        fairScore: ca.fairScore,
+        activityScore: ca.activityScore,
+        state_version_v2: ca.state_version_v2,
+        updated_at_ms: ca.updated_at_ms,
+        lastLoginAt: ca.lastLoginAt,
+        lastActiveAt: ca.lastActiveAt,
+      },
+      3
+    );
   }
   for (const lb of cloudLeaderboard) {
-    upsert({
-      uid: lb.uid,
-      id: stableNumericId(lb.uid),
-      name: lb.name,
-      grade: lb.grade,
-      avatar_url: lb.avatarUrl,
-      totalPoints: lb.totalPoints,
-      quizPoints: lb.quizPoints,
-      activityPoints: lb.activityPoints,
-      quizzesCompleted: lb.quizzesCompleted,
-      correctAnswers: lb.correctAnswers,
-      questionsAnswered: lb.questionsAnswered,
-      avgScorePercent: lb.avgScorePercent,
-      bestScorePercent: lb.bestScorePercent,
-      fairScore: lb.fairScore,
-      activityScore: lb.activityScore,
-      state_version_v2: lb.state_version_v2,
-      updated_at_ms: lb.updated_at_ms,
-      lastActiveAt: lb.lastActiveAt,
-    });
+    upsert(
+      {
+        uid: lb.uid,
+        id: stableNumericId(lb.uid),
+        name: lb.name,
+        grade: lb.grade,
+        avatar_url: lb.avatarUrl,
+        totalPoints: lb.totalPoints,
+        quizPoints: lb.quizPoints,
+        activityPoints: lb.activityPoints,
+        quizzesCompleted: lb.quizzesCompleted,
+        correctAnswers: lb.correctAnswers,
+        questionsAnswered: lb.questionsAnswered,
+        avgScorePercent: lb.avgScorePercent,
+        bestScorePercent: lb.bestScorePercent,
+        fairScore: lb.fairScore,
+        activityScore: lb.activityScore,
+        state_version_v2: lb.state_version_v2,
+        updated_at_ms: lb.updated_at_ms,
+        lastActiveAt: lb.lastActiveAt,
+      },
+      2
+    );
   }
   for (const cp of cloudPeers) {
     if (cp.role === 'teacher' || cp.isAdmin) continue;
-    upsert({
-      uid: cp.uid,
-      id: cp.numericId,
-      name: cp.name,
-      grade: cp.grade,
-      avatar_url: cp.avatarUrl,
-      online: cp.online,
-      currentSection: cp.currentSection,
-      lastActiveAt: cp.lastActiveAtIso,
-    });
+    upsert(
+      {
+        uid: cp.uid,
+        id: cp.numericId,
+        name: cp.name,
+        grade: cp.grade,
+        avatar_url: cp.avatarUrl,
+        online: cp.online,
+        currentSection: cp.currentSection,
+        lastActiveAt: cp.lastActiveAtIso,
+      },
+      1
+    );
   }
 
   const toRankable = (s: AdminStudentPerformance) => ({
@@ -2521,13 +2638,20 @@ export async function syncAdminStatsHybrid(
 
   // Merge full admin directory (teachers + students across local cache, API, Firestore users, leaderboard & presence)
   const dirByKey = new Map<string, AdminUserRecord>();
+  const dirMetaByKey = new Map<string, { rank: number; freshMs: number }>();
   const emailToDirKey = new Map<string, string>();
   const uidToDirKey = new Map<string, string>();
   const idToDirKey = new Map<number, string>();
 
+  const isGenericDirName = (n?: string) => {
+    const s = (n || '').trim().toLowerCase();
+    return !s || s === 'grade 9 student' || s === 'student' || /^student\s+[a-z0-9_-]{4,8}$/.test(s);
+  };
+
   const upsertDirUser = (
     incoming: Partial<AdminUserRecord> & { name?: string },
-    sourceHint: AdminUserRecord['source'] = 'local'
+    sourceHint: AdminUserRecord['source'] = 'local',
+    sourceRank = 0
   ) => {
     const cleanEmail = (incoming.email || '').trim().toLowerCase();
     const uid = (incoming.cloudUid || incoming.accountKey || '').trim();
@@ -2556,23 +2680,58 @@ export async function syncAdminStatsHybrid(
     }
 
     const prev = dirByKey.get(key);
+    const prevMeta = dirMetaByKey.get(key);
     const canon = resolveMonotonicStats(
       extractCanonicalStats(prev),
       extractCanonicalStats(incoming)
     );
     const resolvedEmail = cleanEmail || prev?.email || '';
-    const resolvedName = (incoming.name || prev?.name || 'Grade 9 Student').trim() || 'Grade 9 Student';
+    const rawIncomingName = (incoming.name || '').trim();
+    const incomingFreshMs = Math.max(
+      Number(incoming.updated_at_ms || 0),
+      parseTimestampMs(incoming.lastActiveAt)
+    );
+    const incomingWinsProfile =
+      !prev ||
+      !prevMeta ||
+      sourceRank > prevMeta.rank ||
+      (sourceRank === prevMeta.rank && incomingFreshMs >= prevMeta.freshMs);
+
+    const resolvedName =
+      !isGenericDirName(rawIncomingName) && (incomingWinsProfile || isGenericDirName(prev?.name))
+        ? rawIncomingName
+        : prev?.name || rawIncomingName || 'Grade 9 Student';
+    const incomingAvatar =
+      incoming.avatar_url !== undefined ? sanitizePortableAvatarUrl(incoming.avatar_url) : undefined;
+    const prevAvatar = prev?.avatar_url ? sanitizePortableAvatarUrl(prev.avatar_url) : '';
+    const resolvedAvatar = incomingWinsProfile
+      ? incomingAvatar !== undefined
+        ? incomingAvatar
+        : prevAvatar
+      : prevAvatar || incomingAvatar || '';
 
     const mergedRecord: AdminUserRecord = {
       id: prev?.id || numericId,
-      name: resolvedName.length >= (prev?.name?.length || 0) ? resolvedName : prev!.name,
+      name: resolvedName,
       email: resolvedEmail,
       role: incoming.role || prev?.role || (resolvedEmail === MAIN_ADMIN_EMAIL ? 'teacher' : 'student'),
       isAdmin: Boolean(incoming.isAdmin ?? prev?.isAdmin ?? resolvedEmail === MAIN_ADMIN_EMAIL),
-      grade: incoming.grade || prev?.grade || 'Grade 9',
-      bio: incoming.bio || prev?.bio || '',
-      birthday: incoming.birthday || prev?.birthday || '',
-      avatar_url: incoming.avatar_url || prev?.avatar_url || '',
+      grade: incomingWinsProfile
+        ? incoming.grade !== undefined
+          ? incoming.grade || 'Grade 9'
+          : prev?.grade || 'Grade 9'
+        : prev?.grade || incoming.grade || 'Grade 9',
+      bio: incomingWinsProfile
+        ? incoming.bio !== undefined
+          ? incoming.bio
+          : prev?.bio || ''
+        : prev?.bio || incoming.bio || '',
+      birthday: incomingWinsProfile
+        ? incoming.birthday !== undefined
+          ? incoming.birthday
+          : prev?.birthday || ''
+        : prev?.birthday || incoming.birthday || '',
+      avatar_url: resolvedAvatar,
       online: Boolean(incoming.online ?? prev?.online),
       currentSection: incoming.currentSection || prev?.currentSection || '',
       isRestricted: Boolean(incoming.isRestricted ?? prev?.isRestricted ?? false),
@@ -2605,13 +2764,22 @@ export async function syncAdminStatsHybrid(
     };
 
     dirByKey.set(key, mergedRecord);
+    dirMetaByKey.set(key, {
+      rank: prevMeta ? Math.max(prevMeta.rank, sourceRank) : sourceRank,
+      freshMs: incomingWinsProfile
+        ? Math.max(prevMeta?.freshMs || 0, incomingFreshMs)
+        : prevMeta?.freshMs || incomingFreshMs,
+    });
     if (resolvedEmail) emailToDirKey.set(resolvedEmail, key);
     if (uid) uidToDirKey.set(uid, key);
     idToDirKey.set(mergedRecord.id, key);
   };
 
-  for (const u of [...(localAdmin?.allUsers || []), ...extractedApiUsers]) {
-    upsertDirUser(u, u.source || 'local');
+  for (const u of localAdmin?.allUsers || []) {
+    upsertDirUser(u, u.source || 'local', 0);
+  }
+  for (const u of extractedApiUsers) {
+    upsertDirUser(u, u.source || 'local', 1);
   }
   for (const cu of cloudUsersRes.data) {
     upsertDirUser(
@@ -2645,7 +2813,8 @@ export async function syncAdminStatsHybrid(
         updated_at_ms: cu.updated_at_ms,
         created_at: cu.createdAtIso,
       },
-      'cloud'
+      'cloud',
+      4
     );
   }
   for (const st of mergedStudents) {
@@ -2677,7 +2846,8 @@ export async function syncAdminStatsHybrid(
         state_version_v2: st.state_version_v2,
         updated_at_ms: st.updated_at_ms,
       },
-      'cloud'
+      'cloud',
+      2
     );
   }
   for (const cp of cloudPeersRes.data) {
@@ -2694,7 +2864,8 @@ export async function syncAdminStatsHybrid(
         currentSection: cp.currentSection,
         lastActiveAt: cp.lastActiveAtIso,
       },
-      'cloud'
+      'cloud',
+      2
     );
   }
   for (const lb of cloudLbRes.data) {
@@ -2721,7 +2892,8 @@ export async function syncAdminStatsHybrid(
         state_version_v2: lb.state_version_v2,
         updated_at_ms: lb.updated_at_ms,
       },
-      'cloud'
+      'cloud',
+      3
     );
   }
 
@@ -2733,6 +2905,198 @@ export async function syncAdminStatsHybrid(
         a.name.localeCompare(b.name)
     )
   );
+}
+
+/**
+ * Optimistically apply a user's updated profile name/grade/bio/avatar across local IndexedDB
+ * snapshots (`userStats` and `adminSnapshots`) so all views update immediately without touching
+ * `*_v2` canonical point stats or pendingMutations.
+ */
+export async function applyUserProfileUpdateToLocalCache(updatedUser: User): Promise<void> {
+  if (!updatedUser?.id) return;
+  const cleanName = (updatedUser.name || '').trim() || updatedUser.name;
+  const safeAvatar = sanitizePortableAvatarUrl(updatedUser.avatar_url);
+  const nextGrade = updatedUser.grade ?? '';
+  const nextBio = updatedUser.bio ?? '';
+  const normEmail = (updatedUser.email || '').trim().toLowerCase();
+
+  const localUserSnap = await getLocalCompetitionSnapshot(updatedUser.id).catch(() => null);
+  if (localUserSnap?.snapshot) {
+    const patchEntry = (entry: LeaderboardEntry): LeaderboardEntry =>
+      entry.userId === updatedUser.id || entry.isCurrentUser
+        ? {
+            ...entry,
+            name: cleanName,
+            grade: nextGrade || entry.grade,
+            avatar_url: safeAvatar,
+          }
+        : entry;
+
+    const patchFeatured = (entry: LeaderboardEntry | null | undefined): LeaderboardEntry | null =>
+      entry ? patchEntry(entry) : null;
+
+    await writeLocalCompetitionSnapshot(updatedUser.id, {
+      ...localUserSnap.snapshot,
+      leaderboard: localUserSnap.snapshot.leaderboard.map(patchEntry),
+      topThree: localUserSnap.snapshot.topThree.map(patchEntry),
+      topStudent: patchFeatured(localUserSnap.snapshot.topStudent),
+      mostActiveStudent: patchFeatured(localUserSnap.snapshot.mostActiveStudent),
+    }).catch(() => {});
+  }
+
+  const localAdminSnap = await getLocalAdminSnapshot().catch(() => null);
+  if (localAdminSnap) {
+    const matchesStudent = (s: { id: number; email?: string }) =>
+      s.id === updatedUser.id ||
+      Boolean(normEmail && s.email && s.email.trim().toLowerCase() === normEmail);
+
+    const nextSnap = localAdminSnap.snapshot
+      ? {
+          ...localAdminSnap.snapshot,
+          activeStudents: localAdminSnap.snapshot.activeStudents.map((s) =>
+            matchesStudent(s)
+              ? { ...s, name: cleanName, grade: nextGrade || s.grade, avatar_url: safeAvatar }
+              : s
+          ),
+          students: localAdminSnap.snapshot.students.map((s) =>
+            matchesStudent(s)
+              ? { ...s, name: cleanName, grade: nextGrade || s.grade, avatar_url: safeAvatar }
+              : s
+          ),
+          topStudent:
+            localAdminSnap.snapshot.topStudent && matchesStudent(localAdminSnap.snapshot.topStudent)
+              ? {
+                  ...localAdminSnap.snapshot.topStudent,
+                  name: cleanName,
+                  grade: nextGrade || localAdminSnap.snapshot.topStudent.grade,
+                  avatar_url: safeAvatar,
+                }
+              : localAdminSnap.snapshot.topStudent,
+          mostActiveStudent:
+            localAdminSnap.snapshot.mostActiveStudent &&
+            matchesStudent(localAdminSnap.snapshot.mostActiveStudent)
+              ? {
+                  ...localAdminSnap.snapshot.mostActiveStudent,
+                  name: cleanName,
+                  grade: nextGrade || localAdminSnap.snapshot.mostActiveStudent.grade,
+                  avatar_url: safeAvatar,
+                }
+              : localAdminSnap.snapshot.mostActiveStudent,
+        }
+      : null;
+
+    const nextUsers = localAdminSnap.allUsers.map((u) =>
+      matchesStudent(u)
+        ? {
+            ...u,
+            name: cleanName,
+            grade: nextGrade || u.grade,
+            bio: nextBio,
+            avatar_url: safeAvatar,
+          }
+        : u
+    );
+
+    await writeLocalAdminSnapshot(nextSnap, nextUsers).catch(() => {});
+  }
+}
+
+/**
+ * Apply another user's live WS profile/presence delta (`name`, `grade`, `avatar_url`, `bio`, `online`)
+ * into local IndexedDB snapshots without disturbing `*_v2` point stats.
+ */
+export async function applyPeerProfileDeltaToLocalCache(
+  viewerUserId: number,
+  delta: {
+    userId: number;
+    online?: boolean;
+    name?: string;
+    grade?: string;
+    avatar_url?: string;
+    bio?: string;
+    lastActiveAt?: string;
+  }
+): Promise<void> {
+  if (!delta?.userId) return;
+  const hasName = typeof delta.name === 'string' && delta.name.trim().length > 0;
+  const cleanName = hasName ? delta.name!.trim() : undefined;
+  const hasAvatar = delta.avatar_url !== undefined;
+  const cleanAvatar = hasAvatar ? sanitizePortableAvatarUrl(delta.avatar_url) : undefined;
+  const hasGrade = typeof delta.grade === 'string';
+
+  if (viewerUserId) {
+    const localRec = await getLocalCompetitionSnapshot(viewerUserId).catch(() => null);
+    if (localRec?.snapshot) {
+      const patchEntry = (entry: LeaderboardEntry): LeaderboardEntry =>
+        entry.userId === delta.userId
+          ? {
+              ...entry,
+              ...(delta.online !== undefined ? { online: Boolean(delta.online) } : {}),
+              ...(cleanName !== undefined ? { name: cleanName } : {}),
+              ...(hasGrade ? { grade: delta.grade ?? entry.grade } : {}),
+              ...(cleanAvatar !== undefined ? { avatar_url: cleanAvatar } : {}),
+              ...(delta.lastActiveAt ? { lastActiveAt: delta.lastActiveAt } : {}),
+            }
+          : entry;
+
+      await writeLocalCompetitionSnapshot(viewerUserId, {
+        ...localRec.snapshot,
+        leaderboard: localRec.snapshot.leaderboard.map(patchEntry),
+        topThree: localRec.snapshot.topThree.map(patchEntry),
+        topStudent: localRec.snapshot.topStudent
+          ? patchEntry(localRec.snapshot.topStudent)
+          : null,
+        mostActiveStudent: localRec.snapshot.mostActiveStudent
+          ? patchEntry(localRec.snapshot.mostActiveStudent)
+          : null,
+      }).catch(() => {});
+    }
+  }
+
+  const localAdminSnap = await getLocalAdminSnapshot().catch(() => null);
+  if (localAdminSnap) {
+    const patchPerf = (s: AdminStudentPerformance): AdminStudentPerformance =>
+      s.id === delta.userId
+        ? {
+            ...s,
+            ...(delta.online !== undefined ? { online: Boolean(delta.online) } : {}),
+            ...(cleanName !== undefined ? { name: cleanName } : {}),
+            ...(hasGrade ? { grade: delta.grade || s.grade } : {}),
+            ...(cleanAvatar !== undefined ? { avatar_url: cleanAvatar } : {}),
+            ...(delta.lastActiveAt ? { lastActiveAt: delta.lastActiveAt } : {}),
+          }
+        : s;
+
+    const nextSnap = localAdminSnap.snapshot
+      ? {
+          ...localAdminSnap.snapshot,
+          activeStudents: localAdminSnap.snapshot.activeStudents.map(patchPerf),
+          students: localAdminSnap.snapshot.students.map(patchPerf),
+          topStudent: localAdminSnap.snapshot.topStudent
+            ? patchPerf(localAdminSnap.snapshot.topStudent)
+            : null,
+          mostActiveStudent: localAdminSnap.snapshot.mostActiveStudent
+            ? patchPerf(localAdminSnap.snapshot.mostActiveStudent)
+            : null,
+        }
+      : null;
+
+    const nextUsers = localAdminSnap.allUsers.map((u) =>
+      u.id === delta.userId
+        ? {
+            ...u,
+            ...(delta.online !== undefined ? { online: Boolean(delta.online) } : {}),
+            ...(cleanName !== undefined ? { name: cleanName } : {}),
+            ...(hasGrade ? { grade: delta.grade || u.grade } : {}),
+            ...(delta.bio !== undefined ? { bio: delta.bio } : {}),
+            ...(cleanAvatar !== undefined ? { avatar_url: cleanAvatar } : {}),
+            ...(delta.lastActiveAt ? { lastActiveAt: delta.lastActiveAt } : {}),
+          }
+        : u
+    );
+
+    await writeLocalAdminSnapshot(nextSnap, nextUsers).catch(() => {});
+  }
 }
 
 // ---------------- BACKGROUND REALTIME DELTA PRODUCERS ----------------

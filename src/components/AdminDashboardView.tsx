@@ -53,6 +53,7 @@ import {
   updateCloudUserAsAdmin,
 } from '../lib/cloudAccounts';
 import { useAdminStats } from '../hooks/useStats';
+import { applyPeerProfileDeltaToLocalCache } from '../lib/dataSync';
 import { syncAdminVaultWithStoredKey, syncSessionBoundVault } from '../lib/recoveryVault';
 import { useLanguage } from '../contexts/LanguageContext';
 import { formatMsg } from '../i18n/translations';
@@ -75,12 +76,14 @@ import {
 import { PreviewPortal } from './PreviewModalShell';
 import { ScientificText } from './ScientificText';
 import { UserAvatar } from './UserAvatar';
+import { sanitizePortableAvatarUrl } from '../utils/avatarCompact';
 import {
   SEVEN_DAYS_MS,
   formatRelativeLastActive,
   formatUtcDate,
   formatUtcDateTime,
   isExcludedTestAccount,
+  parseActivityTimestampMs,
   pickMostRecentTimestampString,
   resolveMostRecentActivityMs,
 } from '../utils/dateFormat';
@@ -219,10 +222,33 @@ function mergeAdminUserLists(
         nextQuizPts + nextActPts
       );
 
+      const curFreshMs = Math.max(cur.updated_at_ms || 0, parseActivityTimestampMs(cur.lastActiveAt));
+      const cFreshMs = Math.max(c.updated_at_ms || 0, parseActivityTimestampMs(c.lastActiveAt));
+      const curIsPlaceholder = isPlaceholderStudentLabel(cur.name);
+      const cIsPlaceholder = isPlaceholderStudentLabel(c.name);
+      const preferIncomingIdentity =
+        (!cIsPlaceholder && curIsPlaceholder) ||
+        (!cIsPlaceholder && cFreshMs > curFreshMs);
+
       const safeName =
-        !isPlaceholderStudentLabel(c.name) && isPlaceholderStudentLabel(cur.name)
-          ? c.name
+        preferIncomingIdentity && (c.name || '').trim()
+          ? c.name.trim()
           : cur.name || c.name || 'Grade 9 Student';
+      const safeGrade = preferIncomingIdentity
+        ? c.grade || cur.grade || ''
+        : cur.grade || c.grade || '';
+      const safeBio = preferIncomingIdentity
+        ? c.bio ?? cur.bio ?? ''
+        : cur.bio || c.bio || '';
+      const safeBirthday = preferIncomingIdentity
+        ? c.birthday ?? cur.birthday ?? ''
+        : cur.birthday || c.birthday || '';
+      const curSafeAvatar = sanitizePortableAvatarUrl(cur.avatar_url);
+      const cSafeAvatar = sanitizePortableAvatarUrl(c.avatar_url);
+      const safeAvatar =
+        cFreshMs > curFreshMs && c.avatar_url !== undefined
+          ? cSafeAvatar
+          : curSafeAvatar || cSafeAvatar || '';
 
       merged[existingIdx] = {
         ...cur,
@@ -232,10 +258,10 @@ function mergeAdminUserLists(
         accountKey: c.accountKey || cur.accountKey,
         role: isMain || cur.role === 'teacher' || c.role === 'teacher' ? 'teacher' : 'student',
         isAdmin: isMain || Boolean(cur.isAdmin || c.isAdmin),
-        grade: cur.grade || c.grade || '',
-        bio: cur.bio || c.bio || '',
-        birthday: cur.birthday || c.birthday || '',
-        avatar_url: cur.avatar_url || c.avatar_url || '',
+        grade: safeGrade,
+        bio: safeBio,
+        birthday: safeBirthday,
+        avatar_url: safeAvatar,
         online: Boolean(cur.online || c.online),
         lastActiveAt: bestLastActive,
         lastLoginAt: bestLastLogin,
@@ -385,6 +411,26 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
     null
   );
   useModalScrollLock(Boolean(adminDeleteVideoTarget));
+  useModalScrollLock(selectedStudentId !== null);
+  useModalScrollLock(Boolean(editUserTarget));
+  useModalScrollLock(Boolean(restrictTarget));
+  useModalScrollLock(Boolean(deleteTarget));
+
+  useEffect(() => {
+    if (selectedStudentId === null && !editUserTarget) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (editUserTarget) {
+        if (!editSaving) setEditUserTarget(null);
+        return;
+      }
+      if (selectedStudentId !== null) {
+        setSelectedStudentId(null);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [selectedStudentId, editUserTarget, editSaving]);
 
   // Global App Settings State
   const [settingsDraft, setSettingsDraft] = useState<AppSettings>({
@@ -607,32 +653,90 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
 
   useEffect(() => {
     if (!liveEvent) return;
-    if (liveEvent.type === 'admin:users_updated' || liveEvent.type === 'admin:dashboard') {
-      void Promise.all([fetchRegisteredUsers(), onRefreshDashboard()]);
+    if (
+      liveEvent.type === 'admin:users_updated' ||
+      liveEvent.type === 'admin:dashboard' ||
+      liveEvent.type === 'leaderboard:update'
+    ) {
+      void Promise.all([
+        fetchRegisteredUsers(),
+        onRefreshDashboard(),
+        refreshAdminNow().catch(() => null),
+      ]);
       return;
     }
     if (liveEvent.type === 'community:presence' && liveEvent.payload) {
       const p = liveEvent.payload as {
         userId?: number;
         online?: boolean;
+        name?: string;
+        grade?: string;
+        avatar_url?: string;
+        bio?: string;
         lastActiveAt?: string;
       };
       if (typeof p.userId === 'number') {
+        const targetId = p.userId;
         const isOn = Boolean(p.online);
+        const hasName = typeof p.name === 'string' && p.name.trim().length > 0;
+        const cleanName = hasName ? p.name!.trim() : undefined;
+        const hasAvatar = p.avatar_url !== undefined;
+        const cleanAvatar = hasAvatar ? sanitizePortableAvatarUrl(p.avatar_url) : undefined;
+        const hasGrade = typeof p.grade === 'string';
+        const hasBio = typeof p.bio === 'string';
+        const nowIso = p.lastActiveAt || new Date().toISOString();
+
+        void applyPeerProfileDeltaToLocalCache(currentUser.id, {
+          userId: targetId,
+          online: p.online,
+          name: cleanName,
+          grade: p.grade,
+          avatar_url: cleanAvatar,
+          bio: p.bio,
+          lastActiveAt: p.lastActiveAt,
+        });
+
         setStudentDetail((prev) =>
-          prev && prev.student.id === p.userId
+          prev && prev.student.id === targetId
             ? {
                 ...prev,
                 student: {
                   ...prev.student,
                   online: isOn,
+                  ...(cleanName !== undefined ? { name: cleanName } : {}),
+                  ...(hasGrade ? { grade: p.grade || prev.student.grade } : {}),
+                  ...(cleanAvatar !== undefined ? { avatar_url: cleanAvatar } : {}),
                   lastActiveAt: p.lastActiveAt || prev.student.lastActiveAt,
                 },
               }
             : prev
         );
+        setRegisteredUsers((prev) =>
+          prev.map((u) =>
+            u.id === targetId
+              ? {
+                  ...u,
+                  online: isOn,
+                  ...(cleanName !== undefined ? { name: cleanName } : {}),
+                  ...(hasGrade ? { grade: p.grade || u.grade } : {}),
+                  ...(hasBio ? { bio: p.bio } : {}),
+                  ...(cleanAvatar !== undefined ? { avatar_url: cleanAvatar } : {}),
+                  lastActiveAt: nowIso,
+                  updated_at_ms: Math.max(u.updated_at_ms || 0, Date.now()),
+                }
+              : u
+          )
+        );
         setActivityLogs((prev) =>
-          prev.map((l) => (l.user_id === p.userId ? { ...l, user_online: isOn } : l))
+          prev.map((l) =>
+            l.user_id === targetId
+              ? {
+                  ...l,
+                  user_online: isOn,
+                  ...(cleanName !== undefined ? { user_name: cleanName } : {}),
+                }
+              : l
+          )
         );
       }
       return;
@@ -1031,10 +1135,25 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
       }
       setEditUserTarget(updatedRecord);
       setRegisteredUsers((prev) =>
-        prev.map((u) => (u.id === updatedRecord.id ? { ...u, ...updatedRecord } : u))
+        prev.map((u) =>
+          u.id === updatedRecord.id
+            ? { ...u, ...updatedRecord, updated_at_ms: Date.now() }
+            : u
+        )
       );
+      await applyPeerProfileDeltaToLocalCache(currentUser.id, {
+        userId: updatedRecord.id,
+        name: updatedRecord.name,
+        grade: updatedRecord.grade,
+        bio: updatedRecord.bio,
+        avatar_url: updatedRecord.avatar_url,
+      });
       setAccountActionMsg(t.profile.accountUpdatedMsg);
-      await Promise.all([onRefreshDashboard(), fetchRegisteredUsers()]);
+      await Promise.all([
+        onRefreshDashboard(),
+        refreshAdminNow().catch(() => null),
+        fetchRegisteredUsers(),
+      ]);
       if (selectedStudentId === updatedRecord.id) {
         const detail = await apiFetch<AdminStudentDetailResponse>(
           `/api/admin/students/${updatedRecord.id}/stats?lang=${language}`
@@ -1652,11 +1771,27 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
           teacherMessagesCount: cur.teacherMessagesCount || 0,
           aiTutorTurns: Math.max(cur.aiTutorTurns || 0, u.aiTutorTurns || 0),
         });
+        const curMs = parseActivityTimestampMs(cur.lastActiveAt);
+        const uMs = Math.max(u.updated_at_ms || 0, parseActivityTimestampMs(u.lastActiveAt));
+        const curIsPlaceholder = isPlaceholderStudentLabel(cur.name);
+        const uIsPlaceholder = isPlaceholderStudentLabel(u.name);
+        const preferU =
+          (!uIsPlaceholder && curIsPlaceholder) || (!uIsPlaceholder && uMs > curMs);
+        const safeName =
+          preferU && (u.name || '').trim() ? u.name.trim() : cur.name || u.name;
+        const safeGrade = preferU ? u.grade || cur.grade || '' : cur.grade || u.grade || '';
+        const curSafeAvatar = sanitizePortableAvatarUrl(cur.avatar_url);
+        const uSafeAvatar = sanitizePortableAvatarUrl(u.avatar_url);
+        const safeAvatar =
+          uMs > curMs && u.avatar_url !== undefined
+            ? uSafeAvatar
+            : curSafeAvatar || uSafeAvatar || '';
+
         merged[existingIdx] = {
           ...cur,
-          name: cur.name || u.name,
-          grade: cur.grade || u.grade || '',
-          avatar_url: cur.avatar_url || u.avatar_url || '',
+          name: safeName,
+          grade: safeGrade,
+          avatar_url: safeAvatar,
           online: Boolean(cur.online || u.online),
           currentSection: cur.currentSection || u.currentSection || '',
           lastActiveAt: pickMostRecentTimestampString(cur.lastActiveAt, u.lastActiveAt),
@@ -4170,226 +4305,286 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
 
       {/* Detailed Student Performance Modal */}
       {selectedStudentId !== null && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          onClick={() => setSelectedStudentId(null)}
-          className="fixed inset-0 z-50 bg-black/50 backdrop-blur-[2px] flex items-center justify-center p-4"
-        >
+        <PreviewPortal>
           <div
-            onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-2xl max-h-[88vh] overflow-y-auto rounded-2xl bg-white border border-[#E6DFD5] p-6 space-y-5 shadow-2xl"
+            dir={dir}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="admin-student-stats-title"
+            onClick={() => setSelectedStudentId(null)}
+            className="fixed inset-0 z-[9998] bg-black/60 backdrop-blur-sm flex items-center justify-center p-3 sm:p-6 overflow-hidden overscroll-contain"
           >
-            <div className="flex items-center justify-between gap-3 border-b border-[#E6DFD5] pb-4">
-              <div className="flex items-center gap-2.5">
-                <BarChart3 className="w-5 h-5 text-[#6B1118]" />
-                <h3 className="text-lg font-bold text-[#1C1917]">{t.admin.statsModalTitle}</h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setSelectedStudentId(null)}
-                aria-label={t.admin.closeBtn}
-                className="p-2 rounded-lg text-[#57534E] hover:text-[#1C1917] cursor-pointer"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            {loadingDetail ? (
-              <p className="text-sm text-[#57534E] py-8 text-center">{t.quiz.loadingQuestions}</p>
-            ) : !studentDetail ? (
-              <p className="text-sm text-[#57534E] py-8 text-center">{t.admin.noStudentsYet}</p>
-            ) : (
-              <>
-                <div className="flex flex-wrap items-center justify-between gap-4">
-                  <div className="flex items-center gap-3.5 min-w-0">
-                    {renderAvatar(studentDetail.student, 'w-14 h-14')}
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2">
-                        <h4 className="text-lg font-bold text-[#1C1917] truncate">
-                          {studentDetail.student.name}
-                        </h4>
-                        <span
-                          className={`text-[11px] font-bold px-2 py-0.5 rounded ${
-                            studentDetail.student.online
-                              ? 'bg-[#ECFDF5] text-[#065F46]'
-                              : 'bg-[#FAF8F5] text-[#57534E]'
-                          }`}
-                        >
-                          {studentDetail.student.online
-                            ? t.admin.onlineLabel
-                            : t.admin.offlineLabel}
-                        </span>
-                      </div>
-                      <p className="text-xs text-[#57534E] truncate">
-                        {studentDetail.student.email}
-                      </p>
-                    </div>
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-2 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const target = registeredUsers.find(
-                          (u) => u.id === studentDetail.student.id
-                        );
-                        void openEditUserModal(
-                          target || {
-                            id: studentDetail.student.id,
-                            name: studentDetail.student.name,
-                            email: studentDetail.student.email,
-                            role: 'student',
-                            isAdmin: false,
-                            grade: studentDetail.student.grade || '',
-                            avatar_url: studentDetail.student.avatar_url,
-                            online: studentDetail.student.online,
-                            isRestricted: studentDetail.student.isRestricted,
-                            restrictionReason: studentDetail.student.restrictionReason,
-                            created_at: studentDetail.student.lastActiveAt || '',
-                          }
-                        );
-                      }}
-                      className="inline-flex items-center gap-1.5 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] px-3.5 py-2 text-xs font-semibold text-[#1C1917] hover:border-[#6B1118] cursor-pointer min-h-[40px]"
-                    >
-                      <Pencil className="w-3.5 h-3.5 text-[#6B1118]" />
-                      <span>{t.admin.editProfileBtn}</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const targetId = studentDetail.student.id;
-                        setSelectedStudentId(null);
-                        onOpenStudentChat(targetId);
-                      }}
-                      className="inline-flex items-center gap-2 rounded-xl bg-[#6B1118] px-4 py-2 text-xs font-semibold text-white hover:bg-[#530D12] cursor-pointer min-h-[40px]"
-                    >
-                      <MessageSquare className="w-4 h-4 text-[#E5B742]" />
-                      <span>{t.admin.openChatBtn}</span>
-                    </button>
-                    {!isProtectedUser(studentDetail.student) && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          openDeleteUserModal({
-                            id: studentDetail.student.id,
-                            name: studentDetail.student.name,
-                            email: studentDetail.student.email,
-                          })
-                        }
-                        className="inline-flex items-center gap-1.5 rounded-xl border border-[#DC2626]/30 bg-[#FEF2F2] px-3.5 py-2 text-xs font-semibold text-[#DC2626] hover:bg-[#DC2626] hover:text-white transition-colors cursor-pointer min-h-[40px]"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                        <span>{t.admin.deleteUserBtn}</span>
-                      </button>
-                    )}
-                  </div>
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-2xl max-h-[90dvh] flex flex-col overflow-hidden rounded-2xl bg-white dark:bg-[#1E1A1A] border border-[#E6DFD5] dark:border-[#342D2D] shadow-2xl"
+            >
+              <header className="sticky top-0 z-10 flex items-center justify-between gap-3 border-b border-[#E6DFD5] dark:border-[#342D2D] bg-white/95 dark:bg-[#1E1A1A]/95 backdrop-blur px-5 py-3.5 shrink-0">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <BarChart3 className="w-5 h-5 text-[#6B1118] shrink-0" />
+                  <h3
+                    id="admin-student-stats-title"
+                    className="text-base sm:text-lg font-bold text-[#1C1917] dark:text-[#F5EFE9] truncate"
+                  >
+                    {t.admin.statsModalTitle}
+                  </h3>
                 </div>
+                <button
+                  type="button"
+                  onClick={() => setSelectedStudentId(null)}
+                  aria-label={t.admin.closeBtn}
+                  title={t.admin.closeBtn}
+                  className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] rounded-xl border border-[#E6DFD5] dark:border-[#342D2D] bg-[#FAF8F5] dark:bg-[#272222] text-[#1C1917] dark:text-[#F5EFE9] hover:border-[#6B1118] cursor-pointer shrink-0"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </header>
 
-                {/* KPI Grid */}
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
-                  <div className="rounded-xl bg-[#FAF8F5] border border-[#E6DFD5] p-3">
-                    <p className="text-[#57534E]">{t.admin.avgScore}</p>
-                    <p className="mt-1 text-lg font-bold text-[#6B1118] tabular-nums">
-                      {studentDetail.student.avgScorePercent}%
-                    </p>
-                  </div>
-                  <div className="rounded-xl bg-[#FAF8F5] border border-[#E6DFD5] p-3">
-                    <p className="text-[#57534E]">{t.admin.bestScore}</p>
-                    <p className="mt-1 text-lg font-bold text-[#059669] tabular-nums">
-                      {studentDetail.student.bestScorePercent}%
-                    </p>
-                  </div>
-                  <div className="rounded-xl bg-[#FAF8F5] border border-[#E6DFD5] p-3">
-                    <p className="text-[#57534E]">{t.admin.accuracyLabel}</p>
-                    <p className="mt-1 text-lg font-bold text-[#1C1917] tabular-nums">
-                      {studentDetail.student.accuracyPercent}%
-                    </p>
-                  </div>
-                  <div className="rounded-xl bg-[#FAF8F5] border border-[#E6DFD5] p-3">
-                    <p className="text-[#57534E]">{t.admin.fairScoreLabel}</p>
-                    <p className="mt-1 text-lg font-bold text-[#D9A62E] tabular-nums">
-                      {studentDetail.student.fairScore ?? studentDetail.student.performanceScore}%
-                    </p>
-                  </div>
-                  <div className="rounded-xl bg-[#FAF8F5] border border-[#E6DFD5] p-3">
-                    <p className="text-[#57534E]">{t.admin.quizzesCompleted}</p>
-                    <p className="mt-1 text-base font-bold text-[#1C1917] tabular-nums">
-                      {studentDetail.student.quizzesCompleted}
-                    </p>
-                  </div>
-                  <div className="rounded-xl bg-[#FAF8F5] border border-[#E6DFD5] p-3">
-                    <p className="text-[#57534E]">{t.admin.correctAnswers}</p>
-                    <p className="mt-1 text-base font-bold text-[#1C1917] tabular-nums">
-                      {studentDetail.student.correctAnswers}/{studentDetail.student.questionsAnswered}
-                    </p>
-                  </div>
-                  <div className="rounded-xl bg-[#FAF8F5] border border-[#E6DFD5] p-3">
-                    <p className="text-[#57534E]">{t.admin.teacherQuestions}</p>
-                    <p className="mt-1 text-base font-bold text-[#1C1917] tabular-nums">
-                      {studentDetail.student.teacherMessagesCount}
-                    </p>
-                  </div>
-                  <div className="rounded-xl bg-[#FAF8F5] border border-[#E6DFD5] p-3">
-                    <p className="text-[#57534E]">{t.admin.aiTutorTurns}</p>
-                    <p className="mt-1 text-base font-bold text-[#1C1917] tabular-nums">
-                      {studentDetail.student.aiTutorTurns}
-                    </p>
-                  </div>
-                </div>
+              <div className="flex-1 min-h-0 overflow-y-auto p-5 sm:p-6 space-y-5">
+                {loadingDetail ? (
+                  <p className="text-sm text-[#57534E] py-8 text-center">{t.quiz.loadingQuestions}</p>
+                ) : !studentDetail ? (
+                  <p className="text-sm text-[#57534E] py-8 text-center">{t.admin.noStudentsYet}</p>
+                ) : (
+                  <>
+                    {(() => {
+                      const matchedUser = registeredUsers.find(
+                        (u) => u.id === studentDetail.student.id
+                      );
+                      const activityLabel = formatRelativeLastActive(
+                        resolveMostRecentActivityMs(
+                          studentDetail.student.lastActiveAt,
+                          studentDetail.student.lastLoginAt,
+                          matchedUser?.lastActiveAt,
+                          matchedUser?.lastLoginAt
+                        ),
+                        language,
+                        { nowMs: relativeNowMs, isOnline: studentDetail.student.online }
+                      );
+                      const displayGrade =
+                        studentDetail.student.grade || matchedUser?.grade || '';
+                      const displayBio = matchedUser?.bio?.trim() || '';
 
-                {/* Recent Quiz Attempts */}
-                <div className="space-y-3 pt-2 border-t border-[#E6DFD5]">
-                  <div className="flex items-center gap-2">
-                    <BookOpen className="w-4 h-4 text-[#6B1118]" />
-                    <h4 className="text-sm font-bold text-[#1C1917]">
-                      {t.admin.recentAttemptsTitle}
-                    </h4>
-                  </div>
-
-                  {studentDetail.attempts.length === 0 ? (
-                    <p className="text-xs text-[#57534E] py-4 text-center">
-                      {t.admin.noStudentAttempts}
-                    </p>
-                  ) : (
-                    <div className="divide-y divide-[#E6DFD5] border border-[#E6DFD5] rounded-xl px-4">
-                      {studentDetail.attempts.map((a) => (
-                        <div
-                          key={a.id}
-                          className="py-3 flex items-center justify-between gap-3 text-xs sm:text-sm"
-                        >
-                          <div>
-                            <p className="font-semibold text-[#1C1917]">
-                              {a.mode === 'all_chapters'
-                                ? t.profile.allChaptersCombined
-                                : a.mode === 'general'
-                                ? t.profile.generalQuestionsLabel
-                                : `${t.home.chapterWord} ${a.chapter_number}${
-                                    a.chapter_title ? `: ${a.chapter_title}` : ''
+                      return (
+                        <div className="space-y-3">
+                          <div className="flex flex-wrap items-center justify-between gap-4">
+                            <div className="flex items-center gap-3.5 min-w-0">
+                              <div className="relative shrink-0">
+                                {renderAvatar(studentDetail.student, 'w-14 h-14')}
+                                <span
+                                  className={`absolute bottom-0 end-0 w-3.5 h-3.5 rounded-full ring-2 ring-white dark:ring-[#1E1A1A] ${
+                                    studentDetail.student.online
+                                      ? 'bg-[#059669]'
+                                      : activityLabel.isRecentlyActive
+                                      ? 'bg-[#10B981]'
+                                      : 'bg-[#A8A29E]'
                                   }`}
-                            </p>
-                            <p className="text-xs text-[#57534E] tabular-nums">
-                              {formatUtcDateTime(a.created_at)}
-                            </p>
-                          </div>
-                          <div className="text-end tabular-nums flex items-center gap-2">
-                            <CheckCircle2 className="w-4 h-4 text-[#059669]" />
-                            <div>
-                              <p className="font-bold text-[#6B1118]">{a.score_percent}%</p>
-                              <p className="text-xs text-[#57534E]">
-                                {a.correct_count}/{a.total_questions}
-                              </p>
+                                />
+                              </div>
+                              <div className="min-w-0">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <h4 className="text-lg font-bold text-[#1C1917] dark:text-[#F5EFE9] truncate">
+                                    {studentDetail.student.name}
+                                  </h4>
+                                  <span
+                                    className={`inline-flex items-center gap-1.5 text-[11px] font-bold px-2 py-0.5 rounded ${
+                                      studentDetail.student.online
+                                        ? 'bg-[#ECFDF5] text-[#065F46]'
+                                        : 'bg-[#FAF8F5] text-[#57534E]'
+                                    }`}
+                                  >
+                                    {studentDetail.student.online
+                                      ? t.admin.onlineLabel
+                                      : activityLabel.text || t.admin.offlineLabel}
+                                  </span>
+                                </div>
+                                <p className="text-xs text-[#57534E] dark:text-[#B8AEA5] truncate">
+                                  {studentDetail.student.email}
+                                </p>
+                                {displayGrade && (
+                                  <p className="text-xs font-medium text-[#6B1118] mt-0.5 truncate">
+                                    {displayGrade}
+                                  </p>
+                                )}
+                              </div>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-2 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const target = registeredUsers.find(
+                                    (u) => u.id === studentDetail.student.id
+                                  );
+                                  void openEditUserModal(
+                                    target || {
+                                      id: studentDetail.student.id,
+                                      name: studentDetail.student.name,
+                                      email: studentDetail.student.email,
+                                      role: 'student',
+                                      isAdmin: false,
+                                      grade: studentDetail.student.grade || '',
+                                      avatar_url: studentDetail.student.avatar_url,
+                                      online: studentDetail.student.online,
+                                      isRestricted: studentDetail.student.isRestricted,
+                                      restrictionReason: studentDetail.student.restrictionReason,
+                                      created_at: studentDetail.student.lastActiveAt || '',
+                                    }
+                                  );
+                                }}
+                                className="inline-flex items-center gap-1.5 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] px-3.5 py-2 text-xs font-semibold text-[#1C1917] hover:border-[#6B1118] cursor-pointer min-h-[40px]"
+                              >
+                                <Pencil className="w-3.5 h-3.5 text-[#6B1118]" />
+                                <span>{t.admin.editProfileBtn}</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const targetId = studentDetail.student.id;
+                                  setSelectedStudentId(null);
+                                  onOpenStudentChat(targetId);
+                                }}
+                                className="inline-flex items-center gap-2 rounded-xl bg-[#6B1118] px-4 py-2 text-xs font-semibold text-white hover:bg-[#530D12] cursor-pointer min-h-[40px]"
+                              >
+                                <MessageSquare className="w-4 h-4 text-[#E5B742]" />
+                                <span>{t.admin.openChatBtn}</span>
+                              </button>
+                              {!isProtectedUser(studentDetail.student) && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    openDeleteUserModal({
+                                      id: studentDetail.student.id,
+                                      name: studentDetail.student.name,
+                                      email: studentDetail.student.email,
+                                    })
+                                  }
+                                  className="inline-flex items-center gap-1.5 rounded-xl border border-[#DC2626]/30 bg-[#FEF2F2] px-3.5 py-2 text-xs font-semibold text-[#DC2626] hover:bg-[#DC2626] hover:text-white transition-colors cursor-pointer min-h-[40px]"
+                                >
+                                  <Trash2 className="w-4 h-4" />
+                                  <span>{t.admin.deleteUserBtn}</span>
+                                </button>
+                              )}
                             </div>
                           </div>
+
+                          {displayBio && (
+                            <div
+                              dir={detectTextDirection(displayBio)}
+                              className="rounded-xl border border-[#E6DFD5] dark:border-[#342D2D] bg-[#FAF8F5] dark:bg-[#272222] px-3.5 py-2.5 text-xs text-[#44403C] dark:text-[#D6CEC5] leading-relaxed"
+                            >
+                              {displayBio}
+                            </div>
+                          )}
                         </div>
-                      ))}
+                      );
+                    })()}
+
+                    {/* KPI Grid */}
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                      <div className="rounded-xl bg-[#FAF8F5] border border-[#E6DFD5] p-3">
+                        <p className="text-[#57534E]">{t.admin.avgScore}</p>
+                        <p className="mt-1 text-lg font-bold text-[#6B1118] tabular-nums">
+                          {studentDetail.student.avgScorePercent}%
+                        </p>
+                      </div>
+                      <div className="rounded-xl bg-[#FAF8F5] border border-[#E6DFD5] p-3">
+                        <p className="text-[#57534E]">{t.admin.bestScore}</p>
+                        <p className="mt-1 text-lg font-bold text-[#059669] tabular-nums">
+                          {studentDetail.student.bestScorePercent}%
+                        </p>
+                      </div>
+                      <div className="rounded-xl bg-[#FAF8F5] border border-[#E6DFD5] p-3">
+                        <p className="text-[#57534E]">{t.admin.accuracyLabel}</p>
+                        <p className="mt-1 text-lg font-bold text-[#1C1917] tabular-nums">
+                          {studentDetail.student.accuracyPercent}%
+                        </p>
+                      </div>
+                      <div className="rounded-xl bg-[#FAF8F5] border border-[#E6DFD5] p-3">
+                        <p className="text-[#57534E]">{t.admin.fairScoreLabel}</p>
+                        <p className="mt-1 text-lg font-bold text-[#D9A62E] tabular-nums">
+                          {studentDetail.student.fairScore ?? studentDetail.student.performanceScore}%
+                        </p>
+                      </div>
+                      <div className="rounded-xl bg-[#FAF8F5] border border-[#E6DFD5] p-3">
+                        <p className="text-[#57534E]">{t.admin.quizzesCompleted}</p>
+                        <p className="mt-1 text-base font-bold text-[#1C1917] tabular-nums">
+                          {studentDetail.student.quizzesCompleted}
+                        </p>
+                      </div>
+                      <div className="rounded-xl bg-[#FAF8F5] border border-[#E6DFD5] p-3">
+                        <p className="text-[#57534E]">{t.admin.correctAnswers}</p>
+                        <p className="mt-1 text-base font-bold text-[#1C1917] tabular-nums">
+                          {studentDetail.student.correctAnswers}/{studentDetail.student.questionsAnswered}
+                        </p>
+                      </div>
+                      <div className="rounded-xl bg-[#FAF8F5] border border-[#E6DFD5] p-3">
+                        <p className="text-[#57534E]">{t.admin.teacherQuestions}</p>
+                        <p className="mt-1 text-base font-bold text-[#1C1917] tabular-nums">
+                          {studentDetail.student.teacherMessagesCount}
+                        </p>
+                      </div>
+                      <div className="rounded-xl bg-[#FAF8F5] border border-[#E6DFD5] p-3">
+                        <p className="text-[#57534E]">{t.admin.aiTutorTurns}</p>
+                        <p className="mt-1 text-base font-bold text-[#1C1917] tabular-nums">
+                          {studentDetail.student.aiTutorTurns}
+                        </p>
+                      </div>
                     </div>
-                  )}
-                </div>
-            </>
-            )}
+
+                    {/* Recent Quiz Attempts */}
+                    <div className="space-y-3 pt-2 border-t border-[#E6DFD5]">
+                      <div className="flex items-center gap-2">
+                        <BookOpen className="w-4 h-4 text-[#6B1118]" />
+                        <h4 className="text-sm font-bold text-[#1C1917] dark:text-[#F5EFE9]">
+                          {t.admin.recentAttemptsTitle}
+                        </h4>
+                      </div>
+
+                      {studentDetail.attempts.length === 0 ? (
+                        <p className="text-xs text-[#57534E] py-4 text-center">
+                          {t.admin.noStudentAttempts}
+                        </p>
+                      ) : (
+                        <div className="divide-y divide-[#E6DFD5] border border-[#E6DFD5] rounded-xl px-4">
+                          {studentDetail.attempts.map((a) => (
+                            <div
+                              key={a.id}
+                              className="py-3 flex items-center justify-between gap-3 text-xs sm:text-sm"
+                            >
+                              <div>
+                                <p className="font-semibold text-[#1C1917] dark:text-[#F5EFE9]">
+                                  {a.mode === 'all_chapters'
+                                    ? t.profile.allChaptersCombined
+                                    : a.mode === 'general'
+                                    ? t.profile.generalQuestionsLabel
+                                    : `${t.home.chapterWord} ${a.chapter_number}${
+                                        a.chapter_title ? `: ${a.chapter_title}` : ''
+                                      }`}
+                                </p>
+                                <p className="text-xs text-[#57534E] tabular-nums">
+                                  {formatUtcDateTime(a.created_at)}
+                                </p>
+                              </div>
+                              <div className="text-end tabular-nums flex items-center gap-2">
+                                <CheckCircle2 className="w-4 h-4 text-[#059669]" />
+                                <div>
+                                  <p className="font-bold text-[#6B1118]">{a.score_percent}%</p>
+                                  <p className="text-xs text-[#57534E]">
+                                    {a.correct_count}/{a.total_questions}
+                                  </p>
+                                </div>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </>
+                )}
+              </div>
+            </div>
           </div>
-        </div>
+        </PreviewPortal>
       )}
 
       {/* Restrict Student Modal */}
@@ -4547,166 +4742,178 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
 
       {/* Inspect & Edit User Profile Modal */}
       {editUserTarget && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          onClick={() => {
-            if (!editSaving) setEditUserTarget(null);
-          }}
-          className="fixed inset-0 z-50 bg-black/55 backdrop-blur-[2px] flex items-center justify-center p-4"
-        >
-          <form
-            onSubmit={handleSaveEditedUser}
-            onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-2xl bg-white dark:bg-[#1E1A1A] border border-[#E6DFD5] dark:border-[#342D2D] p-6 space-y-4 shadow-2xl"
+        <PreviewPortal>
+          <div
+            dir={dir}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="admin-edit-user-title"
+            onClick={() => {
+              if (!editSaving) setEditUserTarget(null);
+            }}
+            className="fixed inset-0 z-[9998] bg-black/60 backdrop-blur-sm flex items-center justify-center p-3 sm:p-6 overflow-hidden overscroll-contain"
           >
-            <div className="flex items-start justify-between gap-3 border-b border-[#E6DFD5] dark:border-[#342D2D] pb-3.5">
-              <div className="flex items-center gap-3 min-w-0">
-                <div className="relative shrink-0">
-                  <UserAvatar
-                    name={editUserTarget.name}
-                    avatarUrl={editUserTarget.avatar_url}
-                    sizeClass="w-12 h-12"
-                    textClass="text-base"
-                  />
-                  <span
-                    className={`absolute bottom-0 end-0 w-3 h-3 rounded-full ring-2 ring-white ${
-                      editUserTarget.online ? 'bg-[#059669]' : 'bg-[#A8A29E]'
-                    }`}
-                  />
+            <form
+              onSubmit={handleSaveEditedUser}
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-lg max-h-[90dvh] flex flex-col overflow-hidden rounded-2xl bg-white dark:bg-[#1E1A1A] border border-[#E6DFD5] dark:border-[#342D2D] shadow-2xl"
+            >
+              <header className="sticky top-0 z-10 flex items-center justify-between gap-3 border-b border-[#E6DFD5] dark:border-[#342D2D] bg-white/95 dark:bg-[#1E1A1A]/95 backdrop-blur px-5 py-3.5 shrink-0">
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="relative shrink-0">
+                    <UserAvatar
+                      name={editUserTarget.name}
+                      avatarUrl={editUserTarget.avatar_url}
+                      sizeClass="w-11 h-11"
+                      textClass="text-base"
+                    />
+                    <span
+                      className={`absolute bottom-0 end-0 w-3 h-3 rounded-full ring-2 ring-white dark:ring-[#1E1A1A] ${
+                        editUserTarget.online ? 'bg-[#059669]' : 'bg-[#A8A29E]'
+                      }`}
+                    />
+                  </div>
+                  <div className="min-w-0">
+                    <h3
+                      id="admin-edit-user-title"
+                      className="text-base font-bold text-[#1C1917] dark:text-[#F5EFE9] truncate"
+                    >
+                      {t.profile.inspectModalTitle}
+                    </h3>
+                    <p className="text-xs text-[#57534E] dark:text-[#B8AEA5] truncate">
+                      {editUserTarget.email}
+                    </p>
+                  </div>
                 </div>
-                <div className="min-w-0">
-                  <h3 className="text-base font-bold text-[#1C1917] dark:text-[#F5EFE9] truncate">
-                    {t.profile.inspectModalTitle}
-                  </h3>
-                  <p className="text-xs text-[#57534E] truncate">{editUserTarget.email}</p>
-                </div>
-              </div>
-              <button
-                type="button"
-                disabled={editSaving}
-                onClick={() => setEditUserTarget(null)}
-                aria-label={t.admin.closeBtn}
-                className="p-1 text-[#57534E] hover:text-[#1C1917] cursor-pointer"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            {editUserTarget.created_at && (
-              <div className="flex flex-wrap items-center gap-3 text-[11px] text-[#57534E] bg-[#FAF8F5] border border-[#E6DFD5] rounded-xl px-3 py-2">
-                {editUserTarget.source && (
-                  <span>
-                    {t.profile.sourceLabel}:{' '}
-                    <strong className="uppercase">{editUserTarget.source}</strong>
-                  </span>
-                )}
-                <span>
-                  {t.profile.joinedLabel}: {formatUtcDate(editUserTarget.created_at)}
-                </span>
-                {editUserTarget.lastLoginAt && (
-                  <span>
-                    {t.admin.lastLogin}: {formatUtcDateTime(editUserTarget.lastLoginAt)}
-                  </span>
-                )}
-              </div>
-            )}
-
-            {editError && (
-              <div className="rounded-xl border border-[#DC2626]/30 bg-[#FEF2F2] px-3 py-2 text-xs text-[#991B1B]">
-                {editError}
-              </div>
-            )}
-
-            <div className="space-y-3">
-              <div>
-                <label className="block text-xs font-semibold text-[#1C1917] dark:text-[#F5EFE9] mb-1">
-                  {t.profile.fullName}
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={editName}
-                  onChange={(e) => setEditName(e.target.value)}
-                  className="w-full rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] px-3.5 py-2 text-sm text-[#1C1917]"
-                />
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-semibold text-[#1C1917] dark:text-[#F5EFE9] mb-1">
-                    {t.profile.gradeFocus}
-                  </label>
-                  <input
-                    type="text"
-                    value={editGrade}
-                    onChange={(e) => setEditGrade(e.target.value)}
-                    className="w-full rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] px-3.5 py-2 text-sm text-[#1C1917]"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-[#1C1917] dark:text-[#F5EFE9] mb-1">
-                    {t.profile.birthdayLabel}
-                  </label>
-                  <input
-                    type="date"
-                    dir="ltr"
-                    max={new Date().toISOString().split('T')[0]}
-                    value={editBirthday}
-                    onChange={(e) => setEditBirthday(e.target.value)}
-                    className="w-full rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] px-3.5 py-2 text-sm text-[#1C1917]"
-                  />
-                </div>
-              </div>
-
-              <div>
-                <label className="block text-xs font-semibold text-[#1C1917] dark:text-[#F5EFE9] mb-1">
-                  {t.profile.roleLabel}
-                </label>
-                <select
-                  value={editRole}
-                  disabled={isProtectedUser(editUserTarget)}
-                  onChange={(e) => setEditRole(e.target.value as 'student' | 'teacher')}
-                  className="w-full rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] px-3.5 py-2 text-sm text-[#1C1917] disabled:opacity-60"
+                <button
+                  type="button"
+                  disabled={editSaving}
+                  onClick={() => setEditUserTarget(null)}
+                  aria-label={t.admin.closeBtn}
+                  title={t.admin.closeBtn}
+                  className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] rounded-xl border border-[#E6DFD5] dark:border-[#342D2D] bg-[#FAF8F5] dark:bg-[#272222] text-[#1C1917] dark:text-[#F5EFE9] hover:border-[#6B1118] cursor-pointer disabled:opacity-50 shrink-0"
                 >
-                  <option value="student">{t.profile.studentTag}</option>
-                  <option value="teacher">{t.profile.adminTeacherTag}</option>
-                </select>
-              </div>
+                  <X className="w-5 h-5" />
+                </button>
+              </header>
 
-              <div>
-                <label className="block text-xs font-semibold text-[#1C1917] dark:text-[#F5EFE9] mb-1">
-                  {t.profile.bio}
-                </label>
-                <textarea
-                  rows={2}
-                  value={editBio}
-                  onChange={(e) => setEditBio(e.target.value)}
-                  className="w-full rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] px-3.5 py-2 text-sm text-[#1C1917]"
-                />
-              </div>
-            </div>
+              <div className="flex-1 min-h-0 overflow-y-auto p-5 sm:p-6 space-y-4">
+                {editUserTarget.created_at && (
+                  <div className="flex flex-wrap items-center gap-3 text-[11px] text-[#57534E] bg-[#FAF8F5] border border-[#E6DFD5] rounded-xl px-3 py-2">
+                    {editUserTarget.source && (
+                      <span>
+                        {t.profile.sourceLabel}:{' '}
+                        <strong className="uppercase">{editUserTarget.source}</strong>
+                      </span>
+                    )}
+                    <span>
+                      {t.profile.joinedLabel}: {formatUtcDate(editUserTarget.created_at)}
+                    </span>
+                    {editUserTarget.lastLoginAt && (
+                      <span>
+                        {t.admin.lastLogin}: {formatUtcDateTime(editUserTarget.lastLoginAt)}
+                      </span>
+                    )}
+                  </div>
+                )}
 
-            <div className="flex items-center justify-end gap-2.5 pt-2">
-              <button
-                type="button"
-                disabled={editSaving}
-                onClick={() => setEditUserTarget(null)}
-                className="rounded-xl border border-[#E6DFD5] px-4 py-2 text-xs font-semibold text-[#57534E] hover:text-[#1C1917] cursor-pointer min-h-[40px]"
-              >
-                {t.admin.closeBtn}
-              </button>
-              <button
-                type="submit"
-                disabled={editSaving || !editName.trim()}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-[#6B1118] px-4 py-2 text-xs font-semibold text-white hover:bg-[#530D12] disabled:opacity-50 cursor-pointer min-h-[40px]"
-              >
-                <Save className="w-4 h-4 text-[#E5B742]" />
-                <span>{editSaving ? t.profile.saving : t.admin.saveProfileBtn}</span>
-              </button>
-            </div>
-          </form>
-        </div>
+                {editError && (
+                  <div className="rounded-xl border border-[#DC2626]/30 bg-[#FEF2F2] px-3 py-2 text-xs text-[#991B1B]">
+                    {editError}
+                  </div>
+                )}
+
+                <div className="space-y-3">
+                  <div>
+                    <label className="block text-xs font-semibold text-[#1C1917] dark:text-[#F5EFE9] mb-1">
+                      {t.profile.fullName}
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={editName}
+                      onChange={(e) => setEditName(e.target.value)}
+                      className="w-full rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] px-3.5 py-2 text-sm text-[#1C1917]"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-semibold text-[#1C1917] dark:text-[#F5EFE9] mb-1">
+                        {t.profile.gradeFocus}
+                      </label>
+                      <input
+                        type="text"
+                        value={editGrade}
+                        onChange={(e) => setEditGrade(e.target.value)}
+                        className="w-full rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] px-3.5 py-2 text-sm text-[#1C1917]"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-[#1C1917] dark:text-[#F5EFE9] mb-1">
+                        {t.profile.birthdayLabel}
+                      </label>
+                      <input
+                        type="date"
+                        dir="ltr"
+                        max={new Date().toISOString().split('T')[0]}
+                        value={editBirthday}
+                        onChange={(e) => setEditBirthday(e.target.value)}
+                        className="w-full rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] px-3.5 py-2 text-sm text-[#1C1917]"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-[#1C1917] dark:text-[#F5EFE9] mb-1">
+                      {t.profile.roleLabel}
+                    </label>
+                    <select
+                      value={editRole}
+                      disabled={isProtectedUser(editUserTarget)}
+                      onChange={(e) => setEditRole(e.target.value as 'student' | 'teacher')}
+                      className="w-full rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] px-3.5 py-2 text-sm text-[#1C1917] disabled:opacity-60"
+                    >
+                      <option value="student">{t.profile.studentTag}</option>
+                      <option value="teacher">{t.profile.adminTeacherTag}</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-[#1C1917] dark:text-[#F5EFE9] mb-1">
+                      {t.profile.bio}
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={editBio}
+                      onChange={(e) => setEditBio(e.target.value)}
+                      className="w-full rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] px-3.5 py-2 text-sm text-[#1C1917]"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-[#E6DFD5] dark:border-[#342D2D]">
+                  <button
+                    type="button"
+                    disabled={editSaving}
+                    onClick={() => setEditUserTarget(null)}
+                    className="rounded-xl border border-[#E6DFD5] px-4 py-2 text-xs font-semibold text-[#57534E] hover:text-[#1C1917] cursor-pointer min-h-[40px]"
+                  >
+                    {t.admin.closeBtn}
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={editSaving || !editName.trim()}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-[#6B1118] px-4 py-2 text-xs font-semibold text-white hover:bg-[#530D12] disabled:opacity-50 cursor-pointer min-h-[40px]"
+                  >
+                    <Save className="w-4 h-4 text-[#E5B742]" />
+                    <span>{editSaving ? t.profile.saving : t.admin.saveProfileBtn}</span>
+                  </button>
+                </div>
+              </div>
+            </form>
+          </div>
+        </PreviewPortal>
       )}
     </div>
   );

@@ -1759,18 +1759,40 @@ async function compactAvatarToBase64(rawBuffer: Buffer, mimeType: string): Promi
   if (mimeType === 'image/svg+xml') {
     throw new Error('SVG files are not allowed for profile pictures. Please upload PNG, JPG, or WebP.');
   }
+  const MAX_RAW_BYTES = 130 * 1024; // ~174k chars base64 data URI (safely under Firestore 200k rule)
   try {
-    const compacted = await sharp(rawBuffer)
+    const attempts: Array<{ size: number; quality: number }> = [
+      { size: 256, quality: 80 },
+      { size: 224, quality: 68 },
+      { size: 192, quality: 56 },
+      { size: 160, quality: 50 },
+    ];
+    for (const step of attempts) {
+      const compacted = await sharp(rawBuffer)
+        .rotate()
+        .resize(step.size, step.size, { fit: 'cover', position: 'attention' })
+        .webp({ quality: step.quality })
+        .toBuffer();
+      if (compacted.length <= MAX_RAW_BYTES) {
+        return `data:image/webp;base64,${compacted.toString('base64')}`;
+      }
+    }
+    const jpegFallback = await sharp(rawBuffer)
       .rotate()
-      .resize(256, 256, { fit: 'cover', position: 'attention' })
-      .webp({ quality: 80 })
+      .resize(160, 160, { fit: 'cover', position: 'attention' })
+      .jpeg({ quality: 65 })
       .toBuffer();
-    return `data:image/webp;base64,${compacted.toString('base64')}`;
-  } catch {
-    if (rawBuffer.length <= 512 * 1024) {
+    if (jpegFallback.length <= MAX_RAW_BYTES) {
+      return `data:image/jpeg;base64,${jpegFallback.toString('base64')}`;
+    }
+    throw new Error('Image could not be compressed small enough. Please choose another photo.');
+  } catch (err) {
+    if (rawBuffer.length <= MAX_RAW_BYTES) {
       return `data:${mimeType};base64,${rawBuffer.toString('base64')}`;
     }
-    throw new Error('Could not process this image file. Please try a standard PNG or JPG photo.');
+    throw err instanceof Error && err.message.includes('compressed')
+      ? err
+      : new Error('Could not process this image file. Please try a standard PNG or JPG photo.');
   }
 }
 
@@ -3510,6 +3532,20 @@ async function startServer() {
       .get(user.id) as DbUserRow;
     checkpointDatabase();
     writeRecoverySnapshotSync('profile-update');
+    broadcastAdminDashboard();
+    broadcastToAdmins({ type: 'admin:users_updated' });
+    broadcastToAllUsers({ type: 'leaderboard:update', payload: { userId: user.id } });
+    broadcastToAllUsers({
+      type: 'community:presence',
+      payload: {
+        userId: user.id,
+        online: true,
+        name: updatedRow.name,
+        grade: updatedRow.grade || '',
+        avatar_url: updatedRow.avatar_url || '',
+        bio: updatedRow.bio || '',
+      },
+    });
 
     res.json({
       user: serializeAuthUser(updatedRow),
@@ -3574,6 +3610,18 @@ async function startServer() {
         .prepare(`SELECT ${USER_SELECT_COLS} FROM users WHERE id = ?`)
         .get(user.id) as DbUserRow;
       broadcastAdminDashboard();
+      broadcastToAdmins({ type: 'admin:users_updated' });
+      broadcastToAllUsers({ type: 'leaderboard:update', payload: { userId: user.id } });
+      broadcastToAllUsers({
+        type: 'community:presence',
+        payload: {
+          userId: user.id,
+          online: true,
+          name: updatedRow.name,
+          grade: updatedRow.grade || '',
+          avatar_url: updatedRow.avatar_url || '',
+        },
+      });
       checkpointDatabase();
       writeRecoverySnapshotSync('avatar-update');
 
@@ -3602,6 +3650,18 @@ async function startServer() {
       .prepare(`SELECT ${USER_SELECT_COLS} FROM users WHERE id = ?`)
       .get(user.id) as DbUserRow;
     broadcastAdminDashboard();
+    broadcastToAdmins({ type: 'admin:users_updated' });
+    broadcastToAllUsers({ type: 'leaderboard:update', payload: { userId: user.id } });
+    broadcastToAllUsers({
+      type: 'community:presence',
+      payload: {
+        userId: user.id,
+        online: true,
+        name: updatedRow.name,
+        grade: updatedRow.grade || '',
+        avatar_url: '',
+      },
+    });
     checkpointDatabase();
     writeRecoverySnapshotSync('avatar-remove');
 
@@ -4142,6 +4202,19 @@ async function startServer() {
     const updated = db
       .prepare(`SELECT ${USER_SELECT_COLS} FROM users WHERE id = ?`)
       .get(targetId) as DbUserRow;
+    const targetOnline = isUserOnline(updated.id);
+    broadcastToAllUsers({ type: 'leaderboard:update', payload: { userId: targetId } });
+    broadcastToAllUsers({
+      type: 'community:presence',
+      payload: {
+        userId: targetId,
+        online: targetOnline,
+        name: updated.name,
+        grade: updated.grade || '',
+        avatar_url: updated.avatar_url || '',
+        bio: updated.bio || '',
+      },
+    });
 
     res.json({
       ok: true,

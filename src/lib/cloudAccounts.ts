@@ -327,6 +327,7 @@ function clampStr(raw: unknown, maxLen: number): string {
 function sanitizeAvatarForFirestore(raw: unknown): string {
   const s = typeof raw === 'string' ? raw.trim() : '';
   if (!s) return '';
+  if (/^blob:/i.test(s)) return '';
   if (s.length > 200000) return '';
   return s;
 }
@@ -1246,6 +1247,9 @@ export async function syncCurrentUserToFirestore(
 
   const safeName = clampStr(appUser.name || fbUser.displayName || 'Grade 9 User', 120);
   const safeValidName = safeName.length >= 2 ? safeName : 'Grade 9 User';
+  if ((fbUser.displayName || '').trim() !== safeValidName) {
+    void updateProfile(fbUser, { displayName: safeValidName }).catch(() => {});
+  }
   const safeGrade = clampStr(appUser.grade || '', 40);
   const safeBio = clampStr(appUser.bio || '', 500);
   const safeBirthday = clampStr(appUser.birthday || '', 20);
@@ -2066,10 +2070,18 @@ function buildMergedCloudAccountsPool(
       const isMain = email === MAIN_ADMIN_EMAIL || prev.email === MAIN_ADMIN_EMAIL;
       const isGenericName = (n?: string) =>
         !n || n === 'Grade 9 Student' || n.startsWith('Student ');
+      const prevTs = Math.max(Number(prev.updated_at_ms || 0), parseTimestampMs(prev.lastActiveAt));
+      const acctTs = Math.max(Number(acct.updated_at_ms || 0), parseTimestampMs(acct.lastActiveAt));
+      const acctIsFresher = acctTs >= prevTs;
       const safeName =
-        !isGenericName(acct.name) && (isGenericName(prev.name) || acct.name.length >= prev.name.length)
+        !isGenericName(acct.name) && (isGenericName(prev.name) || acctIsFresher)
           ? acct.name
           : prev.name || acct.name || 'Grade 9 Student';
+      const resolvedAvatar = acctIsFresher
+        ? acct.avatarUrl !== undefined
+          ? acct.avatarUrl
+          : prev.avatarUrl || ''
+        : prev.avatarUrl || acct.avatarUrl || '';
 
       mergedByKey.set(key, {
         ...prev,
@@ -2080,10 +2092,10 @@ function buildMergedCloudAccountsPool(
         email: email || prev.email,
         role: isMain || prev.role === 'teacher' || acct.role === 'teacher' ? 'teacher' : 'student',
         isAdmin: isMain || Boolean(prev.isAdmin || acct.isAdmin),
-        grade: prev.grade || acct.grade || 'Grade 9',
-        bio: prev.bio || acct.bio || '',
-        birthday: prev.birthday || acct.birthday || '',
-        avatarUrl: prev.avatarUrl || acct.avatarUrl || '',
+        grade: acctIsFresher ? (acct.grade ?? prev.grade ?? 'Grade 9') : (prev.grade || acct.grade || 'Grade 9'),
+        bio: acctIsFresher ? (acct.bio ?? prev.bio ?? '') : (prev.bio || acct.bio || ''),
+        birthday: acctIsFresher ? (acct.birthday ?? prev.birthday ?? '') : (prev.birthday || acct.birthday || ''),
+        avatarUrl: resolvedAvatar,
         isRestricted: !isMain && Boolean(prev.isRestricted || acct.isRestricted),
         restrictionReason: prev.restrictionReason || acct.restrictionReason || '',
         totalPoints: Math.max(mergedTotal, mergedQuizPts + mergedActPts),
@@ -2836,7 +2848,7 @@ export function subscribeCloudRegisteredUsersAsAdmin(
     const emailToKey = new Map<string, string>();
     const uidToKey = new Map<string, string>();
 
-    const upsert = (acct: CloudRegisteredAccount) => {
+    const upsert = (acct: CloudRegisteredAccount, sourceRank = 0) => {
       const em = clampStr(acct.email || '', 180).toLowerCase();
       const uid = clampStr(acct.uid || '', 128);
       const key =
@@ -2848,23 +2860,41 @@ export function subscribeCloudRegisteredUsersAsAdmin(
       if (!existing) {
         byKey.set(key, { ...acct });
       } else {
+        const existingTs = Math.max(
+          Number(existing.updated_at_ms || 0),
+          parseTimestampMs(existing.lastActiveAt)
+        );
+        const acctTs = Math.max(
+          Number(acct.updated_at_ms || 0),
+          parseTimestampMs(acct.lastActiveAt)
+        );
+        const acctFresher = sourceRank === 0 && acctTs > existingTs;
         byKey.set(key, {
           ...existing,
           uid: existing.uid || acct.uid,
           accountKey: acct.accountKey || existing.accountKey,
           email: existing.email || em,
-          grade: existing.grade || acct.grade,
-          bio: existing.bio || acct.bio,
-          birthday: existing.birthday || acct.birthday,
-          avatarUrl: existing.avatarUrl || acct.avatarUrl,
+          name: acctFresher && acct.name ? acct.name : existing.name || acct.name,
+          grade: acctFresher ? acct.grade || existing.grade : existing.grade || acct.grade,
+          bio: acctFresher ? acct.bio ?? existing.bio : existing.bio || acct.bio,
+          birthday: acctFresher
+            ? acct.birthday ?? existing.birthday
+            : existing.birthday || acct.birthday,
+          avatarUrl: acctFresher
+            ? acct.avatarUrl !== undefined
+              ? acct.avatarUrl
+              : existing.avatarUrl
+            : existing.avatarUrl !== undefined
+            ? existing.avatarUrl
+            : acct.avatarUrl,
         });
       }
       if (em) emailToKey.set(em, key);
       if (uid) uidToKey.set(uid, key);
     };
 
-    for (const u of usersDocs) upsert(u);
-    for (const a of accountDocs) upsert(a);
+    for (const u of usersDocs) upsert(u, 1);
+    for (const a of accountDocs) upsert(a, 0);
 
     const merged = Array.from(byKey.values());
     void backfillMissingLeaderboardEntriesAsAdmin(merged).catch((err) =>
@@ -3085,6 +3115,23 @@ export async function updateCloudUserAsAdmin(params: {
             },
             { merge: true }
           ).catch(() => {});
+        }
+
+        if (nextRole === 'student' && !nextAdmin) {
+          const lbRef = doc(db, 'leaderboard_entries', targetUid);
+          const lbSnap = await getDoc(lbRef).catch(() => null);
+          if (lbSnap && lbSnap.exists()) {
+            await setDoc(
+              lbRef,
+              {
+                name: validName,
+                grade: clampStr(params.grade !== undefined ? params.grade : d.grade, 40),
+                updated_at_ms: Date.now(),
+                updatedAt: serverTimestamp(),
+              },
+              { merge: true }
+            ).catch(() => {});
+          }
         }
       }
       clearCloudError('admin_user_update');

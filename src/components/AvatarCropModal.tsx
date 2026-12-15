@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Check, Crop, RotateCw, RotateCcw, X, ZoomIn, ZoomOut } from 'lucide-react';
 import { useLanguage } from '../contexts/LanguageContext';
+import { useModalScrollLock } from '../lib/modalScrollLock';
+import { PreviewPortal } from './PreviewModalShell';
 
 interface AvatarCropModalProps {
   file: File;
@@ -43,6 +45,8 @@ export const AvatarCropModal: React.FC<AvatarCropModalProps> = ({
   const [rotation, setRotation] = useState<0 | 90 | 180 | 270>(0);
   const [offset, setOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [exporting, setExporting] = useState(false);
+
+  useModalScrollLock(true);
 
   const getGeometry = useCallback(
     (img: HTMLImageElement, nextZoom: number, nextRotation: 0 | 90 | 180 | 270) => {
@@ -308,48 +312,52 @@ export const AvatarCropModal: React.FC<AvatarCropModalProps> = ({
   const disabled = busy || exporting;
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="avatar-crop-title"
-      dir={dir}
-      onClick={() => {
-        if (!disabled) onCancel();
-      }}
-      className="fixed inset-0 z-50 bg-black/65 backdrop-blur-[2px] flex items-center justify-center p-4"
-    >
+    <PreviewPortal>
       <div
-        onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-md rounded-2xl bg-white dark:bg-[#1E1A1A] border border-[#E6DFD5] dark:border-[#342D2D] p-5 sm:p-6 space-y-4 shadow-2xl"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="avatar-crop-title"
+        dir={dir}
+        onClick={() => {
+          if (!disabled) onCancel();
+        }}
+        className="fixed inset-0 z-[9998] bg-black/65 backdrop-blur-sm flex items-center justify-center p-3 sm:p-6 overflow-hidden overscroll-contain"
       >
-        {/* Header */}
-        <div className="flex items-start justify-between gap-3 border-b border-[#E6DFD5] dark:border-[#342D2D] pb-3.5">
-          <div className="flex items-start gap-2.5 min-w-0">
-            <div className="w-9 h-9 rounded-xl bg-[#F9EFF0] dark:bg-[#2B2022] border border-[#E6DFD5] dark:border-[#3A2E2E] flex items-center justify-center shrink-0">
-              <Crop className="w-4 h-4 text-[#6B1118] dark:text-[#E5B742]" />
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className="w-full max-w-md max-h-[90dvh] flex flex-col overflow-hidden rounded-2xl bg-white dark:bg-[#1E1A1A] border border-[#E6DFD5] dark:border-[#342D2D] shadow-2xl"
+        >
+          {/* Sticky Header */}
+          <header className="sticky top-0 z-10 flex items-center justify-between gap-3 border-b border-[#E6DFD5] dark:border-[#342D2D] bg-white/95 dark:bg-[#1E1A1A]/95 backdrop-blur px-5 py-3.5 shrink-0">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <div className="w-9 h-9 rounded-xl bg-[#F9EFF0] dark:bg-[#2B2022] border border-[#E6DFD5] dark:border-[#3A2E2E] flex items-center justify-center shrink-0">
+                <Crop className="w-4 h-4 text-[#6B1118] dark:text-[#E5B742]" />
+              </div>
+              <div className="min-w-0">
+                <h3
+                  id="avatar-crop-title"
+                  className="text-base font-bold text-[#1C1917] dark:text-[#F5EFE9] truncate"
+                >
+                  {t.profile.cropModalTitle}
+                </h3>
+                <p className="text-xs text-[#57534E] dark:text-[#B8AEA5] mt-0.5 truncate">
+                  {t.profile.cropModalSub}
+                </p>
+              </div>
             </div>
-            <div className="min-w-0">
-              <h3
-                id="avatar-crop-title"
-                className="text-base font-bold text-[#1C1917] dark:text-[#F5EFE9]"
-              >
-                {t.profile.cropModalTitle}
-              </h3>
-              <p className="text-xs text-[#57534E] dark:text-[#B8AEA5] mt-0.5">
-                {t.profile.cropModalSub}
-              </p>
-            </div>
-          </div>
-          <button
-            type="button"
-            disabled={disabled}
-            onClick={onCancel}
-            aria-label={t.profile.cancel}
-            className="p-1.5 rounded-lg text-[#57534E] hover:text-[#1C1917] dark:text-[#B8AEA5] dark:hover:text-white cursor-pointer disabled:opacity-50"
-          >
-            <X className="w-5 h-5" />
-          </button>
-        </div>
+            <button
+              type="button"
+              disabled={disabled}
+              onClick={onCancel}
+              aria-label={t.profile.cancel}
+              title={t.profile.cancel}
+              className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] rounded-xl border border-[#E6DFD5] dark:border-[#342D2D] bg-[#FAF8F5] dark:bg-[#272222] text-[#1C1917] dark:text-[#F5EFE9] hover:border-[#6B1118] cursor-pointer disabled:opacity-50 shrink-0"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </header>
+
+          <div className="flex-1 min-h-0 overflow-y-auto p-5 sm:p-6 space-y-4">
 
         {/* Interactive Crop Canvas */}
         {loadError ? (
@@ -446,17 +454,19 @@ export const AvatarCropModal: React.FC<AvatarCropModalProps> = ({
           >
             {t.profile.cancel}
           </button>
-          <button
-            type="button"
-            disabled={!imageReady || Boolean(loadError) || disabled}
-            onClick={() => void handleConfirm()}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-[#6B1118] px-4 py-2 text-xs font-semibold text-white hover:bg-[#530D12] disabled:opacity-50 cursor-pointer min-h-[40px]"
-          >
-            <Check className="w-4 h-4 text-[#E5B742]" />
-            <span>{disabled ? t.profile.uploadingAvatar : t.profile.applyCropUploadBtn}</span>
-          </button>
+            <button
+              type="button"
+              disabled={!imageReady || Boolean(loadError) || disabled}
+              onClick={() => void handleConfirm()}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[#6B1118] px-4 py-2 text-xs font-semibold text-white hover:bg-[#530D12] disabled:opacity-50 cursor-pointer min-h-[40px]"
+            >
+              <Check className="w-4 h-4 text-[#E5B742]" />
+              <span>{disabled ? t.profile.uploadingAvatar : t.profile.applyCropUploadBtn}</span>
+            </button>
+          </div>
+          </div>
         </div>
       </div>
-    </div>
+    </PreviewPortal>
   );
 };

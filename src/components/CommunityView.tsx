@@ -48,6 +48,7 @@ import {
   CommunityReactionType,
   User,
 } from '../types';
+import { StudentProfileModal, type StudentProfileModalData } from './StudentProfileModal';
 import { UserAvatar } from './UserAvatar';
 import {
   formatRelativeLastActive,
@@ -139,6 +140,7 @@ export const CommunityView: React.FC<CommunityViewProps> = ({
   const [peerSearch, setPeerSearch] = useState('');
   const [peerStatusFilter, setPeerStatusFilter] = useState<'all' | 'online' | 'offline'>('all');
   const [relativeNowMs, setRelativeNowMs] = useState<number>(() => Date.now());
+  const [selectedProfilePeer, setSelectedProfilePeer] = useState<CommunityPeer | null>(null);
 
   // Feed State
   const [posts, setPosts] = useState<CommunityPost[]>([]);
@@ -422,6 +424,61 @@ export const CommunityView: React.FC<CommunityViewProps> = ({
     const { type, payload } = liveEvent;
 
     if (type === 'community:presence') {
+      const p = payload as
+        | {
+            userId?: number;
+            online?: boolean;
+            name?: string;
+            grade?: string;
+            avatar_url?: string;
+            bio?: string;
+          }
+        | undefined;
+      if (p?.userId) {
+        const hasName = typeof p.name === 'string' && p.name.trim().length > 0;
+        const cleanName = hasName ? p.name!.trim() : undefined;
+        const hasAvatar = p.avatar_url !== undefined;
+        setPeers((prev) =>
+          prev.map((peer) =>
+            peer.id === p.userId
+              ? {
+                  ...peer,
+                  ...(p.online !== undefined ? { online: Boolean(p.online) } : {}),
+                  ...(cleanName ? { name: cleanName } : {}),
+                  ...(typeof p.grade === 'string' ? { grade: p.grade } : {}),
+                  ...(hasAvatar ? { avatar_url: p.avatar_url || '' } : {}),
+                  ...(typeof p.bio === 'string' ? { bio: p.bio } : {}),
+                }
+              : peer
+          )
+        );
+        if (cleanName || hasAvatar) {
+          setPosts((prev) =>
+            prev.map((post) => ({
+              ...post,
+              ...(post.author_id === p.userId
+                ? {
+                    ...(cleanName ? { author_name: cleanName } : {}),
+                    ...(hasAvatar ? { author_avatar_url: p.avatar_url || '' } : {}),
+                  }
+                : {}),
+              comments: post.comments.map((c) =>
+                c.author_id === p.userId
+                  ? {
+                      ...c,
+                      ...(cleanName ? { author_name: cleanName } : {}),
+                      ...(hasAvatar ? { author_avatar_url: p.avatar_url || '' } : {}),
+                    }
+                  : c
+              ),
+            }))
+          );
+          void fetchPosts();
+        }
+      }
+      void fetchPeers();
+      void fetchDmThreads();
+    } else if (type === 'leaderboard:update' || type === 'admin:users_updated') {
       void fetchPeers();
       void fetchDmThreads();
     } else if (type === 'community:post:created') {
@@ -1686,9 +1743,13 @@ export const CommunityView: React.FC<CommunityViewProps> = ({
                 return (
                   <div
                     key={peer.id}
-                    className="rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] p-4 flex items-center justify-between gap-3"
+                    className="rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] p-4 flex items-center justify-between gap-3 hover:border-[#6B1118]/45 transition-colors"
                   >
-                    <div className="flex items-center gap-3 min-w-0">
+                    <button
+                      type="button"
+                      onClick={() => setSelectedProfilePeer(peer)}
+                      className="flex items-center gap-3 min-w-0 flex-1 text-start cursor-pointer"
+                    >
                       <div className="relative shrink-0">
                         {renderAvatar(peer.name, peer.avatar_url, 'w-11 h-11')}
                         <span
@@ -1742,7 +1803,7 @@ export const CommunityView: React.FC<CommunityViewProps> = ({
                           </p>
                         )}
                       </div>
-                    </div>
+                    </button>
 
                     {!isSelf && (
                       <div className="flex items-center gap-1.5 shrink-0">
@@ -2667,6 +2728,51 @@ export const CommunityView: React.FC<CommunityViewProps> = ({
           </form>
         </div>
       )}
+
+      {selectedProfilePeer && (() => {
+        const matchedLb = statsLeaderboard.find(
+          (entry) =>
+            entry.userId === selectedProfilePeer.id ||
+            entry.name.trim().toLowerCase() === selectedProfilePeer.name.trim().toLowerCase()
+        );
+        const modalStudent: StudentProfileModalData = {
+          userId: selectedProfilePeer.id,
+          name: selectedProfilePeer.name,
+          grade: selectedProfilePeer.grade,
+          bio: selectedProfilePeer.bio,
+          avatar_url: selectedProfilePeer.avatar_url,
+          role: selectedProfilePeer.role,
+          isAdmin: selectedProfilePeer.isAdmin,
+          online: selectedProfilePeer.online,
+          lastActiveAt: selectedProfilePeer.lastActiveAt || matchedLb?.lastActiveAt,
+          lastLoginAt: selectedProfilePeer.lastLoginAt,
+          rank: matchedLb?.rank ?? null,
+          badge: matchedLb?.badge ?? null,
+          fairScore: matchedLb?.fairScore,
+          totalPoints: matchedLb?.totalPoints,
+          quizPoints: matchedLb?.quizPoints,
+          activityPoints: matchedLb?.activityPoints,
+          accuracyPercent: matchedLb?.accuracyPercent,
+          avgScorePercent: matchedLb?.avgScorePercent,
+          bestScorePercent: matchedLb?.bestScorePercent,
+          quizzesCompleted: matchedLb?.quizzesCompleted,
+          correctAnswers: matchedLb?.correctAnswers,
+          questionsAnswered: matchedLb?.questionsAnswered,
+          activityScore: matchedLb?.activityScore,
+          isCurrentUser: selectedProfilePeer.id === user.id,
+        };
+        return (
+          <StudentProfileModal
+            student={modalStudent}
+            onClose={() => setSelectedProfilePeer(null)}
+            onMessage={
+              selectedProfilePeer.id !== user.id
+                ? () => openDirectChat(selectedProfilePeer.id)
+                : undefined
+            }
+          />
+        );
+      })()}
     </div>
   );
 };

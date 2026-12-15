@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { User as UserIcon } from 'lucide-react';
+import { sanitizePortableAvatarUrl } from '../utils/avatarCompact';
 
 export function getUserInitials(name?: string | null): string {
   const cleaned = String(name || '').trim();
@@ -41,7 +42,7 @@ export const UserAvatar: React.FC<UserAvatarProps> = ({
   borderClass = 'border border-[#E6DFD5]',
   className = '',
 }) => {
-  const normalizedUrl = typeof avatarUrl === 'string' ? avatarUrl.trim() : '';
+  const normalizedUrl = sanitizePortableAvatarUrl(avatarUrl);
   const [imgFailed, setImgFailed] = useState(false);
 
   useEffect(() => {
