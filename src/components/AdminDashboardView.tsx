@@ -75,7 +75,15 @@ import {
 import { PreviewPortal } from './PreviewModalShell';
 import { ScientificText } from './ScientificText';
 import { UserAvatar } from './UserAvatar';
-import { formatUtcDate, formatUtcDateTime } from '../utils/dateFormat';
+import {
+  SEVEN_DAYS_MS,
+  formatRelativeLastActive,
+  formatUtcDate,
+  formatUtcDateTime,
+  isExcludedTestAccount,
+  pickMostRecentTimestampString,
+  resolveMostRecentActivityMs,
+} from '../utils/dateFormat';
 import {
   compareStudentsByActivity,
   compareStudentsByFairRank,
@@ -200,16 +208,8 @@ function mergeAdminUserLists(
 
     if (existingIdx !== undefined) {
       const cur = merged[existingIdx];
-      const bestLastActive =
-        [cur.lastActiveAt, c.lastActiveAt]
-          .filter((v): v is string => Boolean(v && v.trim()))
-          .sort()
-          .pop() || '';
-      const bestLastLogin =
-        [cur.lastLoginAt, c.lastLoginAt]
-          .filter((v): v is string => Boolean(v && v.trim()))
-          .sort()
-          .pop() || '';
+      const bestLastActive = pickMostRecentTimestampString(cur.lastActiveAt, c.lastActiveAt);
+      const bestLastLogin = pickMostRecentTimestampString(cur.lastLoginAt, c.lastLoginAt);
 
       const nextQuizPts = Math.max(cur.quizPoints || 0, c.quizPoints || 0);
       const nextActPts = Math.max(cur.activityPoints || 0, c.activityPoints || 0);
@@ -280,6 +280,14 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
 }) => {
   const { language, t, dir } = useLanguage();
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const [relativeNowMs, setRelativeNowMs] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setRelativeNowMs(Date.now());
+    }, 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   const {
     snapshot: storeSnapshot,
@@ -1651,16 +1659,8 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
           avatar_url: cur.avatar_url || u.avatar_url || '',
           online: Boolean(cur.online || u.online),
           currentSection: cur.currentSection || u.currentSection || '',
-          lastActiveAt:
-            [cur.lastActiveAt, u.lastActiveAt]
-              .filter((v): v is string => Boolean(v && v.trim()))
-              .sort()
-              .pop() || '',
-          lastLoginAt:
-            [cur.lastLoginAt, u.lastLoginAt]
-              .filter((v): v is string => Boolean(v && v.trim()))
-              .sort()
-              .pop() || '',
+          lastActiveAt: pickMostRecentTimestampString(cur.lastActiveAt, u.lastActiveAt),
+          lastLoginAt: pickMostRecentTimestampString(cur.lastLoginAt, u.lastLoginAt),
           isRestricted: Boolean(cur.isRestricted || u.isRestricted),
           restrictionReason: cur.restrictionReason || u.restrictionReason || '',
           quizzesCompleted: reconciled.quizzesCompleted,
@@ -1739,8 +1739,27 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   }, [effectiveSnapshot?.students, registeredUsers]);
 
   const activeStudents = useMemo(
-    () => allStudents.filter((s) => Boolean(s.online)),
-    [allStudents]
+    () =>
+      allStudents
+        .filter((s) => {
+          if (isExcludedTestAccount(s.name, s.email)) return false;
+          if (s.online) return true;
+          const lastSeenMs = resolveMostRecentActivityMs(s.lastActiveAt, s.lastLoginAt);
+          return lastSeenMs > 0 && relativeNowMs - lastSeenMs <= SEVEN_DAYS_MS;
+        })
+        .sort((a, b) => {
+          if (Boolean(a.online) !== Boolean(b.online)) return a.online ? -1 : 1;
+          const bSeen = resolveMostRecentActivityMs(b.lastActiveAt, b.lastLoginAt);
+          const aSeen = resolveMostRecentActivityMs(a.lastActiveAt, a.lastLoginAt);
+          if (bSeen !== aSeen) return bSeen - aSeen;
+          return a.name.localeCompare(b.name);
+        }),
+    [allStudents, relativeNowMs]
+  );
+
+  const onlineActiveCount = useMemo(
+    () => activeStudents.filter((s) => Boolean(s.online)).length,
+    [activeStudents]
   );
 
   const topStudent = useMemo(() => {
@@ -2154,9 +2173,19 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                 <p className="text-xs text-[#57534E]">{t.admin.activeStudentsSub}</p>
               </div>
             </div>
-            <span className="rounded-lg bg-[#ECFDF5] border border-[#059669]/30 px-2.5 py-1 text-xs font-bold text-[#065F46] tabular-nums shrink-0">
-              {activeStudents.length} {t.admin.onlineNowBadge}
-            </span>
+            <div className="flex flex-wrap items-center justify-end gap-1.5 shrink-0">
+              {onlineActiveCount > 0 && (
+                <span className="inline-flex items-center gap-1.5 rounded-lg bg-[#ECFDF5] border border-[#059669]/30 px-2.5 py-1 text-xs font-bold text-[#065F46] tabular-nums">
+                  <span className="w-1.5 h-1.5 rounded-full bg-[#059669]" />
+                  <span>
+                    {onlineActiveCount} {t.admin.onlineNowBadge}
+                  </span>
+                </span>
+              )}
+              <span className="rounded-lg bg-[#FAF8F5] border border-[#E6DFD5] px-2.5 py-1 text-xs font-bold text-[#57534E] tabular-nums">
+                {activeStudents.length} {t.admin.active7dBadge}
+              </span>
+            </div>
           </div>
 
           <div className="mt-4 flex-1">
@@ -2167,37 +2196,70 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
               </div>
             ) : (
               <div className="divide-y divide-[#E6DFD5]">
-                {activeStudents.map((st) => (
-                  <div key={`active-${st.id}`} className="py-3 flex items-center justify-between gap-3">
-                    <div className="flex items-center gap-3 min-w-0">
-                      <div className="relative">
-                        {renderAvatar(st, 'w-10 h-10')}
-                        <span
-                          aria-label={t.admin.onlineLabel}
-                          className="absolute bottom-0 end-0 w-3 h-3 rounded-full bg-[#059669] ring-2 ring-white"
-                        />
-                      </div>
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-2">
-                          <p className="text-sm font-semibold text-[#1C1917] truncate">{st.name}</p>
-                          <span className="text-[11px] font-bold text-[#065F46]">
-                            {t.admin.onlineLabel}
-                          </span>
+                {activeStudents.map((st) => {
+                  const lastSeenMs = resolveMostRecentActivityMs(st.lastActiveAt, st.lastLoginAt);
+                  const rel = formatRelativeLastActive(lastSeenMs, language, {
+                    nowMs: relativeNowMs,
+                    isOnline: Boolean(st.online),
+                  });
+                  const showGreenDot = Boolean(st.online) || rel.isRecentlyActive;
+                  return (
+                    <div key={`active-${st.id}`} className="py-3 flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div className="relative shrink-0">
+                          {renderAvatar(st, 'w-10 h-10')}
+                          <span
+                            aria-label={st.online ? t.admin.onlineLabel : t.admin.offlineLabel}
+                            className={`absolute bottom-0 end-0 w-3 h-3 rounded-full ring-2 ring-white ${
+                              showGreenDot ? 'bg-[#059669]' : 'bg-[#A8A29E]'
+                            }`}
+                          />
                         </div>
-                        <p className="text-xs text-[#57534E] truncate">
-                          {t.admin.viewingSection}: {getSectionLabel(st.currentSection)}
-                        </p>
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <p className="text-sm font-semibold text-[#1C1917] truncate">{st.name}</p>
+                            {st.online && (
+                              <span className="text-[11px] font-bold text-[#065F46]">
+                                {t.admin.onlineLabel}
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-2 flex-wrap text-xs text-[#57534E]">
+                            {rel.text && (
+                              <span
+                                dir={dir}
+                                className={`inline-flex items-center gap-1.5 font-medium ${
+                                  showGreenDot ? 'text-[#065F46]' : 'text-[#57534E]'
+                                }`}
+                              >
+                                {showGreenDot && (
+                                  <span
+                                    aria-hidden="true"
+                                    className="w-1.5 h-1.5 rounded-full bg-[#059669] shrink-0"
+                                  />
+                                )}
+                                <span>{rel.text}</span>
+                              </span>
+                            )}
+                            {st.online && st.currentSection && (
+                              <span className="truncate">
+                                {rel.text ? '· ' : ''}
+                                {t.admin.viewingSection}: {getSectionLabel(st.currentSection)}
+                              </span>
+                            )}
+                          </div>
+                        </div>
                       </div>
+                      <button
+                        type="button"
+                        onClick={() => openStudentStats(st.id)}
+                        className="rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] px-2.5 py-1.5 text-xs font-semibold text-[#6B1118] hover:border-[#6B1118] cursor-pointer shrink-0"
+                      >
+                        {t.admin.viewStatsBtn}
+                      </button>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => openStudentStats(st.id)}
-                      className="rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] px-2.5 py-1.5 text-xs font-semibold text-[#6B1118] hover:border-[#6B1118] cursor-pointer shrink-0"
-                    >
-                      {t.admin.viewStatsBtn}
-                    </button>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>

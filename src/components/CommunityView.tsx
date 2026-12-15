@@ -49,7 +49,13 @@ import {
   User,
 } from '../types';
 import { UserAvatar } from './UserAvatar';
-import { formatUtcDateTime } from '../utils/dateFormat';
+import {
+  formatRelativeLastActive,
+  formatUtcDateTime,
+  isExcludedTestAccount,
+  pickMostRecentTimestampString,
+  resolveMostRecentActivityMs,
+} from '../utils/dateFormat';
 import { getAttachmentDownloadHref } from '../lib/textbookCatalog';
 
 export interface LiveCommunityEvent {
@@ -106,7 +112,7 @@ export const CommunityView: React.FC<CommunityViewProps> = ({
   appSettings,
   initialNavTarget = null,
 }) => {
-  const { t, dir } = useLanguage();
+  const { language, t, dir } = useLanguage();
   const BackIcon = dir === 'rtl' ? ArrowRight : ArrowLeft;
   const isPrivileged = user.role === 'teacher' || Boolean(user.isAdmin);
   const isRestricted = Boolean(user.isRestricted && !isPrivileged);
@@ -132,6 +138,7 @@ export const CommunityView: React.FC<CommunityViewProps> = ({
   const [peers, setPeers] = useState<CommunityPeer[]>([]);
   const [peerSearch, setPeerSearch] = useState('');
   const [peerStatusFilter, setPeerStatusFilter] = useState<'all' | 'online' | 'offline'>('all');
+  const [relativeNowMs, setRelativeNowMs] = useState<number>(() => Date.now());
 
   // Feed State
   const [posts, setPosts] = useState<CommunityPost[]>([]);
@@ -195,6 +202,15 @@ export const CommunityView: React.FC<CommunityViewProps> = ({
       setStatusBanner((cur) => (cur?.text === text ? null : cur));
     }, 4500);
   }, []);
+
+  useEffect(() => {
+    if (tab !== 'active') return;
+    setRelativeNowMs(Date.now());
+    const timer = window.setInterval(() => {
+      setRelativeNowMs(Date.now());
+    }, 60_000);
+    return () => window.clearInterval(timer);
+  }, [tab]);
 
   const fetchPeers = useCallback(async () => {
     try {
@@ -910,11 +926,7 @@ export const CommunityView: React.FC<CommunityViewProps> = ({
           grade: cur.grade || lb.grade || '',
           avatar_url: cur.avatar_url || lb.avatar_url || '',
           online: Boolean(cur.online || lb.online || cur.id === user.id),
-          lastActiveAt:
-            [cur.lastActiveAt, lb.lastActiveAt]
-              .filter((v): v is string => Boolean(v && v.trim()))
-              .sort()
-              .pop() || '',
+          lastActiveAt: pickMostRecentTimestampString(cur.lastActiveAt, lb.lastActiveAt),
         };
       } else {
         const newIdx = list.length;
@@ -956,11 +968,16 @@ export const CommunityView: React.FC<CommunityViewProps> = ({
       });
     }
 
-    return list.sort((a, b) => {
-      if (Boolean(a.online) !== Boolean(b.online)) return a.online ? -1 : 1;
-      if (a.role !== b.role) return a.role === 'teacher' ? -1 : 1;
-      return a.name.localeCompare(b.name);
-    });
+    return list
+      .filter((p) => p.id === user.id || !isExcludedTestAccount(p.name, p.email))
+      .sort((a, b) => {
+        if (Boolean(a.online) !== Boolean(b.online)) return a.online ? -1 : 1;
+        if (a.role !== b.role) return a.role === 'teacher' ? -1 : 1;
+        const bSeen = resolveMostRecentActivityMs(b.lastActiveAt, b.lastLoginAt);
+        const aSeen = resolveMostRecentActivityMs(a.lastActiveAt, a.lastLoginAt);
+        if (bSeen !== aSeen) return bSeen - aSeen;
+        return a.name.localeCompare(b.name);
+      });
   }, [peers, statsLeaderboard, user.avatar_url, user.bio, user.grade, user.id, user.isAdmin, user.isRestricted, user.lastLoginAt, user.name, user.role]);
 
   const mergedDmThreads = useMemo<CommunityDmThread[]>(() => {
@@ -1657,21 +1674,30 @@ export const CommunityView: React.FC<CommunityViewProps> = ({
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
               {filteredPeers.map((peer) => {
                 const isSelf = peer.id === user.id;
+                const lastSeenMs = resolveMostRecentActivityMs(
+                  peer.lastActiveAt,
+                  peer.lastLoginAt
+                );
+                const rel = formatRelativeLastActive(lastSeenMs, language, {
+                  nowMs: relativeNowMs,
+                  isOnline: Boolean(peer.online),
+                });
+                const showGreenDot = Boolean(peer.online) || rel.isRecentlyActive;
                 return (
                   <div
                     key={peer.id}
                     className="rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] p-4 flex items-center justify-between gap-3"
                   >
                     <div className="flex items-center gap-3 min-w-0">
-                      <div className="relative">
+                      <div className="relative shrink-0">
                         {renderAvatar(peer.name, peer.avatar_url, 'w-11 h-11')}
                         <span
                           className={`absolute bottom-0 end-0 w-3 h-3 rounded-full ring-2 ring-white ${
-                            peer.online ? 'bg-[#059669]' : 'bg-[#A8A29E]'
+                            showGreenDot ? 'bg-[#059669]' : 'bg-[#A8A29E]'
                           }`}
                         />
                       </div>
-                      <div className="min-w-0">
+                      <div className="min-w-0 space-y-0.5">
                         <div className="flex items-center gap-2 flex-wrap">
                           <p className="text-sm font-bold text-[#1C1917] truncate">
                             {peer.name} {isSelf ? `(${t.community.youLabel})` : ''}
@@ -1699,6 +1725,22 @@ export const CommunityView: React.FC<CommunityViewProps> = ({
                             ? ` · ${peer.grade}`
                             : ''}
                         </p>
+                        {rel.text && (
+                          <p
+                            dir={dir}
+                            className={`inline-flex items-center gap-1.5 text-[11px] font-medium ${
+                              showGreenDot ? 'text-[#065F46]' : 'text-[#78716C]'
+                            }`}
+                          >
+                            {showGreenDot && (
+                              <span
+                                aria-hidden="true"
+                                className="w-1.5 h-1.5 rounded-full bg-[#059669] shrink-0"
+                              />
+                            )}
+                            <span>{rel.text}</span>
+                          </p>
+                        )}
                       </div>
                     </div>
 

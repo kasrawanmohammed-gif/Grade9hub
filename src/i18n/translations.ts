@@ -634,6 +634,7 @@ export interface Translations {
     filterMessages: string;
     activeStudentsTitle: string;
     activeStudentsSub: string;
+    active7dBadge: string;
     onlineNowBadge: string;
     onlineLabel: string;
     offlineLabel: string;
@@ -1803,12 +1804,13 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
       filterQuestions: 'Questions',
       filterChapters: 'Chapters',
       filterMessages: 'Messages',
-      activeStudentsTitle: 'Currently Active Students',
-      activeStudentsSub: 'Students currently online and studying inside Grade 9 Hub in real time.',
+      activeStudentsTitle: 'Active Students',
+      activeStudentsSub: 'Students active in Grade 9 Hub over the last 7 days.',
+      active7dBadge: 'active (7d)',
       onlineNowBadge: 'online now',
       onlineLabel: 'Online',
       offlineLabel: 'Offline',
-      noActiveStudents: 'No students are currently online right now.',
+      noActiveStudents: 'No students have been active in the last 7 days.',
       viewingSection: 'Studying in',
       topStudentTitle: 'Top Performing Student',
       topStudentSub: 'Automatically ranked highest by quiz scores, correct answers, and accuracy.',
@@ -2972,12 +2974,13 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
       filterQuestions: 'پرسیارەکان',
       filterChapters: 'بەشەکان',
       filterMessages: 'پەیامەکان',
-      activeStudentsTitle: 'قوتابیانی ئێستا لە هێڵدا (چالاک)',
-      activeStudentsSub: 'ئەو قوتابییانەی ئێستا بە شێوەی ڕاستەوخۆ وێبسایتەکە بەکاردەهێنن.',
+      activeStudentsTitle: 'قوتابیە چالاکەکان',
+      activeStudentsSub: 'ئەو قوتابییانەی لە ٧ ڕۆژی ڕابردوودا لە ناوەندی پۆلی ٩ چالاک بوون.',
+      active7dBadge: 'چالاک (٧ ڕۆژ)',
       onlineNowBadge: 'ئێستا لە هێڵدا',
       onlineLabel: 'لە هێڵدایە',
       offlineLabel: 'دەرەوەی هێڵ',
-      noActiveStudents: 'لە ئێستادا هیچ قوتابییەک لە هێڵدا نییە.',
+      noActiveStudents: 'هیچ قوتابییەک لە ٧ ڕۆژی ڕابردوودا چالاک نەبووە.',
       viewingSection: 'لە بەشی',
       topStudentTitle: 'باشترین قوتابی (Top Student)',
       topStudentSub: 'بە شێوەی خۆکار هەڵدەبژێردرێت بەپێی نمرەی تاقیکردنەوەکان، وەڵامە ڕاستەکان و وردبینی.',
@@ -4141,12 +4144,13 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
       filterQuestions: 'الأسئلة',
       filterChapters: 'الفصول',
       filterMessages: 'الرسائل',
-      activeStudentsTitle: 'الطلاب النشطون حالياً (متصلون الآن)',
-      activeStudentsSub: 'الطلاب الذين يستخدمون المنصة الآن بشكل مباشر.',
+      activeStudentsTitle: 'الطلاب النشطون',
+      activeStudentsSub: 'الطلاب النشطون في منصة الصف التاسع خلال آخر ٧ أيام.',
+      active7dBadge: 'نشط (٧ أيام)',
       onlineNowBadge: 'متصل الآن',
       onlineLabel: 'متصل',
       offlineLabel: 'غير متصل',
-      noActiveStudents: 'لا يوجد طلاب متصلون حالياً في هذه اللحظة.',
+      noActiveStudents: 'لم يكن أي طالب نشطاً خلال آخر ٧ أيام.',
       viewingSection: 'يتصفح قسم',
       topStudentTitle: 'الطالب الأعلى أداءً (Top Student)',
       topStudentSub: 'يُحدَّد تلقائياً بناءً على درجات الاختبارات والإجابات الصحيحة والدقة.',
