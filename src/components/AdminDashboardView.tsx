@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
+  ArrowUp,
   Award,
   BarChart3,
   BookOpen,
@@ -10,6 +11,7 @@ import {
   Database,
   Download,
   Eye,
+  Film,
   Flame,
   Globe,
   HelpCircle,
@@ -18,6 +20,7 @@ import {
   MessageCircle,
   MessageSquare,
   Pencil,
+  Play,
   RefreshCw,
   RotateCcw,
   Save,
@@ -46,12 +49,30 @@ import {
   getLastCloudSyncDiagnostics,
   MAIN_ADMIN_EMAIL,
   reconcileAndBackfillAllAccountsAsAdmin,
+  subscribeCloudVideoCuration,
   updateCloudUserAsAdmin,
 } from '../lib/cloudAccounts';
 import { useAdminStats } from '../hooks/useStats';
 import { syncAdminVaultWithStoredKey, syncSessionBoundVault } from '../lib/recoveryVault';
 import { useLanguage } from '../contexts/LanguageContext';
 import { formatMsg } from '../i18n/translations';
+import { detectTextDirection } from '../lib/aiLanguage';
+import { useModalScrollLock } from '../lib/modalScrollLock';
+import {
+  applyVideoCuration,
+  buildDeleteVideoCuration,
+  buildMoveVideoUpCuration,
+  buildRestoreDeletedVideosCuration,
+  fetchEffectiveVideoCuration,
+  loadBaseVideoCatalog,
+  pickNewerVideoCuration,
+  readCachedVideoCuration,
+  sanitizeVideoCuration,
+  saveGlobalVideoCuration,
+  subscribeLocalVideoCuration,
+  writeCachedVideoCuration,
+} from '../lib/videoCatalog';
+import { PreviewPortal } from './PreviewModalShell';
 import { ScientificText } from './ScientificText';
 import { UserAvatar } from './UserAvatar';
 import { formatUtcDate, formatUtcDateTime } from '../utils/dateFormat';
@@ -81,6 +102,8 @@ import {
   StudentActivityLog,
   TabId,
   User,
+  VideoCurationState,
+  YoutubeVideoItem,
 } from '../types';
 import type { LiveCommunityEvent } from './CommunityView';
 
@@ -255,7 +278,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   onSelectChapter,
   onOpenStudentChat,
 }) => {
-  const { language, t } = useLanguage();
+  const { language, t, dir } = useLanguage();
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   const {
@@ -341,6 +364,19 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   const [annType, setAnnType] = useState<'announcement' | 'material'>('announcement');
   const [annSaving, setAnnSaving] = useState(false);
   const [annError, setAnnError] = useState<string | null>(null);
+
+  // Admin Global Video Management State
+  const [adminBaseVideos, setAdminBaseVideos] = useState<YoutubeVideoItem[]>([]);
+  const [adminVideoCuration, setAdminVideoCuration] = useState<VideoCurationState>(() =>
+    readCachedVideoCuration()
+  );
+  const [adminVideosBusyKey, setAdminVideosBusyKey] = useState<string | null>(null);
+  const [adminVideosMsg, setAdminVideosMsg] = useState<string | null>(null);
+  const [adminVideosError, setAdminVideosError] = useState<string | null>(null);
+  const [adminDeleteVideoTarget, setAdminDeleteVideoTarget] = useState<YoutubeVideoItem | null>(
+    null
+  );
+  useModalScrollLock(Boolean(adminDeleteVideoTarget));
 
   // Global App Settings State
   const [settingsDraft, setSettingsDraft] = useState<AppSettings>({
@@ -1090,6 +1126,112 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
     } catch (err) {
       setAnnError(err instanceof Error ? err.message : 'Failed to delete announcement.');
     }
+  };
+
+  useEffect(() => {
+    if (monitoringTab !== 'content') return;
+    let active = true;
+    const controller = new AbortController();
+
+    void Promise.all([
+      loadBaseVideoCatalog(controller.signal).catch(() => null),
+      fetchEffectiveVideoCuration().catch(() => readCachedVideoCuration()),
+    ]).then(([catalogData, remoteCuration]) => {
+      if (!active) return;
+      if (catalogData?.videos) {
+        setAdminBaseVideos(catalogData.videos);
+      }
+      if (remoteCuration) {
+        setAdminVideoCuration((prev) => pickNewerVideoCuration(prev, remoteCuration));
+      }
+    });
+
+    const unsubCloud = subscribeCloudVideoCuration((cloudCuration) => {
+      if (!active) return;
+      setAdminVideoCuration((prev) => {
+        const best = pickNewerVideoCuration(prev, cloudCuration);
+        writeCachedVideoCuration(best);
+        return best;
+      });
+    });
+    const unsubLocal = subscribeLocalVideoCuration((localCuration) => {
+      if (!active) return;
+      setAdminVideoCuration((prev) => pickNewerVideoCuration(prev, localCuration));
+    });
+
+    return () => {
+      active = false;
+      controller.abort();
+      unsubCloud();
+      unsubLocal();
+    };
+  }, [monitoringTab]);
+
+  useEffect(() => {
+    if (!liveEvent || liveEvent.type !== 'videos:curation' || !liveEvent.payload) return;
+    const incoming = sanitizeVideoCuration(liveEvent.payload);
+    setAdminVideoCuration((prev) => {
+      const best = pickNewerVideoCuration(prev, incoming);
+      writeCachedVideoCuration(best);
+      return best;
+    });
+  }, [liveEvent]);
+
+  const adminCuratedVideos = useMemo(
+    () => applyVideoCuration(adminBaseVideos, adminVideoCuration),
+    [adminBaseVideos, adminVideoCuration]
+  );
+
+  const adminDeletedVideoCount = useMemo(() => {
+    if (adminBaseVideos.length === 0) return adminVideoCuration.deletedIds.length;
+    const deletedSet = new Set(adminVideoCuration.deletedIds);
+    return adminBaseVideos.filter((v) => deletedSet.has(v.videoId) || deletedSet.has(v.id)).length;
+  }, [adminBaseVideos, adminVideoCuration.deletedIds]);
+
+  const saveAdminVideoCurationUpdate = async (
+    nextCuration: VideoCurationState,
+    actionKey: string
+  ): Promise<boolean> => {
+    const previous = adminVideoCuration;
+    setAdminVideosBusyKey(actionKey);
+    setAdminVideosMsg(null);
+    setAdminVideosError(null);
+    setAdminVideoCuration(nextCuration);
+
+    const res = await saveGlobalVideoCuration(nextCuration);
+    setAdminVideosBusyKey(null);
+    if (res.ok) {
+      setAdminVideoCuration(res.curation);
+      setAdminVideosMsg(t.videos.savedGlobalMsg);
+      return true;
+    }
+    setAdminVideoCuration(previous);
+    setAdminVideosError(res.error || t.videos.saveErrorMsg);
+    return false;
+  };
+
+  const handleAdminMoveVideoUp = async (video: YoutubeVideoItem) => {
+    if (adminVideosBusyKey) return;
+    const key = video.videoId || video.id;
+    const next = buildMoveVideoUpCuration(adminBaseVideos, adminVideoCuration, key);
+    if (!next) return;
+    await saveAdminVideoCurationUpdate(next, `move:${key}`);
+  };
+
+  const handleAdminConfirmDeleteVideo = async () => {
+    if (!adminDeleteVideoTarget || adminVideosBusyKey) return;
+    const key = adminDeleteVideoTarget.videoId || adminDeleteVideoTarget.id;
+    const next = buildDeleteVideoCuration(adminBaseVideos, adminVideoCuration, key);
+    const ok = await saveAdminVideoCurationUpdate(next, `delete:${key}`);
+    if (ok) {
+      setAdminDeleteVideoTarget(null);
+    }
+  };
+
+  const handleAdminRestoreAllVideos = async () => {
+    if (adminVideosBusyKey || adminDeletedVideoCount === 0) return;
+    const next = buildRestoreDeletedVideosCuration(adminBaseVideos, adminVideoCuration);
+    await saveAdminVideoCurationUpdate(next, 'restore-all');
   };
 
   const handleSaveAppSettings = async (e: React.FormEvent) => {
@@ -3568,7 +3710,185 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                   {t.admin.openHomeAnnouncementsBtn}
                 </p>
               </button>
+
+              <button
+                type="button"
+                onClick={() => onNavigate('videos')}
+                className="rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] p-4 text-start hover:border-[#6B1118] transition-colors cursor-pointer space-y-1.5"
+              >
+                <Film className="w-5 h-5 text-[#6B1118]" />
+                <p className="text-sm font-bold text-[#1C1917]">{t.videos.openVideosBtn}</p>
+              </button>
             </div>
+
+            {/* Global Videos Order & Deletion Manager */}
+            <div className="rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h5 className="text-sm font-bold text-[#1C1917] flex items-center gap-2">
+                    <Play className="w-4 h-4 text-[#6B1118] fill-current" />
+                    <span>{t.videos.manageVideosTitle}</span>
+                    {adminCuratedVideos.length > 0 && (
+                      <span className="text-xs font-semibold text-[#57534E] tabular-nums">
+                        ({adminCuratedVideos.length})
+                      </span>
+                    )}
+                  </h5>
+                  <p className="text-xs text-[#57534E] mt-0.5">{t.videos.manageVideosSub}</p>
+                </div>
+
+                {adminDeletedVideoCount > 0 && (
+                  <button
+                    type="button"
+                    disabled={Boolean(adminVideosBusyKey)}
+                    onClick={() => void handleAdminRestoreAllVideos()}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-[#E6DFD5] bg-white px-3 py-2 text-xs font-semibold text-[#6B1118] hover:border-[#6B1118] disabled:opacity-50 cursor-pointer min-h-[38px]"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>{t.videos.restoreBtn}</span>
+                    <span className="tabular-nums text-[#57534E]">({adminDeletedVideoCount})</span>
+                  </button>
+                )}
+              </div>
+
+              {adminVideosMsg && (
+                <div className="flex items-center gap-2 rounded-xl border border-[#059669]/30 bg-[#ECFDF5] px-3 py-2 text-xs font-medium text-[#065F46]">
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  <span>{adminVideosMsg}</span>
+                </div>
+              )}
+              {adminVideosError && (
+                <div className="rounded-xl border border-[#DC2626]/30 bg-[#FEF2F2] px-3 py-2 text-xs font-medium text-[#991B1B]">
+                  {adminVideosError}
+                </div>
+              )}
+
+              {adminCuratedVideos.length > 0 && (
+                <div className="border border-[#E6DFD5] rounded-xl bg-white divide-y divide-[#E6DFD5] max-h-[360px] overflow-y-auto">
+                  {adminCuratedVideos.map((video, idx) => (
+                    <div
+                      key={video.id}
+                      className="p-3 flex items-center justify-between gap-3 text-xs sm:text-sm"
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <span className="w-6 text-center text-xs font-bold text-[#57534E] tabular-nums shrink-0">
+                          {idx + 1}
+                        </span>
+                        <img
+                          src={`https://i.ytimg.com/vi/${video.videoId}/hqdefault.jpg`}
+                          alt=""
+                          loading="lazy"
+                          referrerPolicy="no-referrer"
+                          className="w-16 h-10 rounded-lg object-cover bg-[#2C1014] shrink-0"
+                        />
+                        <div className="min-w-0">
+                          <p
+                            dir={detectTextDirection(video.title, dir)}
+                            className="font-semibold text-[#1C1917] truncate"
+                          >
+                            {video.title}
+                          </p>
+                          {video.publishedAt && (
+                            <p dir="ltr" className="text-[11px] text-[#57534E] tabular-nums">
+                              {video.publishedAt}
+                            </p>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          disabled={idx === 0 || Boolean(adminVideosBusyKey)}
+                          onClick={() => void handleAdminMoveVideoUp(video)}
+                          title={t.videos.moveUpBtn}
+                          aria-label={t.videos.moveUpBtn}
+                          className="inline-flex items-center gap-1 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] px-2.5 py-1.5 text-xs font-semibold text-[#1C1917] hover:border-[#6B1118] hover:text-[#6B1118] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer min-h-[36px]"
+                        >
+                          <ArrowUp className="w-3.5 h-3.5" />
+                          <span className="hidden sm:inline">{t.videos.moveUpBtn}</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={Boolean(adminVideosBusyKey)}
+                          onClick={() => setAdminDeleteVideoTarget(video)}
+                          title={t.videos.deleteBtn}
+                          aria-label={t.videos.deleteBtn}
+                          className="inline-flex items-center gap-1 rounded-lg border border-[#DC2626]/30 bg-[#FEF2F2] px-2.5 py-1.5 text-xs font-semibold text-[#B91C1C] hover:bg-[#FEE2E2] disabled:opacity-50 cursor-pointer min-h-[36px]"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span className="hidden sm:inline">{t.videos.deleteBtn}</span>
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {adminDeleteVideoTarget && (
+              <PreviewPortal>
+                <div
+                  dir={dir}
+                  className="fixed inset-0 z-50 h-dvh max-h-dvh w-full max-w-full overflow-hidden flex items-center justify-center bg-[#0D0809]/85 backdrop-blur-sm p-4 overscroll-contain g9-animate-fade-in"
+                  onClick={() => {
+                    if (!adminVideosBusyKey) setAdminDeleteVideoTarget(null);
+                  }}
+                >
+                  <div
+                    role="dialog"
+                    aria-modal="true"
+                    aria-labelledby="admin-delete-video-title"
+                    onClick={(e) => e.stopPropagation()}
+                    className="w-full max-w-md rounded-2xl bg-[#1A1616] border border-[#6B1118]/70 shadow-[0_24px_64px_rgba(0,0,0,0.75)] overflow-hidden text-[#F5F1EB] g9-animate-modal-pop"
+                  >
+                    <header className="bg-gradient-to-r from-[#4E0B11] via-[#651018] to-[#3A070C] border-b border-white/15 px-5 py-3.5 flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <AlertTriangle className="w-5 h-5 text-[#E5B742] shrink-0" />
+                        <h3 id="admin-delete-video-title" className="text-sm sm:text-base font-bold text-white truncate">
+                          {t.videos.deleteConfirmTitle}
+                        </h3>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={Boolean(adminVideosBusyKey)}
+                        onClick={() => setAdminDeleteVideoTarget(null)}
+                        aria-label={t.videos.cancelBtn}
+                        className="inline-flex items-center justify-center w-10 h-10 rounded-full border border-white/20 bg-black/25 text-white hover:bg-white/15 disabled:opacity-50 cursor-pointer shrink-0"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    </header>
+
+                    <div className="p-5 space-y-5 bg-[#141212]">
+                      <p dir="auto" className="text-sm text-[#E5DFD7] leading-relaxed">
+                        {formatMsg(t.videos.deleteConfirmDesc, { title: adminDeleteVideoTarget.title })}
+                      </p>
+
+                      <div className="flex items-center justify-end gap-2.5">
+                        <button
+                          type="button"
+                          disabled={Boolean(adminVideosBusyKey)}
+                          onClick={() => setAdminDeleteVideoTarget(null)}
+                          className="inline-flex items-center justify-center rounded-xl border border-white/20 bg-[#241F1E] px-4 py-2.5 text-xs font-semibold text-[#E5DFD7] hover:bg-white/10 disabled:opacity-50 cursor-pointer min-h-[44px]"
+                        >
+                          {t.videos.cancelBtn}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={Boolean(adminVideosBusyKey)}
+                          onClick={() => void handleAdminConfirmDeleteVideo()}
+                          className="inline-flex items-center justify-center gap-2 rounded-xl bg-[#B91C1C] border border-[#EF4444]/40 px-4 py-2.5 text-xs font-semibold text-white hover:bg-[#DC2626] disabled:opacity-50 cursor-pointer min-h-[44px]"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                          <span>{t.videos.confirmDeleteBtn}</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </PreviewPortal>
+            )}
 
             {/* Quick Announcement / Material Publisher */}
             <form

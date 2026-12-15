@@ -813,6 +813,21 @@ export interface HeroSlideItem {
   objectPosition?: string;
 }
 
+export interface YoutubeVideoItem {
+  id: string;
+  videoId: string;
+  title: string;
+  duration?: string;
+  isShort?: boolean;
+  publishedAt?: string;
+}
+
+export interface VideoCurationState {
+  orderedIds: string[];
+  deletedIds: string[];
+  updatedAtMs: number;
+}
+
 export interface AppSettings {
   allowStudentRegistration: boolean;
   communityEnabled: boolean;
@@ -821,6 +836,7 @@ export interface AppSettings {
   defaultLanguage: 'en' | 'ku' | 'ar';
   maintenanceMessage: string;
   heroSlides?: HeroSlideItem[];
+  videoCuration?: VideoCurationState;
   updatedAt?: string;
 }
 

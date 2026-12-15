@@ -1113,7 +1113,9 @@ export default function App() {
             }, 1500);
           } else if (
             msg.type &&
-            (msg.type.startsWith('community:') || msg.type === 'admin:community_event')
+            (msg.type.startsWith('community:') ||
+              msg.type === 'admin:community_event' ||
+              msg.type === 'videos:curation')
           ) {
             if (msg.type === 'community:restriction' && msg.payload) {
               const p = msg.payload as { isRestricted?: boolean; restrictionReason?: string };
@@ -2388,7 +2390,9 @@ export default function App() {
                 />
               )}
 
-              {activeTab === 'videos' && <VideosView />}
+              {activeTab === 'videos' && (
+                <VideosView user={user} liveEvent={liveCommunityEvent} />
+              )}
 
               {activeTab === 'ask-teacher' && (
                 <AskTeacherView
