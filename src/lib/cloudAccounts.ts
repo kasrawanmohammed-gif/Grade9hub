@@ -17,6 +17,7 @@ import {
   getDocFromServer,
   getDocs,
   getDocsFromServer,
+  limit,
   onSnapshot,
   query,
   serverTimestamp,
@@ -952,6 +953,12 @@ export async function pullCloudUserProfile(uid: string): Promise<{
   return res.data;
 }
 
+const lastPeerPresenceWriteByUid = new Map<
+  string,
+  { fingerprint: string; atMs: number }
+>();
+const PEER_PRESENCE_DEDUP_MS = 30_000;
+
 export async function syncCloudPeerPresence(
   appUser: User | null | undefined,
   online: boolean,
@@ -969,7 +976,24 @@ export async function syncCloudPeerPresence(
   const safeRole: 'student' | 'teacher' =
     isMainAdmin || appUser.role === 'teacher' ? 'teacher' : 'student';
   const safeAdmin = isMainAdmin || Boolean(appUser.isAdmin);
-  const nowIso = new Date().toISOString();
+  const safeGrade = clampStr(appUser.grade || '', 40);
+  const safeAvatar = sanitizeAvatarForFirestore(appUser.avatar_url);
+  const safeBio = clampStr(appUser.bio || '', 500);
+  const safeSection = clampStr(online ? section : '', 40);
+  const fingerprint = `${validName}|${safeGrade}|${safeAvatar}|${safeBio}|${safeRole}|${safeAdmin}|${Boolean(
+    online
+  )}|${safeSection}`;
+  const prevWrite = lastPeerPresenceWriteByUid.get(fbUser.uid);
+  const nowMs = Date.now();
+  if (
+    prevWrite &&
+    prevWrite.fingerprint === fingerprint &&
+    nowMs - prevWrite.atMs < PEER_PRESENCE_DEDUP_MS
+  ) {
+    return;
+  }
+
+  const nowIso = new Date(nowMs).toISOString();
   const ref = doc(db, 'peer_presence', fbUser.uid);
 
   try {
@@ -980,11 +1004,11 @@ export async function syncCloudPeerPresence(
     const basePayload = {
       numericId: safeNumericId,
       name: validName,
-      grade: clampStr(appUser.grade || '', 40),
-      avatarUrl: sanitizeAvatarForFirestore(appUser.avatar_url),
-      bio: clampStr(appUser.bio || '', 500),
+      grade: safeGrade,
+      avatarUrl: safeAvatar,
+      bio: safeBio,
       online: Boolean(online),
-      currentSection: clampStr(online ? section : '', 40),
+      currentSection: safeSection,
       lastActiveAtIso: nowIso,
       updatedAt: serverTimestamp(),
     };
@@ -1024,6 +1048,7 @@ export async function syncCloudPeerPresence(
       }
       clearCloudError('peer_presence_write');
     }
+    lastPeerPresenceWriteByUid.set(fbUser.uid, { fingerprint, atMs: Date.now() });
   } catch (err) {
     recordCloudError('peer_presence_write', err);
   }
@@ -1071,10 +1096,11 @@ export async function fetchAllPeerPresenceFromServer(): Promise<
   try {
     const isAdminViewer = await isCurrentUserCloudAdmin().catch(() => false);
     const q = isAdminViewer
-      ? query(collection(db, 'peer_presence'))
+      ? query(collection(db, 'peer_presence'), limit(300))
       : query(
           collection(db, 'peer_presence'),
-          where('role', 'in', ['student', 'teacher'])
+          where('role', 'in', ['student', 'teacher']),
+          limit(300)
         );
     const snaps = await getDocsFromServer(q);
     clearCloudError('peer_presence');
@@ -1140,7 +1166,8 @@ export function subscribeAllPeerPresence(
     try {
       const q = query(
         collection(db, 'peer_presence'),
-        where('role', 'in', ['student', 'teacher'])
+        where('role', 'in', ['student', 'teacher']),
+        limit(300)
       );
       unsubSnap = onSnapshot(
         q,
@@ -1556,7 +1583,7 @@ export async function pullAllSchoolAccountsAsAdmin(): Promise<SchoolAccountMirro
   const results: SchoolAccountMirrorRow[] = [];
   const path = 'school_accounts';
   try {
-    const snaps = await getDocs(collection(db, 'school_accounts'));
+    const snaps = await getDocs(query(collection(db, 'school_accounts'), limit(500)));
     snaps.forEach((docSnap) => {
       const d = docSnap.data();
       const email = clampStr(d.email, 180).toLowerCase();
@@ -2929,7 +2956,7 @@ export function subscribeCloudRegisteredUsersAsAdmin(
 
     try {
       unsubUsers = onSnapshot(
-        collection(db, 'users'),
+        query(collection(db, 'users'), limit(500)),
         (snaps) => {
           clearCloudError('admin_users_live');
           const list: CloudRegisteredAccount[] = [];
@@ -2955,7 +2982,7 @@ export function subscribeCloudRegisteredUsersAsAdmin(
 
     try {
       unsubAccounts = onSnapshot(
-        collection(db, 'school_accounts'),
+        query(collection(db, 'school_accounts'), limit(500)),
         (snaps) => {
           clearCloudError('admin_school_accounts_live');
           const list: CloudRegisteredAccount[] = [];
@@ -3036,13 +3063,22 @@ export async function updateCloudUserAsAdmin(params: {
   let targetUid = clampStr(params.uid || '', 128);
   if (!targetUid && email) {
     try {
-      const snaps = await getDocs(collection(db, 'users'));
-      snaps.forEach((docSnap) => {
+      const exactSnaps = await getDocs(
+        query(collection(db, 'users'), where('email', '==', email), limit(5))
+      );
+      exactSnaps.forEach((docSnap) => {
         const d = docSnap.data();
-        if (String(d.email || '').trim().toLowerCase() === email) {
-          targetUid = String(d.uid || docSnap.id);
-        }
+        targetUid = String(d.uid || docSnap.id);
       });
+      if (!targetUid) {
+        const snaps = await getDocs(query(collection(db, 'users'), limit(500)));
+        snaps.forEach((docSnap) => {
+          const d = docSnap.data();
+          if (String(d.email || '').trim().toLowerCase() === email) {
+            targetUid = String(d.uid || docSnap.id);
+          }
+        });
+      }
       clearCloudError('admin_user_lookup');
     } catch (err) {
       recordCloudError('admin_user_lookup', err);
@@ -3218,13 +3254,22 @@ export async function deleteCloudUserAsAdmin(email: string, uid?: string): Promi
   let targetUid = clampStr(uid || '', 128);
   if (!targetUid) {
     try {
-      const snaps = await getDocs(collection(db, 'users'));
-      snaps.forEach((docSnap) => {
+      const exactSnaps = await getDocs(
+        query(collection(db, 'users'), where('email', '==', normalized), limit(5))
+      );
+      exactSnaps.forEach((docSnap) => {
         const d = docSnap.data();
-        if (String(d.email || '').trim().toLowerCase() === normalized) {
-          targetUid = String(d.uid || docSnap.id);
-        }
+        targetUid = String(d.uid || docSnap.id);
       });
+      if (!targetUid) {
+        const snaps = await getDocs(query(collection(db, 'users'), limit(500)));
+        snaps.forEach((docSnap) => {
+          const d = docSnap.data();
+          if (String(d.email || '').trim().toLowerCase() === normalized) {
+            targetUid = String(d.uid || docSnap.id);
+          }
+        });
+      }
     } catch (err) {
       recordCloudError('admin_delete_lookup', err);
     }
@@ -3454,10 +3499,11 @@ export async function fetchFirestoreLeaderboardFromServer(): Promise<
   try {
     const isAdminViewer = await isCurrentUserCloudAdmin().catch(() => false);
     const q = isAdminViewer
-      ? query(collection(db, 'leaderboard_entries'))
+      ? query(collection(db, 'leaderboard_entries'), limit(300))
       : query(
           collection(db, 'leaderboard_entries'),
-          where('role', '==', 'student')
+          where('role', '==', 'student'),
+          limit(300)
         );
     const snaps = await getDocsFromServer(q);
     clearCloudError('leaderboard_entries');
@@ -3534,7 +3580,8 @@ export function subscribeFirestoreLeaderboard(
     try {
       const q = query(
         collection(db, 'leaderboard_entries'),
-        where('role', '==', 'student')
+        where('role', '==', 'student'),
+        limit(300)
       );
       unsubSnap = onSnapshot(
         q,
@@ -3665,7 +3712,7 @@ function mapBannerDocsToSlides(docs: Array<{ id: string; data: Record<string, un
 
 export async function fetchCloudHeroBanners(): Promise<HeroSlide[] | null> {
   try {
-    const q = query(collection(db, 'hero_banners'), where('scope', '==', 'public'));
+    const q = query(collection(db, 'hero_banners'), where('scope', '==', 'public'), limit(30));
     const snaps = await getDocs(q);
     if (snaps.empty) return null;
     const docsList: Array<{ id: string; data: Record<string, unknown> }> = [];
@@ -3691,7 +3738,7 @@ export async function saveCloudHeroBanners(slides: HeroSlide[]): Promise<boolean
   }
 
   try {
-    const q = query(collection(db, 'hero_banners'), where('scope', '==', 'public'));
+    const q = query(collection(db, 'hero_banners'), where('scope', '==', 'public'), limit(30));
     const existingSnaps = await getDocs(q).catch(() => null);
     const desiredIds = new Set<string>();
 
@@ -3743,7 +3790,7 @@ export function subscribeCloudHeroBanners(
   let disposed = false;
   let unsubSnap: (() => void) | null = null;
   try {
-    const q = query(collection(db, 'hero_banners'), where('scope', '==', 'public'));
+    const q = query(collection(db, 'hero_banners'), where('scope', '==', 'public'), limit(30));
     unsubSnap = onSnapshot(
       q,
       (snaps) => {
@@ -4316,7 +4363,8 @@ export async function fetchCloudAnnouncements(): Promise<CloudAnnouncementRecord
   try {
     const q = query(
       collection(db, 'announcements'),
-      where('scope', '==', 'school')
+      where('scope', '==', 'school'),
+      limit(150)
     );
     const snaps = await getDocs(q);
     const list: CloudAnnouncementRecord[] = [];
@@ -4353,7 +4401,8 @@ export function subscribeCloudAnnouncements(
     try {
       const q = query(
         collection(db, 'announcements'),
-        where('scope', '==', 'school')
+        where('scope', '==', 'school'),
+        limit(150)
       );
       unsubSnap = onSnapshot(
         q,
@@ -4462,7 +4511,11 @@ export async function deleteCloudAnnouncement(numericOrDocId: number | string): 
   if (!isTrustedCloudAuthUser(fbUser)) return;
 
   try {
-    const q = query(collection(db, 'announcements'), where('scope', '==', 'school'));
+    const q = query(
+      collection(db, 'announcements'),
+      where('scope', '==', 'school'),
+      limit(150)
+    );
     const snaps = await getDocs(q);
     for (const snap of snaps.docs) {
       const d = snap.data();
@@ -4527,7 +4580,8 @@ export async function fetchCloudDirectMessages(): Promise<CloudDirectMessageReco
   try {
     const q = query(
       collection(db, 'direct_messages'),
-      where('participants', 'array-contains', fbUser.uid)
+      where('participants', 'array-contains', fbUser.uid),
+      limit(250)
     );
     const snaps = await getDocs(q);
     const list: CloudDirectMessageRecord[] = [];
@@ -4555,7 +4609,8 @@ export function subscribeCloudDirectMessages(
 
     const q = query(
       collection(db, 'direct_messages'),
-      where('participants', 'array-contains', fbUser.uid)
+      where('participants', 'array-contains', fbUser.uid),
+      limit(250)
     );
     unsubSnap = onSnapshot(
       q,
@@ -4657,7 +4712,8 @@ export async function deleteCloudDirectMessage(messageIdOrNumeric: number | stri
   try {
     const q = query(
       collection(db, 'direct_messages'),
-      where('participants', 'array-contains', fbUser.uid)
+      where('participants', 'array-contains', fbUser.uid),
+      limit(250)
     );
     const snaps = await getDocs(q);
     for (const snap of snaps.docs) {

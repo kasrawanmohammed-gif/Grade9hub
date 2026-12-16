@@ -12,6 +12,7 @@ import type {
   LeaderboardEntry,
   QueuedPointEvent,
   User,
+  VideoCurationState,
 } from '../types';
 import type { HeroSlide } from '../config/heroSlides';
 import { computeStudentFairMetrics, compareStudentsByActivity, compareStudentsByFairRank } from '../utils/studentScoring';
@@ -143,6 +144,7 @@ export interface SyncMetaRecord {
   lastMismatchRepairedAtMs: number;
   permissionDeniedScopes: string[];
   lastError: string | null;
+  videoCuration?: VideoCurationState;
 }
 
 interface Grade9HubDataSyncDB extends DBSchema {
@@ -1229,6 +1231,51 @@ export async function writeLocalAdminSnapshot(
   return rec;
 }
 
+const VIDEO_CURATION_META_KEY = 'video_curation_v1';
+const LS_VIDEO_CURATION_BACKUP_KEY = 'grade9hub_video_curation_cache_v1';
+
+export async function getIndexedDbVideoCuration(): Promise<VideoCurationState | null> {
+  const db = await getDb();
+  let fromMeta: VideoCurationState | null = null;
+  if (db) {
+    try {
+      const rec = await db.get('syncMeta', VIDEO_CURATION_META_KEY);
+      if (rec?.videoCuration) {
+        fromMeta = rec.videoCuration;
+      }
+    } catch {
+      fromMeta = null;
+    }
+  }
+  if (!fromMeta) {
+    fromMeta = readLsJson<VideoCurationState | null>(LS_VIDEO_CURATION_BACKUP_KEY, null);
+  }
+  return fromMeta;
+}
+
+export async function saveIndexedDbVideoCuration(
+  curation: VideoCurationState
+): Promise<void> {
+  const db = await getDb();
+  if (db) {
+    try {
+      const existing = await db.get('syncMeta', VIDEO_CURATION_META_KEY);
+      await db.put('syncMeta', {
+        key: VIDEO_CURATION_META_KEY,
+        lastServerSyncMs: Math.max(existing?.lastServerSyncMs || 0, curation.updatedAtMs || 0, Date.now()),
+        lastConsistencyCheckMs: existing?.lastConsistencyCheckMs || 0,
+        lastMismatchRepairedAtMs: existing?.lastMismatchRepairedAtMs || 0,
+        permissionDeniedScopes: existing?.permissionDeniedScopes || [],
+        lastError: existing?.lastError ?? null,
+        videoCuration: curation,
+      });
+    } catch {
+      // ignore idb write errors; localStorage cache handles fallback
+    }
+  }
+  writeLsJson(LS_VIDEO_CURATION_BACKUP_KEY, curation);
+}
+
 // ---------------- PENDING MUTATIONS & EXPONENTIAL BACKOFF ----------------
 async function getPendingMutationsForUser(userId: number): Promise<PendingSyncMutation[]> {
   const map = new Map<string, PendingSyncMutation>();
@@ -2057,7 +2104,6 @@ export async function syncUserStatsHybrid(
         apiRes,
         cloudLbRes,
         cloudPeersRes,
-        cloudUsersRes,
         cloudProfileRes,
         viewerAcctKey,
       ] = await Promise.all([
@@ -2100,19 +2146,6 @@ export async function syncUserStatsHybrid(
               fromServer: false,
               permissionDenied: false,
             }),
-        isPrivileged
-          ? withTimeout(fetchCloudRegisteredUsersAsAdminFromServer(), 8000, {
-              ok: false,
-              data: [],
-              fromServer: false,
-              permissionDenied: false,
-            })
-          : Promise.resolve({
-              ok: false,
-              data: [],
-              fromServer: false,
-              permissionDenied: false,
-            }),
         hasTrustedCloud && fbUser?.uid
           ? withTimeout(fetchUserStatsFromServer(fbUser.uid), 8000, {
               ok: false,
@@ -2131,7 +2164,6 @@ export async function syncUserStatsHybrid(
 
       if (cloudLbRes.permissionDenied) permissionDeniedScopes.add('leaderboard_entries');
       if (cloudPeersRes.permissionDenied) permissionDeniedScopes.add('peer_presence');
-      if (cloudUsersRes.permissionDenied) permissionDeniedScopes.add('admin_users');
       if (cloudProfileRes.permissionDenied) permissionDeniedScopes.add('users_profile');
 
       const latestLocal = await getLocalCompetitionSnapshot(user.id);
@@ -2145,7 +2177,6 @@ export async function syncUserStatsHybrid(
         {
           cloudRows: cloudLbRes.data,
           cloudPeers: cloudPeersRes.data,
-          cloudAdminUsers: cloudUsersRes.data,
           viewerAcctKey,
           viewerFbUid: fbUser?.uid || '',
         }

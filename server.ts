@@ -3519,17 +3519,14 @@ async function startServer() {
       }
     }
 
-    db.prepare('UPDATE users SET name = ?, grade = ?, bio = ?, birthday = ? WHERE id = ?').run(
-      name,
-      grade,
-      bio,
-      birthday,
-      user.id
-    );
+    db.prepare(
+      "UPDATE users SET name = ?, grade = ?, bio = ?, birthday = ?, last_active_at = datetime('now') WHERE id = ?"
+    ).run(name, grade, bio, birthday, user.id);
 
     const updatedRow = db
       .prepare(`SELECT ${USER_SELECT_COLS} FROM users WHERE id = ?`)
       .get(user.id) as DbUserRow;
+    const nowIso = new Date().toISOString();
     checkpointDatabase();
     writeRecoverySnapshotSync('profile-update');
     broadcastAdminDashboard();
@@ -3544,6 +3541,7 @@ async function startServer() {
         grade: updatedRow.grade || '',
         avatar_url: updatedRow.avatar_url || '',
         bio: updatedRow.bio || '',
+        lastActiveAt: nowIso,
       },
     });
 
@@ -3604,11 +3602,15 @@ async function startServer() {
         }
       }
 
-      db.prepare('UPDATE users SET avatar_url = ? WHERE id = ?').run(nextUrl, user.id);
+      db.prepare("UPDATE users SET avatar_url = ?, last_active_at = datetime('now') WHERE id = ?").run(
+        nextUrl,
+        user.id
+      );
 
       const updatedRow = db
         .prepare(`SELECT ${USER_SELECT_COLS} FROM users WHERE id = ?`)
         .get(user.id) as DbUserRow;
+      const nowIso = new Date().toISOString();
       broadcastAdminDashboard();
       broadcastToAdmins({ type: 'admin:users_updated' });
       broadcastToAllUsers({ type: 'leaderboard:update', payload: { userId: user.id } });
@@ -3620,6 +3622,8 @@ async function startServer() {
           name: updatedRow.name,
           grade: updatedRow.grade || '',
           avatar_url: updatedRow.avatar_url || '',
+          bio: updatedRow.bio || '',
+          lastActiveAt: nowIso,
         },
       });
       checkpointDatabase();
@@ -3645,10 +3649,13 @@ async function startServer() {
       }
     }
 
-    db.prepare("UPDATE users SET avatar_url = '' WHERE id = ?").run(user.id);
+    db.prepare("UPDATE users SET avatar_url = '', last_active_at = datetime('now') WHERE id = ?").run(
+      user.id
+    );
     const updatedRow = db
       .prepare(`SELECT ${USER_SELECT_COLS} FROM users WHERE id = ?`)
       .get(user.id) as DbUserRow;
+    const nowIso = new Date().toISOString();
     broadcastAdminDashboard();
     broadcastToAdmins({ type: 'admin:users_updated' });
     broadcastToAllUsers({ type: 'leaderboard:update', payload: { userId: user.id } });
@@ -3660,6 +3667,8 @@ async function startServer() {
         name: updatedRow.name,
         grade: updatedRow.grade || '',
         avatar_url: '',
+        bio: updatedRow.bio || '',
+        lastActiveAt: nowIso,
       },
     });
     checkpointDatabase();
@@ -3854,13 +3863,15 @@ async function startServer() {
 
   app.put('/api/admin/settings', requireTeacher, (req: AuthenticatedRequest, res: Response) => {
     const patch = (req.body || {}) as Partial<ServerAppSettings>;
-    if (patch.videoCuration !== undefined) {
-      saveVideoCuration(patch.videoCuration);
-    }
+    const updatedCuration =
+      patch.videoCuration !== undefined ? saveVideoCuration(patch.videoCuration) : null;
     const updated = saveAppSettings(patch);
     checkpointDatabase();
     writeRecoverySnapshotSync('admin-settings-update');
     broadcastToAllUsers({ type: 'app:settings', payload: updated });
+    if (updatedCuration) {
+      broadcastToAllUsers({ type: 'videos:curation', payload: updatedCuration });
+    }
     res.json({ ok: true, settings: updated });
   });
 
@@ -4202,6 +4213,10 @@ async function startServer() {
     const updated = db
       .prepare(`SELECT ${USER_SELECT_COLS} FROM users WHERE id = ?`)
       .get(targetId) as DbUserRow;
+    const activeAtRow = db
+      .prepare('SELECT last_active_at FROM users WHERE id = ?')
+      .get(targetId) as { last_active_at?: string } | undefined;
+    const targetLastActive = activeAtRow?.last_active_at || updated.last_login_at || '';
     const targetOnline = isUserOnline(updated.id);
     broadcastToAllUsers({ type: 'leaderboard:update', payload: { userId: targetId } });
     broadcastToAllUsers({
@@ -4213,6 +4228,7 @@ async function startServer() {
         grade: updated.grade || '',
         avatar_url: updated.avatar_url || '',
         bio: updated.bio || '',
+        lastActiveAt: targetLastActive,
       },
     });
 
@@ -7369,6 +7385,12 @@ async function startServer() {
     } else {
       broadcastAdminDashboard();
     }
+    ws.send(
+      JSON.stringify({
+        type: 'videos:curation',
+        payload: getVideoCuration(),
+      })
+    );
     if (wasOffline) {
       broadcastToAllUsers({ type: 'community:presence', payload: { userId: user.id, online: true } });
     }

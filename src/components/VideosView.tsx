@@ -15,7 +15,6 @@ import {
 import { useLanguage } from '../contexts/LanguageContext';
 import { formatMsg } from '../i18n/translations';
 import { detectTextDirection } from '../lib/aiLanguage';
-import { subscribeCloudVideoCuration } from '../lib/cloudAccounts';
 import { YOUTUBE_CHANNEL_URL } from '../lib/externalLinks';
 import { useModalScrollLock } from '../lib/modalScrollLock';
 import {
@@ -23,7 +22,9 @@ import {
   buildDeleteVideoCuration,
   buildMoveVideoUpCuration,
   buildRestoreDeletedVideosCuration,
+  ensureGlobalVideoCurationSync,
   fetchEffectiveVideoCuration,
+  hydrateVideoCurationFromIndexedDb,
   loadBaseVideoCatalog,
   pickNewerVideoCuration,
   readCachedVideoCuration,
@@ -128,9 +129,15 @@ export const VideosView: React.FC<VideosViewProps> = ({ user, liveEvent }) => {
       setLoading(true);
       setLoadError(null);
       try {
+        const idbCuration = await hydrateVideoCurationFromIndexedDb().catch(() =>
+          readCachedVideoCuration()
+        );
+        setCuration((prev) => pickNewerVideoCuration(prev, idbCuration));
         const [loadedCatalog, remoteCuration] = await Promise.all([
           loadBaseVideoCatalog(signal),
-          fetchEffectiveVideoCuration().catch(() => readCachedVideoCuration()),
+          fetchEffectiveVideoCuration({ allowAdminReconcile: canManageVideos }).catch(() =>
+            readCachedVideoCuration()
+          ),
         ]);
         setCatalog(loadedCatalog);
         setCuration((prev) => pickNewerVideoCuration(prev, remoteCuration));
@@ -141,7 +148,7 @@ export const VideosView: React.FC<VideosViewProps> = ({ user, liveEvent }) => {
         setLoading(false);
       }
     },
-    [t.videos.loadError]
+    [canManageVideos, t.videos.loadError]
   );
 
   useEffect(() => {
@@ -150,23 +157,17 @@ export const VideosView: React.FC<VideosViewProps> = ({ user, liveEvent }) => {
     return () => controller.abort();
   }, [loadCatalogAndCuration]);
 
-  // Real-time cloud & cross-tab sync so deletions and reorders propagate to all users
+  // Unified real-time cloud (singleton) & cross-tab sync so deletions and reorders propagate to all users
   useEffect(() => {
-    const unsubCloud = subscribeCloudVideoCuration((cloudCuration) => {
-      setCuration((prev) => {
-        const best = pickNewerVideoCuration(prev, cloudCuration);
-        writeCachedVideoCuration(best);
-        return best;
-      });
-    });
+    const unsubGlobal = ensureGlobalVideoCurationSync({ allowAdminReconcile: canManageVideos });
     const unsubLocal = subscribeLocalVideoCuration((localCuration) => {
       setCuration((prev) => pickNewerVideoCuration(prev, localCuration));
     });
     return () => {
-      unsubCloud();
+      unsubGlobal();
       unsubLocal();
     };
-  }, []);
+  }, [canManageVideos]);
 
   // WebSocket broadcast listener from Express server
   useEffect(() => {

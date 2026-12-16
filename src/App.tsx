@@ -52,6 +52,7 @@ import {
   applyPeerProfileDeltaToLocalCache,
   applyUserProfileUpdateToLocalCache,
   flushPendingMutationsWithBackoff,
+  runConsistencyCheckNow,
   startGlobalConsistencyChecker,
   subscribeAccountValidityLocal,
   subscribeLocalAnnouncements,
@@ -127,6 +128,14 @@ import {
   signOutFirebaseCloud,
   syncCurrentUserToFirestore,
 } from './lib/cloudAccounts';
+import {
+  broadcastVideoCurationUpdated,
+  ensureGlobalVideoCurationSync,
+  fetchEffectiveVideoCuration,
+  pickNewerVideoCuration,
+  readCachedVideoCuration,
+  sanitizeVideoCuration,
+} from './lib/videoCatalog';
 
 const VALID_TABS: ReadonlySet<TabId> = new Set<TabId>([
   'home',
@@ -321,6 +330,7 @@ export default function App() {
   const communityNavSeqRef = useRef(1);
   const wsRef = useRef<WebSocket | null>(null);
   const wsEventSeqRef = useRef(0);
+  const wsHasConnectedOnceRef = useRef(false);
   const promptedFirstLoginUserIdsRef = useRef<Set<number>>(new Set());
   const userRef = useRef<User | null>(null);
   const explicitSignOutRef = useRef(false);
@@ -356,6 +366,11 @@ export default function App() {
   useEffect(() => {
     void fetchPublicSettings();
   }, [fetchPublicSettings]);
+
+  // Keep global video curation (deletions & custom order) synced app-wide across Firestore, IndexedDB, & tabs
+  useEffect(() => {
+    return ensureGlobalVideoCurationSync({ allowAdminReconcile: isPrivileged });
+  }, [isPrivileged]);
 
   // Real-time local-first hero banner synchronization across devices & tabs
   useEffect(() => {
@@ -986,8 +1001,22 @@ export default function App() {
           ws.close();
           return;
         }
+        const isReconnect = wsHasConnectedOnceRef.current;
+        wsHasConnectedOnceRef.current = true;
         setWsConnected(true);
         ws.send(JSON.stringify({ type: 'presence:section', section: activeTab }));
+        if (isReconnect) {
+          const currentUser = userRef.current;
+          const privilegedNow = Boolean(
+            currentUser && (currentUser.role === 'teacher' || currentUser.isAdmin)
+          );
+          void fetchEffectiveVideoCuration({ allowAdminReconcile: privilegedNow }).catch(() => {});
+          void fetchAnnouncements();
+          void fetchNotifications();
+          if (currentUser) {
+            void runConsistencyCheckNow(currentUser, 'online').catch(() => {});
+          }
+        }
       };
 
       ws.onmessage = (event) => {
@@ -1153,6 +1182,14 @@ export default function App() {
                 });
               }
             }
+            if (msg.type === 'videos:curation' && msg.payload) {
+              const incomingCuration = sanitizeVideoCuration(msg.payload);
+              const mergedCuration = pickNewerVideoCuration(
+                readCachedVideoCuration(),
+                incomingCuration
+              );
+              broadcastVideoCurationUpdated(mergedCuration);
+            }
             wsEventSeqRef.current += 1;
             setLiveCommunityEvent({
               seq: wsEventSeqRef.current,
@@ -1200,6 +1237,7 @@ export default function App() {
 
     return () => {
       cancelled = true;
+      wsHasConnectedOnceRef.current = false;
       if (reconnectTimer) clearTimeout(reconnectTimer);
       if (wsRef.current) {
         wsRef.current.close();
@@ -2486,6 +2524,7 @@ export default function App() {
                         grade: updated.grade,
                         avatar_url: updated.avatar_url,
                         bio: updated.bio,
+                        lastActiveAt: updated.lastActiveAt || new Date().toISOString(),
                       },
                     });
                     void syncCurrentUserToFirestore(updated)

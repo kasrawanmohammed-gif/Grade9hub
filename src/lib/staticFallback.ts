@@ -2682,6 +2682,7 @@ export async function handleStaticApiFallback(
       grade: String(body.grade ?? currentUser.grade).trim().slice(0, 40),
       bio: String(body.bio ?? currentUser.bio).trim().slice(0, 500),
       birthday: String(body.birthday ?? currentUser.birthday ?? '').trim().slice(0, 20),
+      lastActiveAt: new Date().toISOString(),
     };
     const token = getSessionTokenLocal() || `local_${updated.id}`;
     saveSessionAndCachedUser(updated, token);
@@ -2706,7 +2707,11 @@ export async function handleStaticApiFallback(
     if (!dataUrl) {
       throw new StaticFallbackHttpError('Unable to read uploaded profile picture.', 400);
     }
-    const updated: User = { ...currentUser, avatar_url: dataUrl };
+    const updated: User = {
+      ...currentUser,
+      avatar_url: dataUrl,
+      lastActiveAt: new Date().toISOString(),
+    };
     const token = getSessionTokenLocal() || `local_${updated.id}`;
     saveSessionAndCachedUser(updated, token);
     await runCloudSyncWithTimeout(() => syncCurrentUserToFirestore(updated), 4500);
@@ -2718,7 +2723,11 @@ export async function handleStaticApiFallback(
     if (!currentUser) {
       throw new StaticFallbackHttpError('Not signed in.', 401);
     }
-    const updated: User = { ...currentUser, avatar_url: '' };
+    const updated: User = {
+      ...currentUser,
+      avatar_url: '',
+      lastActiveAt: new Date().toISOString(),
+    };
     const token = getSessionTokenLocal() || `local_${updated.id}`;
     saveSessionAndCachedUser(updated, token);
     await runCloudSyncWithTimeout(() => syncCurrentUserToFirestore(updated), 4500);

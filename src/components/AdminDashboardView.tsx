@@ -49,7 +49,6 @@ import {
   getLastCloudSyncDiagnostics,
   MAIN_ADMIN_EMAIL,
   reconcileAndBackfillAllAccountsAsAdmin,
-  subscribeCloudVideoCuration,
   updateCloudUserAsAdmin,
 } from '../lib/cloudAccounts';
 import { useAdminStats } from '../hooks/useStats';
@@ -64,7 +63,9 @@ import {
   buildDeleteVideoCuration,
   buildMoveVideoUpCuration,
   buildRestoreDeletedVideosCuration,
+  ensureGlobalVideoCurationSync,
   fetchEffectiveVideoCuration,
+  hydrateVideoCurationFromIndexedDb,
   loadBaseVideoCatalog,
   pickNewerVideoCuration,
   readCachedVideoCuration,
@@ -1260,9 +1261,19 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
     let active = true;
     const controller = new AbortController();
 
+    void hydrateVideoCurationFromIndexedDb()
+      .then((idbCuration) => {
+        if (active) {
+          setAdminVideoCuration((prev) => pickNewerVideoCuration(prev, idbCuration));
+        }
+      })
+      .catch(() => {});
+
     void Promise.all([
       loadBaseVideoCatalog(controller.signal).catch(() => null),
-      fetchEffectiveVideoCuration().catch(() => readCachedVideoCuration()),
+      fetchEffectiveVideoCuration({ allowAdminReconcile: true }).catch(() =>
+        readCachedVideoCuration()
+      ),
     ]).then(([catalogData, remoteCuration]) => {
       if (!active) return;
       if (catalogData?.videos) {
@@ -1273,14 +1284,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
       }
     });
 
-    const unsubCloud = subscribeCloudVideoCuration((cloudCuration) => {
-      if (!active) return;
-      setAdminVideoCuration((prev) => {
-        const best = pickNewerVideoCuration(prev, cloudCuration);
-        writeCachedVideoCuration(best);
-        return best;
-      });
-    });
+    const unsubGlobal = ensureGlobalVideoCurationSync({ allowAdminReconcile: true });
     const unsubLocal = subscribeLocalVideoCuration((localCuration) => {
       if (!active) return;
       setAdminVideoCuration((prev) => pickNewerVideoCuration(prev, localCuration));
@@ -1289,7 +1293,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
     return () => {
       active = false;
       controller.abort();
-      unsubCloud();
+      unsubGlobal();
       unsubLocal();
     };
   }, [monitoringTab]);

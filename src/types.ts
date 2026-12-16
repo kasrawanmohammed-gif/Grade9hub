@@ -15,6 +15,7 @@ export interface User {
   isRestricted?: boolean;
   restrictionReason?: string;
   lastLoginAt?: string;
+  lastActiveAt?: string;
   created_at: string;
 }
 

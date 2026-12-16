@@ -3,7 +3,9 @@ import { apiFetch, isStaticBackendActive } from './api';
 import {
   fetchCloudVideoCuration,
   saveCloudVideoCuration,
+  subscribeCloudVideoCuration,
 } from './cloudAccounts';
+import { getIndexedDbVideoCuration, saveIndexedDbVideoCuration } from './dataSync';
 import { auth } from './firebase';
 
 export const VIDEO_CURATION_STORAGE_KEY = 'grade9hub_video_curation_cache_v1';
@@ -63,6 +65,24 @@ export function sanitizeVideoCuration(raw: unknown): VideoCurationState {
     deletedIds,
     updatedAtMs,
   };
+}
+
+export function areVideoCurationsEqual(
+  a: VideoCurationState | null | undefined,
+  b: VideoCurationState | null | undefined
+): boolean {
+  const cleanA = sanitizeVideoCuration(a);
+  const cleanB = sanitizeVideoCuration(b);
+  if (cleanA.updatedAtMs !== cleanB.updatedAtMs) return false;
+  if (cleanA.orderedIds.length !== cleanB.orderedIds.length) return false;
+  if (cleanA.deletedIds.length !== cleanB.deletedIds.length) return false;
+  for (let i = 0; i < cleanA.orderedIds.length; i += 1) {
+    if (cleanA.orderedIds[i] !== cleanB.orderedIds[i]) return false;
+  }
+  for (let i = 0; i < cleanA.deletedIds.length; i += 1) {
+    if (cleanA.deletedIds[i] !== cleanB.deletedIds[i]) return false;
+  }
+  return true;
 }
 
 export function pickNewerVideoCuration(
@@ -243,6 +263,7 @@ export function writeCachedVideoCuration(curation: VideoCurationState): VideoCur
   } catch {
     // ignore quota errors
   }
+  void saveIndexedDbVideoCuration(clean).catch(() => {});
   return clean;
 }
 
@@ -266,6 +287,22 @@ export function broadcastVideoCurationUpdated(curation: VideoCurationState): voi
     }
   } catch {
     // ignore BroadcastChannel failures
+  }
+}
+
+export async function hydrateVideoCurationFromIndexedDb(): Promise<VideoCurationState> {
+  const localCache = readCachedVideoCuration();
+  try {
+    const idbRaw = await getIndexedDbVideoCuration();
+    if (!idbRaw) return localCache;
+    const idbClean = sanitizeVideoCuration(idbRaw);
+    const best = pickNewerVideoCuration(localCache, idbClean);
+    if (!areVideoCurationsEqual(best, localCache)) {
+      broadcastVideoCurationUpdated(best);
+    }
+    return best;
+  } catch {
+    return localCache;
   }
 }
 
@@ -358,20 +395,90 @@ export async function loadBaseVideoCatalog(signal?: AbortSignal): Promise<Youtub
   }
 }
 
-export async function fetchEffectiveVideoCuration(): Promise<VideoCurationState> {
-  const [serverRes, cloudRes] = await Promise.all([
+export async function fetchEffectiveVideoCuration(opts?: {
+  allowAdminReconcile?: boolean;
+}): Promise<VideoCurationState> {
+  const [serverRes, cloudRes, idbLocal] = await Promise.all([
     apiFetch<{ curation?: VideoCurationState }>('/api/videos/curation').catch(() => null),
     fetchCloudVideoCuration().catch(() => null),
+    hydrateVideoCurationFromIndexedDb().catch(() => readCachedVideoCuration()),
   ]);
 
   const serverClean = serverRes?.curation ? sanitizeVideoCuration(serverRes.curation) : null;
   const cloudClean = cloudRes ? sanitizeVideoCuration(cloudRes) : null;
-  const remoteBest = pickNewerVideoCuration(serverClean, cloudClean);
 
-  if (remoteBest.updatedAtMs > 0 || serverClean || cloudClean) {
-    return writeCachedVideoCuration(remoteBest);
+  if (serverClean || cloudClean) {
+    const remoteBest = pickNewerVideoCuration(serverClean, cloudClean);
+
+    // If an admin session detects divergence between Express SQLite and Firestore, reconcile the lagging remote store quietly
+    if (opts?.allowAdminReconcile && serverClean && cloudClean && !areVideoCurationsEqual(serverClean, cloudClean)) {
+      if (serverClean.updatedAtMs > cloudClean.updatedAtMs && auth.currentUser) {
+        void saveCloudVideoCuration(serverClean).catch(() => {});
+      } else if (cloudClean.updatedAtMs > serverClean.updatedAtMs && !isStaticBackendActive()) {
+        void apiFetch('/api/admin/videos/curation', {
+          method: 'PUT',
+          body: JSON.stringify(cloudClean),
+        }).catch(() => {});
+      }
+    }
+
+    if (!areVideoCurationsEqual(remoteBest, idbLocal)) {
+      broadcastVideoCurationUpdated(remoteBest);
+    } else {
+      writeCachedVideoCuration(remoteBest);
+    }
+    return remoteBest;
   }
-  return readCachedVideoCuration();
+
+  return idbLocal;
+}
+
+// Singleton global producer so Firestore `video_curation/global` + IndexedDB stay unified app-wide
+let globalVideoSyncConsumers = 0;
+let globalVideoCloudUnsub: (() => void) | null = null;
+let globalVideoAdminReconcile = false;
+
+export function ensureGlobalVideoCurationSync(opts?: {
+  allowAdminReconcile?: boolean;
+}): () => void {
+  globalVideoSyncConsumers += 1;
+  if (opts?.allowAdminReconcile) {
+    globalVideoAdminReconcile = true;
+  }
+  if (!globalVideoCloudUnsub) {
+    globalVideoCloudUnsub = subscribeCloudVideoCuration((cloudCuration) => {
+      const cleanCloud = sanitizeVideoCuration(cloudCuration);
+      const currentLocal = readCachedVideoCuration();
+      const nextBest = pickNewerVideoCuration(currentLocal, cleanCloud);
+      if (!areVideoCurationsEqual(nextBest, currentLocal)) {
+        broadcastVideoCurationUpdated(nextBest);
+      } else {
+        writeCachedVideoCuration(nextBest);
+      }
+      if (
+        globalVideoAdminReconcile &&
+        !isStaticBackendActive() &&
+        cleanCloud.updatedAtMs > currentLocal.updatedAtMs
+      ) {
+        void apiFetch('/api/admin/videos/curation', {
+          method: 'PUT',
+          body: JSON.stringify(cleanCloud),
+        }).catch(() => {});
+      }
+    });
+  }
+  void fetchEffectiveVideoCuration({ allowAdminReconcile: globalVideoAdminReconcile }).catch(
+    () => {}
+  );
+
+  return () => {
+    globalVideoSyncConsumers = Math.max(0, globalVideoSyncConsumers - 1);
+    if (globalVideoSyncConsumers === 0 && globalVideoCloudUnsub) {
+      globalVideoCloudUnsub();
+      globalVideoCloudUnsub = null;
+      globalVideoAdminReconcile = false;
+    }
+  };
 }
 
 export async function saveGlobalVideoCuration(
