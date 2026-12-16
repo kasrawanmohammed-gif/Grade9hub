@@ -4706,15 +4706,213 @@ export async function sendCloudDirectMessage(params: {
   }
 }
 
+export const TEACHER_CLOUD_INBOX_UID = 'teacher_grade9hub_inbox';
+
+async function loadCloudTeacherUids(): Promise<Set<string>> {
+  const uids = new Set<string>([TEACHER_CLOUD_INBOX_UID]);
+  try {
+    const snaps = await getDocs(
+      query(collection(db, 'peer_presence'), where('role', '==', 'teacher'), limit(20))
+    );
+    snaps.forEach((docSnap) => {
+      const uid = clampStr((docSnap.data()?.uid as string) || docSnap.id, 128);
+      if (VALID_ID_REGEX.test(uid)) {
+        uids.add(uid);
+      }
+    });
+  } catch {
+    // fallback to TEACHER_CLOUD_INBOX_UID + senderRole check
+  }
+  return uids;
+}
+
+function isTeacherCloudMessage(
+  msg: CloudDirectMessageRecord,
+  teacherUids: Set<string>
+): boolean {
+  if (msg.senderRole === 'teacher') return true;
+  if (msg.recipientUid === TEACHER_CLOUD_INBOX_UID) return true;
+  if (teacherUids.has(msg.senderUid) || teacherUids.has(msg.recipientUid)) return true;
+  return false;
+}
+
+export async function resolveCloudTeacherPeer(): Promise<{
+  uid: string;
+  numericId: number;
+  name: string;
+  avatarUrl: string;
+} | null> {
+  await auth.authStateReady().catch(() => {});
+  const fbUser = auth.currentUser;
+  if (!isTrustedCloudAuthUser(fbUser) || !VALID_ID_REGEX.test(fbUser.uid)) {
+    return null;
+  }
+  try {
+    const snaps = await getDocs(
+      query(collection(db, 'peer_presence'), where('role', '==', 'teacher'), limit(20))
+    );
+    const candidates: Array<{
+      uid: string;
+      numericId: number;
+      name: string;
+      avatarUrl: string;
+      isAdmin: boolean;
+    }> = [];
+    snaps.forEach((docSnap) => {
+      const d = docSnap.data();
+      const uid = clampStr(d.uid || docSnap.id, 128);
+      if (!VALID_ID_REGEX.test(uid) || uid === fbUser.uid) return;
+      candidates.push({
+        uid,
+        numericId: Number(d.numericId) || stableNumericId(uid),
+        name: clampStr(d.name || 'Mr. Kasrawan', 120) || 'Mr. Kasrawan',
+        avatarUrl: sanitizeAvatarForFirestore(d.avatarUrl),
+        isAdmin: Boolean(d.isAdmin),
+      });
+    });
+    candidates.sort((a, b) => Number(b.isAdmin) - Number(a.isAdmin));
+    if (candidates.length > 0) {
+      const top = candidates[0];
+      return {
+        uid: top.uid,
+        numericId: top.numericId,
+        name: top.name,
+        avatarUrl: top.avatarUrl,
+      };
+    }
+  } catch {
+    // ignore peer_presence lookup fallback
+  }
+  return null;
+}
+
+export async function fetchCloudTeacherMessages(
+  viewerRole: 'student' | 'teacher'
+): Promise<CloudDirectMessageRecord[]> {
+  await auth.authStateReady().catch(() => {});
+  const fbUser = auth.currentUser;
+  if (!isTrustedCloudAuthUser(fbUser) || !VALID_ID_REGEX.test(fbUser.uid)) {
+    return [];
+  }
+  try {
+    const teacherUids = await loadCloudTeacherUids();
+    if (viewerRole === 'teacher') {
+      teacherUids.add(fbUser.uid);
+    }
+    const isAdminViewer =
+      viewerRole === 'teacher' &&
+      ((fbUser.email || '').trim().toLowerCase() === MAIN_ADMIN_EMAIL ||
+        (await isCurrentUserCloudAdmin().catch(() => false)));
+
+    const q = isAdminViewer
+      ? query(collection(db, 'direct_messages'), limit(250))
+      : query(
+          collection(db, 'direct_messages'),
+          where('participants', 'array-contains', fbUser.uid),
+          limit(250)
+        );
+    const snaps = await getDocs(q);
+    const list: CloudDirectMessageRecord[] = [];
+    snaps.forEach((docSnap) => {
+      const mapped = mapDocToCloudDirectMessage(docSnap.id, docSnap.data());
+      if (isTeacherCloudMessage(mapped, teacherUids)) {
+        list.push(mapped);
+      }
+    });
+    list.sort((a, b) => Date.parse(a.createdAtIso) - Date.parse(b.createdAtIso) || a.id - b.id);
+    return list;
+  } catch (err) {
+    logStructuredFirestoreError('teacher_messages', err, OperationType.LIST, 'direct_messages');
+    return [];
+  }
+}
+
+export function subscribeCloudTeacherMessages(
+  viewerRole: 'student' | 'teacher',
+  onMessagesChanged: (messages: CloudDirectMessageRecord[]) => void
+): () => void {
+  let disposed = false;
+  let unsubSnap: (() => void) | null = null;
+
+  const start = async () => {
+    await auth.authStateReady().catch(() => {});
+    if (disposed) return;
+    const fbUser = auth.currentUser;
+    if (!isTrustedCloudAuthUser(fbUser) || !VALID_ID_REGEX.test(fbUser.uid)) return;
+
+    const teacherUids = await loadCloudTeacherUids();
+    if (disposed) return;
+    if (viewerRole === 'teacher') {
+      teacherUids.add(fbUser.uid);
+    }
+    const isAdminViewer =
+      viewerRole === 'teacher' &&
+      ((fbUser.email || '').trim().toLowerCase() === MAIN_ADMIN_EMAIL ||
+        (await isCurrentUserCloudAdmin().catch(() => false)));
+    if (disposed) return;
+
+    const q = isAdminViewer
+      ? query(collection(db, 'direct_messages'), limit(250))
+      : query(
+          collection(db, 'direct_messages'),
+          where('participants', 'array-contains', fbUser.uid),
+          limit(250)
+        );
+
+    unsubSnap = onSnapshot(
+      q,
+      (snaps) => {
+        if (disposed) return;
+        clearCloudError('teacher_messages_live');
+        const list: CloudDirectMessageRecord[] = [];
+        snaps.forEach((docSnap) => {
+          const mapped = mapDocToCloudDirectMessage(docSnap.id, docSnap.data());
+          if (isTeacherCloudMessage(mapped, teacherUids)) {
+            list.push(mapped);
+          }
+        });
+        list.sort((a, b) => Date.parse(a.createdAtIso) - Date.parse(b.createdAtIso) || a.id - b.id);
+        onMessagesChanged(list);
+      },
+      (err) => {
+        logStructuredFirestoreError(
+          'teacher_messages_live',
+          err,
+          OperationType.LIST,
+          'direct_messages'
+        );
+      }
+    );
+  };
+
+  void start();
+  return () => {
+    disposed = true;
+    if (unsubSnap) {
+      try {
+        unsubSnap();
+      } catch {
+        // ignore unsubscribe error
+      }
+    }
+  };
+}
+
 export async function deleteCloudDirectMessage(messageIdOrNumeric: number | string): Promise<void> {
+  await auth.authStateReady().catch(() => {});
   const fbUser = auth.currentUser;
   if (!isTrustedCloudAuthUser(fbUser) || !VALID_ID_REGEX.test(fbUser.uid)) return;
   try {
-    const q = query(
-      collection(db, 'direct_messages'),
-      where('participants', 'array-contains', fbUser.uid),
-      limit(250)
-    );
+    const isAdminViewer =
+      (fbUser.email || '').trim().toLowerCase() === MAIN_ADMIN_EMAIL ||
+      (await isCurrentUserCloudAdmin().catch(() => false));
+    const q = isAdminViewer
+      ? query(collection(db, 'direct_messages'), limit(250))
+      : query(
+          collection(db, 'direct_messages'),
+          where('participants', 'array-contains', fbUser.uid),
+          limit(250)
+        );
     const snaps = await getDocs(q);
     for (const snap of snaps.docs) {
       const d = snap.data();
@@ -4725,8 +4923,8 @@ export async function deleteCloudDirectMessage(messageIdOrNumeric: number | stri
         await deleteDoc(snap.ref);
       }
     }
-  } catch {
-    // ignore cloud DM delete failures
+  } catch (err) {
+    logStructuredFirestoreError('direct_message_delete', err, OperationType.DELETE, 'direct_messages');
   }
 }
 

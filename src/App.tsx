@@ -1145,6 +1145,7 @@ export default function App() {
           } else if (
             msg.type &&
             (msg.type.startsWith('community:') ||
+              msg.type.startsWith('teacher:') ||
               msg.type === 'admin:community_event' ||
               msg.type === 'videos:curation')
           ) {

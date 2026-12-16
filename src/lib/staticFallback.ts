@@ -46,6 +46,8 @@ import {
   QuizAttempt,
   QuizQuestionResult,
   QuizSubmissionResponse,
+  TeacherMessage,
+  TeacherThread,
   TextbookResource,
   TextbooksQAResponse,
   TextbookStudyQA,
@@ -63,23 +65,27 @@ import {
   fetchCloudAppSettings,
   fetchCloudDirectMessages,
   fetchCloudHeroBanners,
-  fetchCloudVideoCuration,
   fetchCloudRegisteredUsersAsAdmin,
+  fetchCloudTeacherMessages,
+  fetchCloudVideoCuration,
   fetchFirestoreLeaderboard,
   getLastCloudSyncDiagnostics,
   isCurrentUserCloudRevoked,
+  isPermissionDeniedError,
   isTrustedCloudAuthUser,
   MAIN_ADMIN_EMAIL,
   pullAllPeerPresence,
   pullCloudUserProfile,
   recordFreshLoginTimestamp,
   recordQuizAttemptToCloud,
+  resolveCloudTeacherPeer,
   saveCloudAppSettings,
   saveCloudHeroBanners,
   saveCloudVideoCuration,
   sendCloudDirectMessage,
   syncCloudPeerPresence,
   syncCurrentUserToFirestore,
+  TEACHER_CLOUD_INBOX_UID,
   updateCloudUserAsAdmin,
 } from './cloudAccounts';
 import { decryptAdminVaultWithPassword } from './recoveryVault';
@@ -102,7 +108,55 @@ const STATIC_COMMUNITY_KEY = 'grade9hub_static_community_v1';
 const STATIC_ANNOUNCEMENTS_KEY = 'grade9hub_static_announcements_v1';
 const STATIC_NOTIFICATIONS_KEY = 'grade9hub_static_notifications_v1';
 const STATIC_READ_ANNOUNCEMENTS_KEY = 'grade9hub_static_read_ann_ids_v1';
+const STATIC_TEACHER_MESSAGES_KEY = 'grade9hub_static_teacher_messages_v1';
 const PRESENCE_TTL_MS = 90_000;
+
+interface StoredStaticTeacherMessage extends TeacherMessage {
+  student_uid?: string;
+  student_email?: string;
+  student_name?: string;
+  student_avatar_url?: string;
+  cloud_message_id?: string;
+}
+
+function getStaticTeacherMessagesStore(): StoredStaticTeacherMessage[] {
+  const raw = readLocalJson<unknown>(STATIC_TEACHER_MESSAGES_KEY, []);
+  return Array.isArray(raw) ? (raw as StoredStaticTeacherMessage[]) : [];
+}
+
+function saveStaticTeacherMessagesStore(list: StoredStaticTeacherMessage[]): void {
+  const trimmed = list.slice(-300);
+  if (writeLocalJson(STATIC_TEACHER_MESSAGES_KEY, trimmed)) return;
+  const compacted = trimmed.slice(-100).map((m) => ({
+    ...m,
+    attachment_url:
+      m.attachment_url && m.attachment_url.length > 60_000 ? null : m.attachment_url,
+  }));
+  writeLocalJson(STATIC_TEACHER_MESSAGES_KEY, compacted);
+}
+
+function formatTeacherCloudError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err || 'Failed to deliver message.');
+  let parsedError = raw;
+  if (raw.trim().startsWith('{')) {
+    try {
+      const obj = JSON.parse(raw) as { error?: string };
+      if (typeof obj?.error === 'string' && obj.error) {
+        parsedError = obj.error;
+      }
+    } catch {
+      // keep raw
+    }
+  }
+  if (isPermissionDeniedError(parsedError) || isPermissionDeniedError(err)) {
+    return 'Unable to send message due to cloud account permissions. Please sign out and sign back in with your verified Google account.';
+  }
+  const lower = parsedError.toLowerCase();
+  if (lower.includes('offline') || lower.includes('network') || lower.includes('unavailable')) {
+    return 'Network unavailable. Please check your internet connection and try again.';
+  }
+  return parsedError;
+}
 
 const DEFAULT_APP_SETTINGS: AppSettings = {
   allowStudentRegistration: true,
@@ -3252,10 +3306,461 @@ async function triggerVercelPushSend(payload: Record<string, unknown>): Promise<
     return { ok: true };
   }
   if (pathname === '/api/messages/threads' && method === 'GET') {
-    return { threads: [] };
+    const viewer = getCachedUserLocal();
+    if (!viewer) {
+      throw new StaticFallbackHttpError('Please sign in to view teacher messages.', 401);
+    }
+    const isPrivileged = viewer.role === 'teacher' || Boolean(viewer.isAdmin);
+    const localMsgs = getStaticTeacherMessagesStore();
+    const [{ users, peers }, cloudMsgs] = await Promise.all([
+      buildMergedAccountsRegistry().catch(() => ({ users: [], peers: [] })),
+      fetchCloudTeacherMessages(isPrivileged ? 'teacher' : 'student').catch(() => []),
+    ]);
+
+    if (!isPrivileged) {
+      const threads: TeacherThread[] = [
+        {
+          student_id: viewer.id,
+          student_name: viewer.name,
+          student_email: viewer.email,
+          student_grade: viewer.grade || '',
+          student_avatar_url: viewer.avatar_url || '',
+          student_online: true,
+          student_last_active_at: viewer.lastActiveAt || new Date().toISOString(),
+          unread_count: 0,
+        },
+      ];
+      return { threads };
+    }
+
+    const uidToAccount = new Map(
+      users.filter((u) => Boolean(u.cloudUid)).map((u) => [u.cloudUid!, u])
+    );
+    const idToAccount = new Map(users.map((u) => [u.id, u]));
+    const peerById = new Map(peers.map((p) => [p.id, p]));
+    const myFbUid = auth.currentUser?.uid || '';
+
+    interface ThreadAccum {
+      student_id: number;
+      student_name: string;
+      student_email: string;
+      student_grade: string;
+      student_avatar_url?: string;
+      student_online?: boolean;
+      student_last_active_at?: string;
+      last_message_at: string;
+      last_message_text: string;
+      last_attachment_name: string | null;
+      unread_count: number;
+    }
+
+    const threadMap = new Map<number, ThreadAccum>();
+    const upsertThreadFromMessage = (msg: {
+      student_id: number;
+      student_name?: string;
+      student_email?: string;
+      student_grade?: string;
+      student_avatar_url?: string;
+      message_text: string;
+      attachment_name: string | null;
+      created_at: string;
+    }) => {
+      const acc = idToAccount.get(msg.student_id);
+      const peer = peerById.get(msg.student_id);
+      const prev = threadMap.get(msg.student_id);
+      const msgTime = Date.parse(msg.created_at) || 0;
+      const prevTime = prev ? Date.parse(prev.last_message_at) || 0 : -1;
+      const isNewer = msgTime >= prevTime;
+
+      threadMap.set(msg.student_id, {
+        student_id: msg.student_id,
+        student_name:
+          acc?.name || peer?.name || msg.student_name || prev?.student_name || 'Grade 9 Student',
+        student_email: acc?.email || msg.student_email || prev?.student_email || '',
+        student_grade: acc?.grade || peer?.grade || msg.student_grade || prev?.student_grade || '',
+        student_avatar_url:
+          acc?.avatar_url ||
+          peer?.avatar_url ||
+          msg.student_avatar_url ||
+          prev?.student_avatar_url ||
+          '',
+        student_online: Boolean(acc?.online ?? peer?.online ?? prev?.student_online),
+        student_last_active_at:
+          acc?.lastActiveAt || peer?.lastActiveAt || prev?.student_last_active_at || '',
+        last_message_at: isNewer ? msg.created_at : prev!.last_message_at,
+        last_message_text: isNewer ? msg.message_text : prev!.last_message_text,
+        last_attachment_name: isNewer ? msg.attachment_name : prev!.last_attachment_name,
+        unread_count: 0,
+      });
+    };
+
+    for (const m of localMsgs) {
+      upsertThreadFromMessage({
+        student_id: m.student_id,
+        student_name: m.student_name || (m.sender_role === 'student' ? m.sender_name : undefined),
+        student_email: m.student_email,
+        student_avatar_url:
+          m.student_avatar_url || (m.sender_role === 'student' ? m.sender_avatar_url : undefined),
+        message_text: m.message_text,
+        attachment_name: m.attachment_name,
+        created_at: m.created_at,
+      });
+    }
+
+    for (const cm of cloudMsgs) {
+      const isTeacherSender =
+        cm.senderRole === 'teacher' || (myFbUid && cm.senderUid === myFbUid);
+      const studentUid = isTeacherSender ? cm.recipientUid : cm.senderUid;
+      if (studentUid === TEACHER_CLOUD_INBOX_UID) continue;
+      const matched = studentUid ? uidToAccount.get(studentUid) : undefined;
+      if (matched && (matched.role === 'teacher' || matched.isAdmin)) continue;
+      const studentId =
+        matched?.id || (isTeacherSender ? cm.recipientNumericId : cm.senderNumericId);
+      if (!studentId || studentId === viewer.id) continue;
+
+      upsertThreadFromMessage({
+        student_id: studentId,
+        student_name: matched?.name || (isTeacherSender ? cm.recipientName : cm.senderName),
+        student_email: matched?.email || '',
+        student_grade: matched?.grade || '',
+        student_avatar_url:
+          matched?.avatar_url || (!isTeacherSender ? cm.senderAvatarUrl : undefined),
+        message_text: cm.messageText,
+        attachment_name: cm.attachmentName,
+        created_at: cm.createdAtIso,
+      });
+    }
+
+    const threads: TeacherThread[] = Array.from(threadMap.values()).sort(
+      (a, b) => Date.parse(b.last_message_at) - Date.parse(a.last_message_at)
+    );
+    return { threads };
   }
-  if (pathname.startsWith('/api/messages/') && method === 'GET') {
-    return { messages: [] };
+
+  const staticTeacherDeleteMatch = pathname.match(/^\/api\/messages\/(\d+)$/);
+  if (staticTeacherDeleteMatch && method === 'DELETE') {
+    const viewer = getCachedUserLocal();
+    if (!viewer) {
+      throw new StaticFallbackHttpError('Please sign in first.', 401);
+    }
+    if (viewer.role !== 'teacher' && !viewer.isAdmin) {
+      throw new StaticFallbackHttpError('Teacher access required.', 403);
+    }
+    const targetId = Number(staticTeacherDeleteMatch[1]);
+    const localMsgs = getStaticTeacherMessagesStore();
+    const removed = localMsgs.find((m) => m.id === targetId);
+    saveStaticTeacherMessagesStore(localMsgs.filter((m) => m.id !== targetId));
+    await deleteCloudDirectMessage(removed?.cloud_message_id || targetId).catch(() => {});
+    return { ok: true };
+  }
+
+  const staticTeacherThreadMatch = pathname.match(/^\/api\/messages\/(\d+)$/);
+  if (staticTeacherThreadMatch && method === 'GET') {
+    const viewer = getCachedUserLocal();
+    if (!viewer) {
+      throw new StaticFallbackHttpError('Please sign in to view teacher messages.', 401);
+    }
+    const isPrivileged = viewer.role === 'teacher' || Boolean(viewer.isAdmin);
+    const targetStudentId = Number(staticTeacherThreadMatch[1]);
+    if (!isPrivileged && viewer.id !== targetStudentId) {
+      throw new StaticFallbackHttpError(
+        'You can only view your own conversation with your teacher.',
+        403
+      );
+    }
+
+    const localMsgs = getStaticTeacherMessagesStore();
+    const [{ users }, cloudMsgs] = await Promise.all([
+      buildMergedAccountsRegistry().catch(() => ({ users: [], peers: [] })),
+      fetchCloudTeacherMessages(isPrivileged ? 'teacher' : 'student').catch(() => []),
+    ]);
+
+    const uidToAccount = new Map(
+      users.filter((u) => Boolean(u.cloudUid)).map((u) => [u.cloudUid!, u])
+    );
+    const idToAccount = new Map(users.map((u) => [u.id, u]));
+    const targetAccount = idToAccount.get(targetStudentId);
+    const targetCloudUid = targetAccount?.cloudUid || '';
+    const myFbUid = auth.currentUser?.uid || '';
+
+    const mergedById = new Map<number, TeacherMessage>();
+    for (const m of localMsgs) {
+      const belongs = isPrivileged ? m.student_id === targetStudentId : m.student_id === viewer.id;
+      if (belongs) {
+        mergedById.set(m.id, {
+          id: m.id,
+          student_id: m.student_id,
+          sender_id: m.sender_id,
+          sender_name: m.sender_name,
+          sender_role: m.sender_role,
+          sender_avatar_url: m.sender_avatar_url,
+          message_text: m.message_text,
+          attachment_name: m.attachment_name,
+          attachment_url: m.attachment_url,
+          attachment_mime: m.attachment_mime,
+          attachment_size: m.attachment_size,
+          is_read_by_recipient: m.is_read_by_recipient,
+          created_at: m.created_at,
+        });
+      }
+    }
+
+    for (const cm of cloudMsgs) {
+      const isTeacherSender =
+        cm.senderRole === 'teacher' || (isPrivileged && myFbUid && cm.senderUid === myFbUid);
+      const studentUid = isTeacherSender ? cm.recipientUid : cm.senderUid;
+      const matchedStudent =
+        studentUid && studentUid !== TEACHER_CLOUD_INBOX_UID
+          ? uidToAccount.get(studentUid)
+          : undefined;
+      const resolvedStudentId = !isPrivileged
+        ? viewer.id
+        : matchedStudent?.id || (isTeacherSender ? cm.recipientNumericId : cm.senderNumericId);
+
+      const belongs = !isPrivileged
+        ? (myFbUid && (cm.senderUid === myFbUid || cm.recipientUid === myFbUid)) ||
+          cm.senderNumericId === viewer.id ||
+          cm.recipientNumericId === viewer.id
+        : resolvedStudentId === targetStudentId ||
+          Boolean(
+            targetCloudUid &&
+              (cm.senderUid === targetCloudUid || cm.recipientUid === targetCloudUid)
+          );
+      if (!belongs) continue;
+
+      const senderId = isTeacherSender
+        ? isPrivileged
+          ? viewer.id
+          : cm.senderNumericId === viewer.id
+          ? 1
+          : cm.senderNumericId || 1
+        : isPrivileged
+        ? resolvedStudentId
+        : viewer.id;
+
+      mergedById.set(cm.id, {
+        id: cm.id,
+        student_id: isPrivileged ? targetStudentId : viewer.id,
+        sender_id: senderId,
+        sender_name: cm.senderName,
+        sender_role: cm.senderRole,
+        sender_avatar_url: cm.senderAvatarUrl,
+        message_text: cm.messageText,
+        attachment_name: cm.attachmentName,
+        attachment_url: cm.attachmentUrl,
+        attachment_mime: cm.attachmentMime,
+        attachment_size: null,
+        is_read_by_recipient: 1,
+        created_at: cm.createdAtIso,
+      });
+    }
+
+    const messages = Array.from(mergedById.values()).sort(
+      (a, b) => Date.parse(a.created_at) - Date.parse(b.created_at) || a.id - b.id
+    );
+    return { messages };
+  }
+
+  if (pathname === '/api/messages' && method === 'POST') {
+    const viewer = getCachedUserLocal();
+    if (!viewer) {
+      throw new StaticFallbackHttpError('Please sign in to send a message to your teacher.', 401);
+    }
+    const isPrivileged = viewer.role === 'teacher' || Boolean(viewer.isAdmin);
+    const formData = options.body instanceof FormData ? options.body : null;
+    const messageText = (
+      formData ? String(formData.get('messageText') || '') : String(body.messageText || '')
+    )
+      .trim()
+      .slice(0, 4000);
+    const requestedStudentId = formData
+      ? Number(formData.get('studentId'))
+      : Number(body.studentId);
+    const targetStudentId = isPrivileged ? requestedStudentId : viewer.id;
+
+    if (!targetStudentId || !Number.isInteger(targetStudentId)) {
+      throw new StaticFallbackHttpError('Valid student conversation ID is required.', 400);
+    }
+
+    const rawFile = formData ? formData.get('attachment') || formData.get('file') : null;
+    const hasAttachment = rawFile instanceof File && rawFile.size > 0;
+    if (!messageText && !hasAttachment) {
+      throw new StaticFallbackHttpError('Please write a message or attach an image/file.', 400);
+    }
+
+    let encodedAttachment: {
+      attachmentName: string;
+      attachmentUrl: string;
+      attachmentMime: string;
+    } | null = null;
+    if (hasAttachment && rawFile instanceof File) {
+      try {
+        encodedAttachment = await encodeFileForFirestoreAttachment(rawFile);
+      } catch (err) {
+        throw new StaticFallbackHttpError(
+          err instanceof Error ? err.message : 'Attachment file is too large.',
+          400
+        );
+      }
+    }
+
+    await auth.authStateReady().catch(() => {});
+    const fbUser = auth.currentUser;
+    const hasCloudAuth = isTrustedCloudAuthUser(fbUser);
+
+    const [{ users, peers }, existingCloudMsgs] = await Promise.all([
+      buildMergedAccountsRegistry().catch(() => ({ users: [], peers: [] })),
+      hasCloudAuth
+        ? fetchCloudTeacherMessages(isPrivileged ? 'teacher' : 'student').catch(() => [])
+        : Promise.resolve([]),
+    ]);
+
+    const localMsgs = getStaticTeacherMessagesStore();
+    const idToAccount = new Map(users.map((u) => [u.id, u]));
+    const peerById = new Map(peers.map((p) => [p.id, p]));
+
+    let recipientUid = '';
+    let recipientEmail = '';
+    let recipientNumericId = isPrivileged ? targetStudentId : 1;
+    let recipientName = isPrivileged ? 'Grade 9 Student' : 'Mr. Kasrawan';
+
+    if (!isPrivileged) {
+      const teacherAcc = users.find((u) => u.role === 'teacher' || u.isAdmin);
+      const teacherPeer = peers.find((p) => p.role === 'teacher' || p.isAdmin);
+      const cloudTeacher = hasCloudAuth
+        ? await resolveCloudTeacherPeer().catch(() => null)
+        : null;
+      const candidateUid =
+        cloudTeacher?.uid || teacherAcc?.cloudUid || TEACHER_CLOUD_INBOX_UID;
+      recipientUid = fbUser && candidateUid === fbUser.uid ? TEACHER_CLOUD_INBOX_UID : candidateUid;
+      recipientEmail = teacherAcc?.email || MAIN_ADMIN_EMAIL;
+      recipientNumericId =
+        cloudTeacher?.numericId || teacherPeer?.id || teacherAcc?.id || 1;
+      recipientName =
+        cloudTeacher?.name || teacherPeer?.name || teacherAcc?.name || 'Mr. Kasrawan';
+    } else {
+      const targetAcc = idToAccount.get(targetStudentId);
+      const targetPeer = peerById.get(targetStudentId);
+      const fromCloudHistory = existingCloudMsgs.find(
+        (cm) =>
+          (cm.senderRole === 'student' && cm.senderNumericId === targetStudentId) ||
+          cm.recipientNumericId === targetStudentId
+      );
+      const fromLocalHistory = localMsgs.find(
+        (m) => m.student_id === targetStudentId && Boolean(m.student_uid)
+      );
+      recipientUid =
+        targetAcc?.cloudUid ||
+        (fromCloudHistory
+          ? fromCloudHistory.senderRole === 'student'
+            ? fromCloudHistory.senderUid
+            : fromCloudHistory.recipientUid
+          : '') ||
+        fromLocalHistory?.student_uid ||
+        '';
+      recipientEmail = targetAcc?.email || fromLocalHistory?.student_email || '';
+      recipientNumericId = targetStudentId;
+      recipientName =
+        targetAcc?.name ||
+        targetPeer?.name ||
+        fromLocalHistory?.student_name ||
+        (fromCloudHistory
+          ? fromCloudHistory.senderRole === 'student'
+            ? fromCloudHistory.senderName
+            : fromCloudHistory.recipientName
+          : '') ||
+        'Grade 9 Student';
+    }
+
+    let cloudSaved: Awaited<ReturnType<typeof sendCloudDirectMessage>> | null = null;
+    if (
+      hasCloudAuth &&
+      fbUser &&
+      recipientUid &&
+      recipientUid !== fbUser.uid
+    ) {
+      try {
+        cloudSaved = await sendCloudDirectMessage({
+          recipientUid,
+          senderNumericId: viewer.id,
+          recipientNumericId,
+          senderName: viewer.name,
+          senderAvatarUrl: viewer.avatar_url || '',
+          senderRole: isPrivileged ? 'teacher' : 'student',
+          recipientName,
+          messageText,
+          attachment: encodedAttachment,
+        });
+      } catch (err) {
+        const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+        if (!isOffline) {
+          throw new StaticFallbackHttpError(formatTeacherCloudError(err), 403);
+        }
+      }
+    }
+
+    const senderRole: 'student' | 'teacher' = isPrivileged ? 'teacher' : 'student';
+    const created: StoredStaticTeacherMessage = {
+      id: cloudSaved?.id || Date.now(),
+      student_id: targetStudentId,
+      sender_id: viewer.id,
+      sender_name: viewer.name,
+      sender_role: senderRole,
+      sender_avatar_url: viewer.avatar_url || '',
+      message_text: messageText,
+      attachment_name: cloudSaved?.attachmentName ?? encodedAttachment?.attachmentName ?? null,
+      attachment_url: cloudSaved?.attachmentUrl ?? encodedAttachment?.attachmentUrl ?? null,
+      attachment_mime: cloudSaved?.attachmentMime ?? encodedAttachment?.attachmentMime ?? null,
+      attachment_size: rawFile instanceof File ? rawFile.size : null,
+      is_read_by_recipient: 1,
+      created_at: cloudSaved?.createdAtIso || new Date().toISOString(),
+      student_uid: isPrivileged ? recipientUid : fbUser?.uid || undefined,
+      student_email: isPrivileged ? recipientEmail : viewer.email,
+      student_name: isPrivileged ? recipientName : viewer.name,
+      student_avatar_url: isPrivileged ? undefined : viewer.avatar_url || '',
+      cloud_message_id: cloudSaved?.messageId,
+    };
+
+    const nextLocal = [...localMsgs.filter((m) => m.id !== created.id), created];
+    saveStaticTeacherMessagesStore(nextLocal);
+
+    const preview = messageText
+      ? messageText.slice(0, 120)
+      : created.attachment_name
+      ? `Sent an attachment: ${created.attachment_name}`
+      : 'Sent a message';
+    void triggerVercelPushSend({
+      kind: 'teacher_message',
+      studentId: targetStudentId,
+      messageId: created.id,
+      preview,
+      fullBody: messageText || preview,
+      recipientUid,
+      recipientEmail,
+      recipientUserId: recipientNumericId,
+      senderName: viewer.name,
+      senderUserId: viewer.id,
+      senderIcon: viewer.avatar_url || '',
+      createdAtMs: Date.now(),
+    });
+
+    return {
+      message: {
+        id: created.id,
+        student_id: created.student_id,
+        sender_id: created.sender_id,
+        sender_name: created.sender_name,
+        sender_role: created.sender_role,
+        sender_avatar_url: created.sender_avatar_url,
+        message_text: created.message_text,
+        attachment_name: created.attachment_name,
+        attachment_url: created.attachment_url,
+        attachment_mime: created.attachment_mime,
+        attachment_size: created.attachment_size,
+        is_read_by_recipient: created.is_read_by_recipient,
+        created_at: created.created_at,
+      } satisfies TeacherMessage,
+    };
   }
 
   // 15a. Community Fallbacks with Live Online/Offline Status

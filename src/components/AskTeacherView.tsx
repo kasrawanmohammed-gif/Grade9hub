@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
@@ -13,6 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api';
+import { isPermissionDeniedError, subscribeCloudTeacherMessages } from '../lib/cloudAccounts';
 import { useLanguage } from '../contexts/LanguageContext';
 import { TeacherMessage, TeacherThread, User } from '../types';
 import type { LiveCommunityEvent } from './CommunityView';
@@ -21,6 +22,28 @@ import { formatUtcDateTime } from '../utils/dateFormat';
 import { getAttachmentDownloadHref } from '../lib/textbookCatalog';
 import { useModalScrollLock } from '../lib/modalScrollLock';
 import { PreviewPortal } from './PreviewModalShell';
+
+function formatFriendlyMessagingError(err: unknown, fallback: string): string {
+  const raw = err instanceof Error ? err.message : String(err || fallback);
+  let msg = raw;
+  if (raw.trim().startsWith('{')) {
+    try {
+      const parsed = JSON.parse(raw) as { error?: string };
+      if (typeof parsed?.error === 'string' && parsed.error) {
+        msg = parsed.error;
+      }
+    } catch {
+      // ignore non-JSON
+    }
+  }
+  if (isPermissionDeniedError(msg) || isPermissionDeniedError(err)) {
+    return 'Unable to send message due to cloud permissions. Please sign out and sign back in with your verified account.';
+  }
+  if (msg.toLowerCase().includes('requires the live backend server')) {
+    return fallback;
+  }
+  return msg || fallback;
+}
 
 interface AskTeacherViewProps {
   user: User;
@@ -55,6 +78,11 @@ export const AskTeacherView: React.FC<AskTeacherViewProps> = ({
   const [previewImage, setPreviewImage] = useState<{ url: string; name: string } | null>(null);
 
   const threadEndRef = useRef<HTMLDivElement | null>(null);
+  const activeStudentIdRef = useRef<number | null>(activeStudentId);
+
+  useEffect(() => {
+    activeStudentIdRef.current = activeStudentId;
+  }, [activeStudentId]);
 
   useModalScrollLock(Boolean(previewImage));
 
@@ -69,33 +97,42 @@ export const AskTeacherView: React.FC<AskTeacherViewProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [previewImage]);
 
-  const loadThreads = async () => {
+  const loadThreads = useCallback(async () => {
     try {
       const data = await apiFetch<{ threads: TeacherThread[] }>('/api/messages/threads');
       setThreads(data.threads);
-      if (isPrivileged && !initialStudentId && activeStudentId === null && data.threads.length > 0) {
+      if (
+        isPrivileged &&
+        !initialStudentId &&
+        activeStudentIdRef.current === null &&
+        data.threads.length > 0
+      ) {
         setActiveStudentId(data.threads[0].student_id);
       }
     } catch {
-      // ignore
+      // ignore transient thread load failures
     } finally {
       setLoading(false);
     }
-  };
+  }, [isPrivileged, initialStudentId]);
 
-  const loadMessages = async (studentId: number) => {
-    try {
-      const data = await apiFetch<{ messages: TeacherMessage[] }>(`/api/messages/${studentId}`);
-      setMessages(data.messages);
-      await onRefreshNotifications();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to load conversation.');
-    }
-  };
+  const loadMessages = useCallback(
+    async (studentId: number) => {
+      try {
+        const data = await apiFetch<{ messages: TeacherMessage[] }>(`/api/messages/${studentId}`);
+        setError(null);
+        setMessages(data.messages);
+        await onRefreshNotifications();
+      } catch (err) {
+        setError(formatFriendlyMessagingError(err, 'Unable to load conversation.'));
+      }
+    },
+    [onRefreshNotifications]
+  );
 
   useEffect(() => {
     void loadThreads();
-  }, []);
+  }, [loadThreads]);
 
   useEffect(() => {
     if (isPrivileged && initialStudentId) {
@@ -109,32 +146,82 @@ export const AskTeacherView: React.FC<AskTeacherViewProps> = ({
     if (activeStudentId !== null) {
       void loadMessages(activeStudentId);
     }
-  }, [activeStudentId]);
+  }, [activeStudentId, loadMessages]);
+
+  // Realtime Firestore onSnapshot sync so teacher/student messages appear live even in cloud/static mode
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const unsub = subscribeCloudTeacherMessages(isPrivileged ? 'teacher' : 'student', () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = null;
+        void loadThreads();
+        const targetId = activeStudentIdRef.current;
+        if (targetId !== null) {
+          void loadMessages(targetId);
+        }
+      }, 120);
+    });
+    return () => {
+      if (timer) clearTimeout(timer);
+      unsub();
+    };
+  }, [isPrivileged, loadThreads, loadMessages]);
 
   useEffect(() => {
     threadEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages.length]);
 
   useEffect(() => {
-    if (!liveEvent || liveEvent.type !== 'community:presence' || !liveEvent.payload) return;
-    const p = liveEvent.payload as {
-      userId?: number;
-      online?: boolean;
-      lastActiveAt?: string;
-    };
-    if (typeof p.userId !== 'number') return;
-    setThreads((prev) =>
-      prev.map((th) =>
-        th.student_id === p.userId
-          ? {
-              ...th,
-              student_online: Boolean(p.online),
-              student_last_active_at: p.lastActiveAt || th.student_last_active_at,
-            }
-          : th
-      )
-    );
-  }, [liveEvent]);
+    if (!liveEvent) return;
+    if (liveEvent.type === 'community:presence' && liveEvent.payload) {
+      const p = liveEvent.payload as {
+        userId?: number;
+        online?: boolean;
+        lastActiveAt?: string;
+      };
+      if (typeof p.userId !== 'number') return;
+      setThreads((prev) =>
+        prev.map((th) =>
+          th.student_id === p.userId
+            ? {
+                ...th,
+                student_online: Boolean(p.online),
+                student_last_active_at: p.lastActiveAt || th.student_last_active_at,
+              }
+            : th
+        )
+      );
+      return;
+    }
+
+    if (liveEvent.type === 'teacher:message' && liveEvent.payload) {
+      const p = liveEvent.payload as {
+        studentId?: number;
+        message?: TeacherMessage;
+      };
+      void loadThreads();
+      if (
+        typeof p.studentId === 'number' &&
+        activeStudentIdRef.current === p.studentId &&
+        p.message
+      ) {
+        const incoming = p.message;
+        setMessages((prev) =>
+          prev.some((m) => m.id === incoming.id) ? prev : [...prev, incoming]
+        );
+      }
+      return;
+    }
+
+    if (liveEvent.type === 'teacher:message_deleted' && liveEvent.payload) {
+      const p = liveEvent.payload as { id?: number; studentId?: number };
+      if (typeof p.id === 'number') {
+        setMessages((prev) => prev.filter((m) => m.id !== p.id));
+      }
+      void loadThreads();
+    }
+  }, [liveEvent, loadThreads]);
 
   const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -152,16 +239,22 @@ export const AskTeacherView: React.FC<AskTeacherViewProps> = ({
       if (attachment) {
         formData.append('attachment', attachment);
       }
-      await apiFetch('/api/messages', {
+      const res = await apiFetch<{ message?: TeacherMessage }>('/api/messages', {
         method: 'POST',
         body: formData,
       });
+      if (res?.message) {
+        const createdMsg = res.message;
+        setMessages((prev) =>
+          prev.some((m) => m.id === createdMsg.id) ? prev : [...prev, createdMsg]
+        );
+      }
       setMessageText('');
       setAttachment(null);
       await loadMessages(activeStudentId);
       await loadThreads();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to send message.');
+      setError(formatFriendlyMessagingError(err, 'Failed to send message.'));
     } finally {
       setSending(false);
     }
@@ -170,12 +263,13 @@ export const AskTeacherView: React.FC<AskTeacherViewProps> = ({
   const handleDeleteMessage = async (msgId: number) => {
     try {
       await apiFetch(`/api/messages/${msgId}`, { method: 'DELETE' });
+      setMessages((prev) => prev.filter((m) => m.id !== msgId));
       if (activeStudentId !== null) {
         await loadMessages(activeStudentId);
         await loadThreads();
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to delete message.');
+      setError(formatFriendlyMessagingError(err, 'Failed to delete message.'));
     }
   };
 
@@ -417,7 +511,9 @@ export const AskTeacherView: React.FC<AskTeacherViewProps> = ({
                       }`}
                     >
                       {msg.message_text && (
-                        <p className="whitespace-pre-wrap leading-relaxed">{msg.message_text}</p>
+                        <p className="whitespace-pre-wrap leading-relaxed" dir="auto">
+                          {msg.message_text}
+                        </p>
                       )}
 
                       {msg.attachment_url && msg.attachment_name && (
@@ -522,6 +618,7 @@ export const AskTeacherView: React.FC<AskTeacherViewProps> = ({
 
                 <textarea
                   rows={1}
+                  dir="auto"
                   value={messageText}
                   onChange={(e) => setMessageText(e.target.value)}
                   placeholder={

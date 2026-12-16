@@ -6563,11 +6563,22 @@ async function startServer() {
 
   app.delete('/api/messages/:id', requireTeacher, (req: AuthenticatedRequest, res: Response) => {
     const id = Number(req.params.id);
-    const result = db.prepare('DELETE FROM teacher_messages WHERE id = ?').run(id);
-    if (result.changes === 0) {
+    const existing = db
+      .prepare('SELECT id, student_id FROM teacher_messages WHERE id = ?')
+      .get(id) as { id: number; student_id: number } | undefined;
+    if (!existing) {
       res.status(404).json({ error: 'Message not found.' });
       return;
     }
+    db.prepare('DELETE FROM teacher_messages WHERE id = ?').run(id);
+    broadcastToUser(existing.student_id, {
+      type: 'teacher:message_deleted',
+      payload: { id, studentId: existing.student_id },
+    });
+    broadcastToAdmins({
+      type: 'teacher:message_deleted',
+      payload: { id, studentId: existing.student_id },
+    });
     res.json({ ok: true });
   });
 
@@ -6735,6 +6746,14 @@ async function startServer() {
         });
       }
       broadcastAdminDashboard();
+      broadcastToUser(targetStudentId, {
+        type: 'teacher:message',
+        payload: { studentId: targetStudentId, message: created },
+      });
+      broadcastToAdmins({
+        type: 'teacher:message',
+        payload: { studentId: targetStudentId, message: created },
+      });
 
       res.status(201).json({ message: created });
     }

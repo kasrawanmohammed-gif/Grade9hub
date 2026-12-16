@@ -290,6 +290,7 @@ const ALWAYS_BACKEND_PREFIXES = [
   '/api/competition/',
   '/api/profile',
   '/api/presence/',
+  '/api/messages',
   '/api/notifications',
   '/api/announcements',
   '/api/push/',
@@ -318,7 +319,11 @@ export async function apiFetch<T>(
   try {
     response = await performFetch(url, options);
   } catch (networkErr) {
-    if (!API_BASE && url.startsWith('/api/') && (isStaticHostMode() || isServerlessDirectEndpoint)) {
+    if (
+      !API_BASE &&
+      url.startsWith('/api/') &&
+      (isStaticHostMode() || isServerlessDirectEndpoint || url.startsWith('/api/messages'))
+    ) {
       return invokeStaticFallback<T>(url, options);
     }
     throw networkErr;
