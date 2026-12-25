@@ -35,6 +35,7 @@ import { UserAvatar } from './UserAvatar';
 import { AvatarCropModal } from './AvatarCropModal';
 import { PreviewPortal } from './PreviewModalShell';
 import { useModalScrollLock } from '../lib/modalScrollLock';
+import { TwoFactorAuthCard } from './TwoFactorAuthCard';
 import { type PushUnsupportedReason } from '../hooks/usePushNotifications';
 import { formatUtcDate } from '../utils/dateFormat';
 
@@ -777,6 +778,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 </p>
               )}
           </div>
+
+          <TwoFactorAuthCard />
 
           <div className="rounded-2xl bg-white border border-[#E6DFD5] p-6">
             <div className="flex items-center gap-2 mb-4">

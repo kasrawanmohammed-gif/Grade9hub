@@ -445,6 +445,11 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
     aiTutorEnabled: appSettings?.aiTutorEnabled ?? true,
     defaultLanguage: appSettings?.defaultLanguage ?? 'en',
     maintenanceMessage: appSettings?.maintenanceMessage ?? '',
+    authProviders: {
+      google: appSettings?.authProviders?.google !== false,
+      facebook: appSettings?.authProviders?.facebook !== false,
+      emailPassword: appSettings?.authProviders?.emailPassword !== false,
+    },
   });
   const [settingsSaving, setSettingsSaving] = useState(false);
   const [settingsMsg, setSettingsMsg] = useState<string | null>(null);
@@ -4275,6 +4280,88 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                   className="w-4 h-4 accent-[#6B1118]"
                 />
               </label>
+            </div>
+
+            <div className="rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] p-4 space-y-2.5">
+              <div>
+                <h5 className="text-xs sm:text-sm font-bold text-[#1C1917]">
+                  Enabled Sign-In Providers (Firebase Auth Sync)
+                </h5>
+                <p className="text-[11px] text-[#57534E] mt-0.5">
+                  Match these toggles with Firebase Console → Authentication → Sign-in methods so
+                  disabled providers are hidden from the login screen.
+                </p>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs sm:text-sm">
+                <label className="rounded-xl border border-[#E6DFD5] bg-white p-3 flex items-center justify-between gap-3 cursor-pointer">
+                  <span className="font-semibold text-[#1C1917]">Google Sign-In</span>
+                  <input
+                    type="checkbox"
+                    checked={settingsDraft.authProviders?.google !== false}
+                    onChange={(e) => {
+                      const nextGoogle = e.target.checked;
+                      const curFacebook = settingsDraft.authProviders?.facebook !== false;
+                      const curEmail = settingsDraft.authProviders?.emailPassword !== false;
+                      if (!nextGoogle && !curFacebook && !curEmail) return;
+                      setSettingsDraft((prev) => ({
+                        ...prev,
+                        authProviders: {
+                          google: nextGoogle,
+                          facebook: prev.authProviders?.facebook !== false,
+                          emailPassword: prev.authProviders?.emailPassword !== false,
+                        },
+                      }));
+                    }}
+                    className="w-4 h-4 accent-[#6B1118]"
+                  />
+                </label>
+
+                <label className="rounded-xl border border-[#E6DFD5] bg-white p-3 flex items-center justify-between gap-3 cursor-pointer">
+                  <span className="font-semibold text-[#1C1917]">Facebook Sign-In</span>
+                  <input
+                    type="checkbox"
+                    checked={settingsDraft.authProviders?.facebook !== false}
+                    onChange={(e) => {
+                      const nextFacebook = e.target.checked;
+                      const curGoogle = settingsDraft.authProviders?.google !== false;
+                      const curEmail = settingsDraft.authProviders?.emailPassword !== false;
+                      if (!nextFacebook && !curGoogle && !curEmail) return;
+                      setSettingsDraft((prev) => ({
+                        ...prev,
+                        authProviders: {
+                          google: prev.authProviders?.google !== false,
+                          facebook: nextFacebook,
+                          emailPassword: prev.authProviders?.emailPassword !== false,
+                        },
+                      }));
+                    }}
+                    className="w-4 h-4 accent-[#6B1118]"
+                  />
+                </label>
+
+                <label className="rounded-xl border border-[#E6DFD5] bg-white p-3 flex items-center justify-between gap-3 cursor-pointer">
+                  <span className="font-semibold text-[#1C1917]">Email &amp; Password</span>
+                  <input
+                    type="checkbox"
+                    checked={settingsDraft.authProviders?.emailPassword !== false}
+                    onChange={(e) => {
+                      const nextEmail = e.target.checked;
+                      const curGoogle = settingsDraft.authProviders?.google !== false;
+                      const curFacebook = settingsDraft.authProviders?.facebook !== false;
+                      if (!nextEmail && !curGoogle && !curFacebook) return;
+                      setSettingsDraft((prev) => ({
+                        ...prev,
+                        authProviders: {
+                          google: prev.authProviders?.google !== false,
+                          facebook: prev.authProviders?.facebook !== false,
+                          emailPassword: nextEmail,
+                        },
+                      }));
+                    }}
+                    className="w-4 h-4 accent-[#6B1118]"
+                  />
+                </label>
+              </div>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">

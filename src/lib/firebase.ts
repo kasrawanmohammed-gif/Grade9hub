@@ -4,6 +4,7 @@ import {
   browserLocalPersistence,
   browserPopupRedirectResolver,
   browserSessionPersistence,
+  FacebookAuthProvider,
   getAuth,
   GoogleAuthProvider,
   indexedDBLocalPersistence,
@@ -115,6 +116,14 @@ export const authPersistenceReady: Promise<void> =
 export const googleProvider = new GoogleAuthProvider();
 try {
   googleProvider.setCustomParameters({ prompt: 'select_account' });
+} catch {
+  // ignore provider parameter restriction
+}
+
+export const facebookProvider = new FacebookAuthProvider();
+try {
+  facebookProvider.addScope('email');
+  facebookProvider.setCustomParameters({ display: 'popup' });
 } catch {
   // ignore provider parameter restriction
 }

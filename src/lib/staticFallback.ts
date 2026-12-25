@@ -71,7 +71,7 @@ import {
   fetchCloudVideoCuration,
   fetchFirestoreLeaderboard,
   getLastCloudSyncDiagnostics,
-  isCurrentUserCloudRevoked,
+  getCurrentUserCloudRevocationReason,
   isPermissionDeniedError,
   isTrustedCloudAuthUser,
   MAIN_ADMIN_EMAIL,
@@ -81,6 +81,7 @@ import {
   recordQuizAttemptToCloud,
   resolveCloudTeacherPeer,
   saveCloudAppSettings,
+  signOutFirebaseCloud,
   saveCloudHeroBanners,
   saveCloudVideoCuration,
   sendCloudDirectMessage,
@@ -760,6 +761,11 @@ function getLocalAppSettings(): AppSettings {
     maintenanceMessage:
       typeof stored.maintenanceMessage === 'string' ? stored.maintenanceMessage.slice(0, 300) : '',
     ...(sanitizedSlides.length > 0 ? { heroSlides: sanitizedSlides } : {}),
+    authProviders: {
+      google: stored.authProviders?.google !== false,
+      facebook: stored.authProviders?.facebook !== false,
+      emailPassword: stored.authProviders?.emailPassword !== false,
+    },
     updatedAt: stored.updatedAt,
   };
 }
@@ -800,6 +806,20 @@ function saveLocalAppSettingsWithStatus(
         ? patch.maintenanceMessage.trim().slice(0, 300)
         : cur.maintenanceMessage,
     ...(nextSlides ? { heroSlides: nextSlides } : {}),
+    authProviders: {
+      google:
+        typeof patch.authProviders?.google === 'boolean'
+          ? patch.authProviders.google
+          : cur.authProviders?.google !== false,
+      facebook:
+        typeof patch.authProviders?.facebook === 'boolean'
+          ? patch.authProviders.facebook
+          : cur.authProviders?.facebook !== false,
+      emailPassword:
+        typeof patch.authProviders?.emailPassword === 'boolean'
+          ? patch.authProviders.emailPassword
+          : cur.authProviders?.emailPassword !== false,
+    },
     updatedAt: new Date().toISOString(),
   };
   const ok = writeLocalJson(STATIC_SETTINGS_KEY, next);
@@ -1557,7 +1577,15 @@ export async function handleStaticApiFallback(
 
   // 1. Auth Recovery Status
   if (pathname === '/api/auth/recovery-status') {
-    return { dbEmpty: false };
+    const localSettings = getLocalAppSettings();
+    return {
+      dbEmpty: false,
+      authProviders: {
+        google: localSettings.authProviders?.google !== false,
+        facebook: localSettings.authProviders?.facebook !== false,
+        emailPassword: localSettings.authProviders?.emailPassword !== false,
+      },
+    };
   }
 
   // 2. Session Check (/api/auth/me)
@@ -1569,8 +1597,11 @@ export async function handleStaticApiFallback(
 
     if (cached || isTrustedCloudAuthUser(fbUser)) {
       const checkEmail = cached?.email || fbUser?.email || '';
-      const revoked = await isCurrentUserCloudRevoked(checkEmail, fbUser?.uid).catch(() => false);
-      if (revoked) {
+      const revokedReason = await getCurrentUserCloudRevocationReason(
+        checkEmail,
+        fbUser?.uid
+      ).catch(() => null);
+      if (revokedReason) {
         clearStaticLocalSession();
         if (checkEmail) {
           const profiles = readLocalJson<Record<string, User>>(STATIC_PROFILES_KEY, {});
@@ -1581,7 +1612,7 @@ export async function handleStaticApiFallback(
           user: null,
           dbEmpty: false,
           sessionRevoked: true,
-          reason: 'account_deleted',
+          reason: revokedReason,
         };
       }
     }
@@ -1617,6 +1648,20 @@ export async function handleStaticApiFallback(
       throw new StaticFallbackHttpError(
         'Google sign-in session could not be verified. Please try again.',
         401
+      );
+    }
+    const revokedReason = await getCurrentUserCloudRevocationReason(
+      fbUser.email || '',
+      fbUser.uid
+    ).catch(() => null);
+    if (revokedReason) {
+      await signOutFirebaseCloud().catch(() => {});
+      clearStaticLocalSession();
+      throw new StaticFallbackHttpError(
+        revokedReason === 'account_disabled'
+          ? 'This account has been disabled by an administrator.'
+          : 'This account has been deleted by an administrator.',
+        403
       );
     }
     const rememberMe = body.rememberMe !== false;

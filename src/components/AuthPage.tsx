@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import type { MultiFactorResolver } from 'firebase/auth';
 import {
   AlertCircle,
   ArrowLeft,
@@ -39,24 +40,29 @@ import {
   consumePendingRedirectSignIn,
   ensureFirebaseStudentEmailAuth,
   fetchCloudRegisteredUsersAsAdmin,
+  isMfaRequiredError,
   MAIN_ADMIN_EMAIL,
   pullAllSchoolAccountsAsAdmin,
   pullCloudUserProfile,
   pushSchoolAccountsAsAdmin,
+  resolveMfaError,
   SchoolAccountMirrorRow,
+  signInWithFacebookCloud,
   signInWithGoogleCloud,
+  signOutFirebaseCloud,
   SocialAuthIdentity,
   syncCurrentUserToFirestore,
 } from '../lib/cloudAccounts';
 import { formatMsg } from '../i18n/translations';
 import { useStudentGreeting } from '../utils/greeting';
-import { User } from '../types';
+import { AuthProvidersConfig, User } from '../types';
 import { LanguageSwitcher, useLanguage } from '../contexts/LanguageContext';
 import { ThemeToggleButton } from '../contexts/SettingsContext';
 import { PWAInstallButton } from './PWAInstallButton';
 import { LoginInstallAppButton } from './LoginInstallAppButton';
 import { RotatingQuote } from './RotatingQuote';
 import { SuccessHeroBackdrop } from './SuccessHeroBackdrop';
+import { MfaVerificationModal } from './MfaVerificationModal';
 
 interface AuthPageProps {
   onAuthenticated: (user: User) => void;
@@ -68,6 +74,35 @@ type AuthMode = 'login' | 'forgot';
 type ForgotStep = 'email' | 'verify' | 'reset' | 'done';
 
 const SESSION_NOTICE_KEY = 'grade9hub_session_notice';
+const AUTH_PROVIDERS_CACHE_KEY = 'grade9hub_auth_providers_v1';
+
+function readCachedAuthProviders(): AuthProvidersConfig {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) {
+      return { google: true, facebook: true, emailPassword: true };
+    }
+    const raw = window.localStorage.getItem(AUTH_PROVIDERS_CACHE_KEY);
+    if (!raw) return { google: true, facebook: true, emailPassword: true };
+    const parsed = JSON.parse(raw) as Partial<AuthProvidersConfig>;
+    return {
+      google: typeof parsed.google === 'boolean' ? parsed.google : true,
+      facebook: typeof parsed.facebook === 'boolean' ? parsed.facebook : true,
+      emailPassword: typeof parsed.emailPassword === 'boolean' ? parsed.emailPassword : true,
+    };
+  } catch {
+    return { google: true, facebook: true, emailPassword: true };
+  }
+}
+
+function writeCachedAuthProviders(next: AuthProvidersConfig): void {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(AUTH_PROVIDERS_CACHE_KEY, JSON.stringify(next));
+    }
+  } catch {
+    // ignore storage quota errors
+  }
+}
 
 export const AuthPage: React.FC<AuthPageProps> = ({
   onAuthenticated,
@@ -91,6 +126,8 @@ export const AuthPage: React.FC<AuthPageProps> = ({
 
   const [loading, setLoading] = useState(false);
   const [googleLoading, setGoogleLoading] = useState(false);
+  const [facebookLoading, setFacebookLoading] = useState(false);
+  const [mfaResolver, setMfaResolver] = useState<MultiFactorResolver | null>(null);
   const [restoringVault, setRestoringVault] = useState(false);
   const [serverDbEmpty, setServerDbEmpty] = useState(false);
   const [vaultSummary, setVaultSummary] = useState<{
@@ -101,6 +138,9 @@ export const AuthPage: React.FC<AuthPageProps> = ({
   } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
+  const [authProviders, setAuthProviders] = useState<AuthProvidersConfig>(() =>
+    readCachedAuthProviders()
+  );
   const [localSessionNotice, setLocalSessionNotice] = useState<string | null>(() => {
     try {
       return typeof window !== 'undefined'
@@ -131,9 +171,19 @@ export const AuthPage: React.FC<AuthPageProps> = ({
 
   useEffect(() => {
     let active = true;
-    apiFetch<{ dbEmpty: boolean }>('/api/auth/recovery-status')
+    apiFetch<{ dbEmpty: boolean; authProviders?: AuthProvidersConfig }>('/api/auth/recovery-status')
       .then((res) => {
-        if (active) setServerDbEmpty(Boolean(res.dbEmpty));
+        if (!active) return;
+        setServerDbEmpty(Boolean(res.dbEmpty));
+        if (res.authProviders) {
+          const synced: AuthProvidersConfig = {
+            google: res.authProviders.google !== false,
+            facebook: res.authProviders.facebook !== false,
+            emailPassword: res.authProviders.emailPassword !== false,
+          };
+          setAuthProviders(synced);
+          writeCachedAuthProviders(synced);
+        }
       })
       .catch(() => {});
     getAnyAdminVaultSummary()
@@ -298,6 +348,88 @@ export const AuthPage: React.FC<AuthPageProps> = ({
     return match ? match[1] : '';
   };
 
+  const handleSocialSignInError = async (
+    provider: 'google' | 'facebook',
+    err: unknown
+  ) => {
+    if (isMfaRequiredError(err)) {
+      try {
+        setMfaResolver(resolveMfaError(err));
+        setError(null);
+        return;
+      } catch {
+        setError(provider === 'facebook' ? t.auth.facebookSignInFailed : t.auth.googleSignInFailed);
+        return;
+      }
+    }
+
+    const code = extractFirebaseAuthCode(err);
+    const msg = err instanceof Error ? err.message : '';
+    const fallbackMsg =
+      provider === 'facebook' ? t.auth.facebookSignInFailed : t.auth.googleSignInFailed;
+
+    if (
+      code === 'auth/popup-closed-by-user' ||
+      code === 'auth/cancelled-popup-request' ||
+      msg.includes('popup-closed-by-user') ||
+      msg.includes('cancelled-popup-request')
+    ) {
+      setError(null);
+    } else if (code === 'auth/popup-blocked' || msg.includes('popup-blocked')) {
+      setError(fallbackMsg);
+    } else if (code === 'auth/account-exists-with-different-credential') {
+      setError(t.auth.facebookAccountExistsOtherMethod);
+    } else if (code === 'auth/unauthorized-domain' || msg.includes('unauthorized-domain')) {
+      const host = typeof window !== 'undefined' ? window.location.hostname : '';
+      setError(
+        host
+          ? `Domain "${host}" is not authorized in Firebase Authentication yet. Add it under Authentication → Settings → Authorized domains.`
+          : fallbackMsg
+      );
+    } else if (
+      code === 'auth/operation-not-allowed' ||
+      code === 'auth/admin-restricted-operation' ||
+      code === 'auth/configuration-not-found'
+    ) {
+      setAuthProviders((prev) => {
+        const next = { ...prev, [provider]: false };
+        writeCachedAuthProviders(next);
+        return next;
+      });
+      setError(
+        provider === 'facebook'
+          ? t.auth.facebookDisabledError
+          : 'Google sign-in is currently disabled in Firebase Authentication.'
+      );
+    } else if (code === 'auth/user-disabled') {
+      await signOutFirebaseCloud();
+      setError('This account has been disabled in Firebase Authentication.');
+    } else if (code === 'auth/user-not-found') {
+      await signOutFirebaseCloud();
+      setError(t.auth.sessionRevokedDeletedDesc);
+    } else if (err instanceof ApiError && err.data?.providerDisabled) {
+      setAuthProviders((prev) => {
+        const next = { ...prev, [provider]: false };
+        writeCachedAuthProviders(next);
+        return next;
+      });
+      setError(
+        msg ||
+          (provider === 'facebook'
+            ? t.auth.facebookDisabledError
+            : 'Google sign-in is currently disabled.')
+      );
+    } else if (err instanceof ApiError && err.data?.accountRevoked) {
+      await signOutFirebaseCloud();
+      setError(msg || t.auth.sessionRevokedDeletedDesc);
+    } else if (provider === 'facebook' && msg.includes('Verified email identity is required')) {
+      await signOutFirebaseCloud();
+      setError(t.auth.facebookEmailUnverifiedError);
+    } else {
+      setError(msg || fallbackMsg);
+    }
+  };
+
   const handleGoogleSignIn = async () => {
     setError(null);
     setInfo(null);
@@ -307,29 +439,37 @@ export const AuthPage: React.FC<AuthPageProps> = ({
       const fbIdentity = await signInWithGoogleCloud(rememberMe);
       await completeFirebaseSocialSignIn(fbIdentity, rememberMe);
     } catch (err) {
-      const code = extractFirebaseAuthCode(err);
-      const msg = err instanceof Error ? err.message : '';
-      if (
-        code === 'auth/popup-closed-by-user' ||
-        code === 'auth/cancelled-popup-request' ||
-        msg.includes('popup-closed-by-user') ||
-        msg.includes('cancelled-popup-request')
-      ) {
-        setError(null);
-      } else if (code === 'auth/popup-blocked' || msg.includes('popup-blocked')) {
-        setError(t.auth.googleSignInFailed);
-      } else if (code === 'auth/unauthorized-domain' || msg.includes('unauthorized-domain')) {
-        const host = typeof window !== 'undefined' ? window.location.hostname : '';
-        setError(
-          host
-            ? `Domain "${host}" is not authorized in Firebase Authentication yet. Add it under Authentication → Settings → Authorized domains.`
-            : t.auth.googleSignInFailed
-        );
-      } else {
-        setError(msg || t.auth.googleSignInFailed);
-      }
+      await handleSocialSignInError('google', err);
     } finally {
       setGoogleLoading(false);
+    }
+  };
+
+  const handleFacebookSignIn = async () => {
+    setError(null);
+    setInfo(null);
+    setFacebookLoading(true);
+    setRememberMePreference(rememberMe);
+    try {
+      const fbIdentity = await signInWithFacebookCloud(rememberMe);
+      await completeFirebaseSocialSignIn(fbIdentity, rememberMe);
+    } catch (err) {
+      await handleSocialSignInError('facebook', err);
+    } finally {
+      setFacebookLoading(false);
+    }
+  };
+
+  const handleMfaVerified = async (identity: SocialAuthIdentity) => {
+    setMfaResolver(null);
+    setLoading(true);
+    setError(null);
+    try {
+      await completeFirebaseSocialSignIn(identity, rememberMe);
+    } catch (err) {
+      await handleSocialSignInError('google', err);
+    } finally {
+      setLoading(false);
     }
   };
 
@@ -368,6 +508,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({
         await persistAdminVault(email, password, data.sessionToken);
       }
       if ((data.user.email || '').trim().toLowerCase() !== MAIN_ADMIN_EMAIL && data.user.role === 'student') {
+        let mfaTriggered = false;
         await Promise.race([
           (async () => {
             const fbUser = await ensureFirebaseStudentEmailAuth(
@@ -378,6 +519,27 @@ export const AuthPage: React.FC<AuthPageProps> = ({
               {
                 preferCreate: Boolean(data.isNewAccount),
                 firebaseLinked: Boolean(data.firebaseLinked),
+                onAuthError: (code, rawError) => {
+                  if (code === 'auth/multi-factor-auth-required' && isMfaRequiredError(rawError)) {
+                    mfaTriggered = true;
+                    setMfaResolver(resolveMfaError(rawError));
+                    return;
+                  }
+                  if (
+                    code === 'auth/operation-not-allowed' ||
+                    code === 'auth/admin-restricted-operation' ||
+                    code === 'auth/configuration-not-found'
+                  ) {
+                    setAuthProviders((prev) => {
+                      const next = { ...prev, emailPassword: false };
+                      writeCachedAuthProviders(next);
+                      return next;
+                    });
+                  } else if (code === 'auth/user-disabled') {
+                    void signOutFirebaseCloud();
+                    setLocalSessionNotice('account_disabled');
+                  }
+                },
               }
             );
             if (fbUser) {
@@ -390,6 +552,9 @@ export const AuthPage: React.FC<AuthPageProps> = ({
           })(),
           new Promise<void>((resolve) => setTimeout(resolve, 3500)),
         ]);
+        if (mfaTriggered) {
+          return;
+        }
       }
       dismissSessionNotice();
       onAuthenticated(data.user);
@@ -444,6 +609,16 @@ export const AuthPage: React.FC<AuthPageProps> = ({
           setError(t.auth.adminClaimPrompt);
           return;
         }
+      }
+      if (err instanceof ApiError && err.data?.providerDisabled) {
+        setAuthProviders((prev) => {
+          const next = { ...prev, emailPassword: false };
+          writeCachedAuthProviders(next);
+          return next;
+        });
+      }
+      if (err instanceof ApiError && err.data?.accountRevoked) {
+        await signOutFirebaseCloud();
       }
       setError(err instanceof Error ? err.message : 'Unable to sign in.');
     } finally {
@@ -556,7 +731,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({
 
   const BackIcon = dir === 'rtl' ? ArrowRight : ArrowLeft;
 
-  const socialBusy = googleLoading;
+  const socialBusy = googleLoading || facebookLoading;
 
   return (
     <div className="min-h-dvh flex flex-col bg-[#FAF8F5] text-[#1C1917]">
@@ -679,6 +854,8 @@ export const AuthPage: React.FC<AuthPageProps> = ({
                       <p className="mt-0.5 leading-relaxed">
                         {effectiveSessionNotice === 'account_deleted'
                           ? t.auth.sessionRevokedDeletedDesc
+                          : effectiveSessionNotice === 'account_disabled'
+                          ? 'This account has been disabled in Firebase Authentication or by an administrator.'
                           : t.auth.sessionEndedGenericDesc}
                       </p>
                     </div>
@@ -719,133 +896,187 @@ export const AuthPage: React.FC<AuthPageProps> = ({
 
             {mode === 'login' && (
               <div className="space-y-2 sm:space-y-2.5">
-                <form onSubmit={handleLogin} className="space-y-2 sm:space-y-2.5">
-                  <div>
-                    <h2 className="text-base sm:text-xl font-bold text-[#1C1917] leading-tight">
-                      {t.auth.welcomeBack}
-                    </h2>
-                    <p className="text-[11px] sm:text-xs text-[#57534E] mt-0.5">
-                      {t.auth.loginSubtitle}
-                    </p>
-                  </div>
-
-                  <div>
-                    <label className="block text-[11px] sm:text-xs font-semibold text-[#1C1917] mb-0.5">
-                      {t.auth.emailLabel}
-                    </label>
-                    <div className="relative">
-                      <Mail className="w-4 h-4 text-[#57534E] absolute start-3 top-1/2 -translate-y-1/2" />
-                      <input
-                        type="email"
-                        required
-                        autoComplete="email"
-                        value={email}
-                        onChange={(e) => setEmail(e.target.value)}
-                        placeholder="student@gmail.com"
-                        dir="ltr"
-                        className="w-full rounded-xl border border-[#E6DFD5] bg-white ps-9 pe-3.5 py-1.5 sm:py-2 text-sm text-[#1C1917] focus:outline-none focus:border-[#6B1118] focus:ring-2 focus:ring-[#6B1118]/15"
-                      />
+                {!authProviders.emailPassword &&
+                  !authProviders.google &&
+                  authProviders.facebook === false && (
+                    <div
+                      role="alert"
+                      className="rounded-xl border border-[#D97706]/40 bg-[#FFFBEB] px-3.5 py-3 text-xs text-[#92400E]"
+                    >
+                      All sign-in providers are currently disabled. Enable Google, Facebook, or
+                      Email/Password in Firebase Authentication and Admin Settings.
                     </div>
-                  </div>
+                  )}
 
-                  <div>
-                    <div className="flex items-center justify-between mb-0.5">
-                      <label className="block text-[11px] sm:text-xs font-semibold text-[#1C1917]">
-                        {t.auth.passwordLabel}
+                {authProviders.emailPassword && (
+                  <form onSubmit={handleLogin} className="space-y-2 sm:space-y-2.5">
+                    <div>
+                      <h2 className="text-base sm:text-xl font-bold text-[#1C1917] leading-tight">
+                        {t.auth.welcomeBack}
+                      </h2>
+                      <p className="text-[11px] sm:text-xs text-[#57534E] mt-0.5">
+                        {t.auth.loginSubtitle}
+                      </p>
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] sm:text-xs font-semibold text-[#1C1917] mb-0.5">
+                        {t.auth.emailLabel}
                       </label>
+                      <div className="relative">
+                        <Mail className="w-4 h-4 text-[#57534E] absolute start-3 top-1/2 -translate-y-1/2" />
+                        <input
+                          type="email"
+                          required
+                          autoComplete="email"
+                          value={email}
+                          onChange={(e) => setEmail(e.target.value)}
+                          placeholder="student@gmail.com"
+                          dir="ltr"
+                          className="w-full rounded-xl border border-[#E6DFD5] bg-white ps-9 pe-3.5 py-1.5 sm:py-2 text-sm text-[#1C1917] focus:outline-none focus:border-[#6B1118] focus:ring-2 focus:ring-[#6B1118]/15"
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <div className="flex items-center justify-between mb-0.5">
+                        <label className="block text-[11px] sm:text-xs font-semibold text-[#1C1917]">
+                          {t.auth.passwordLabel}
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => switchMode('forgot')}
+                          className="text-[11px] sm:text-xs font-semibold text-[#6B1118] hover:underline cursor-pointer"
+                        >
+                          {t.auth.forgotPassword}
+                        </button>
+                      </div>
+                      <div className="relative">
+                        <Lock className="w-4 h-4 text-[#57534E] absolute start-3 top-1/2 -translate-y-1/2" />
+                        <input
+                          type={showPassword ? 'text' : 'password'}
+                          required
+                          autoComplete="current-password"
+                          value={password}
+                          onChange={(e) => setPassword(e.target.value)}
+                          placeholder="••••••••"
+                          className="w-full rounded-xl border border-[#E6DFD5] bg-white ps-9 pe-10 py-1.5 sm:py-2 text-sm text-[#1C1917] focus:outline-none focus:border-[#6B1118] focus:ring-2 focus:ring-[#6B1118]/15"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowPassword((v) => !v)}
+                          aria-label={showPassword ? 'Hide password' : 'Show password'}
+                          className="absolute end-2.5 top-1/2 -translate-y-1/2 p-1 text-[#57534E] hover:text-[#1C1917] cursor-pointer"
+                        >
+                          {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center justify-between pt-0.5">
+                      <label className="inline-flex items-center gap-2 text-[11px] sm:text-xs font-medium text-[#57534E] cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={rememberMe}
+                          onChange={(e) => handleRememberMeToggle(e.target.checked)}
+                          className="w-3.5 h-3.5 rounded border-[#D6CEC2] text-[#6B1118] accent-[#6B1118] focus:ring-2 focus:ring-[#6B1118]/20 cursor-pointer"
+                        />
+                        <span>{t.auth.rememberMe}</span>
+                      </label>
+                    </div>
+
+                    <button
+                      type="submit"
+                      disabled={loading || socialBusy}
+                      className="w-full rounded-xl bg-[#6B1118] py-2 sm:py-2.5 text-sm font-semibold text-white hover:bg-[#530D12] transition-colors disabled:opacity-60 cursor-pointer min-h-[40px] sm:min-h-[42px]"
+                    >
+                      {restoringVault
+                        ? t.auth.restoringFromVault
+                        : loading
+                        ? t.auth.signingIn
+                        : t.auth.loginBtn}
+                    </button>
+                  </form>
+                )}
+
+                {!authProviders.emailPassword &&
+                  (authProviders.google || authProviders.facebook !== false) && (
+                    <div className="pb-1">
+                      <h2 className="text-base sm:text-xl font-bold text-[#1C1917] leading-tight">
+                        {t.auth.welcomeBack}
+                      </h2>
+                      <p className="text-[11px] sm:text-xs text-[#57534E] mt-0.5">
+                        {t.auth.loginSubtitle}
+                      </p>
+                    </div>
+                  )}
+
+                {authProviders.emailPassword &&
+                  (authProviders.google || authProviders.facebook !== false) && (
+                    <div className="relative flex items-center py-0.5">
+                      <div className="flex-grow border-t border-[#E6DFD5]" />
+                      <span className="shrink mx-3 text-[10px] sm:text-[11px] font-semibold uppercase tracking-wider text-[#57534E]">
+                        {t.auth.orEmailSeparator}
+                      </span>
+                      <div className="flex-grow border-t border-[#E6DFD5]" />
+                    </div>
+                  )}
+
+                {(authProviders.google || authProviders.facebook !== false) && (
+                  <div className="space-y-2">
+                    {authProviders.google && (
                       <button
                         type="button"
-                        onClick={() => switchMode('forgot')}
-                        className="text-[11px] sm:text-xs font-semibold text-[#6B1118] hover:underline cursor-pointer"
+                        onClick={handleGoogleSignIn}
+                        disabled={socialBusy || loading}
+                        className="w-full flex items-center justify-center gap-2.5 rounded-xl border border-[#E6DFD5] bg-white px-4 py-2 text-sm font-semibold text-[#1C1917] hover:border-[#6B1118]/45 hover:bg-[#FAF8F5] shadow-xs transition-colors disabled:opacity-60 cursor-pointer min-h-[40px] sm:min-h-[42px]"
                       >
-                        {t.auth.forgotPassword}
+                        <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+                          <path
+                            fill="#4285F4"
+                            d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"
+                          />
+                          <path
+                            fill="#34A853"
+                            d="M12 24c3.3 0 6.08-1.09 8.1-2.96l-3.88-3.05c-1.1.74-2.51 1.18-4.22 1.18-3.25 0-6-2.19-6.98-5.15H1.01v3.14C3.05 21.22 7.25 24 12 24Z"
+                          />
+                          <path
+                            fill="#FBBC05"
+                            d="M5.02 14.02c-.25-.74-.39-1.54-.39-2.36 0-.82.14-1.62.39-2.36V6.16H1.01C.37 7.45 0 8.88 0 10.36c0 1.48.37 2.91 1.01 4.2l4.01-3.14Z"
+                          />
+                          <path
+                            fill="#EA4335"
+                            d="M12 4.75c1.8 0 3.41.62 4.68 1.83l3.51-3.51C18.07 1.19 15.3 0 12 0 7.25 0 3.05 2.78 1.01 6.84l4.01 3.14C6 6.94 8.75 4.75 12 4.75Z"
+                          />
+                        </svg>
+                        <span>
+                          {googleLoading ? t.auth.googleSignInLoading : t.auth.continueWithGoogle}
+                        </span>
                       </button>
-                    </div>
-                    <div className="relative">
-                      <Lock className="w-4 h-4 text-[#57534E] absolute start-3 top-1/2 -translate-y-1/2" />
-                      <input
-                        type={showPassword ? 'text' : 'password'}
-                        required
-                        autoComplete="current-password"
-                        value={password}
-                        onChange={(e) => setPassword(e.target.value)}
-                        placeholder="••••••••"
-                        className="w-full rounded-xl border border-[#E6DFD5] bg-white ps-9 pe-10 py-1.5 sm:py-2 text-sm text-[#1C1917] focus:outline-none focus:border-[#6B1118] focus:ring-2 focus:ring-[#6B1118]/15"
-                      />
+                    )}
+
+                    {authProviders.facebook !== false && (
                       <button
                         type="button"
-                        onClick={() => setShowPassword((v) => !v)}
-                        aria-label={showPassword ? 'Hide password' : 'Show password'}
-                        className="absolute end-2.5 top-1/2 -translate-y-1/2 p-1 text-[#57534E] hover:text-[#1C1917] cursor-pointer"
+                        onClick={handleFacebookSignIn}
+                        disabled={socialBusy || loading}
+                        className="w-full flex items-center justify-center gap-2.5 rounded-xl border border-[#E6DFD5] bg-white px-4 py-2 text-sm font-semibold text-[#1C1917] hover:border-[#1877F2]/50 hover:bg-[#F0F6FF] shadow-xs transition-colors disabled:opacity-60 cursor-pointer min-h-[40px] sm:min-h-[42px]"
                       >
-                        {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                        <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+                          <path
+                            fill="#1877F2"
+                            d="M24 12.073C24 5.405 18.627 0 12 0S0 5.405 0 12.073c0 6.026 4.388 11.02 10.125 11.927v-8.437H7.078v-3.49h3.047V9.413c0-3.025 1.792-4.697 4.533-4.697 1.312 0 2.686.236 2.686.236v2.971h-1.514c-1.491 0-1.956.931-1.956 1.886v2.264h3.328l-.532 3.49h-2.796V24C19.612 23.093 24 18.099 24 12.073Z"
+                          />
+                        </svg>
+                        <span>
+                          {facebookLoading
+                            ? t.auth.facebookSignInLoading
+                            : t.auth.continueWithFacebook}
+                        </span>
                       </button>
-                    </div>
+                    )}
                   </div>
-
-                  <div className="flex items-center justify-between pt-0.5">
-                    <label className="inline-flex items-center gap-2 text-[11px] sm:text-xs font-medium text-[#57534E] cursor-pointer select-none">
-                      <input
-                        type="checkbox"
-                        checked={rememberMe}
-                        onChange={(e) => handleRememberMeToggle(e.target.checked)}
-                        className="w-3.5 h-3.5 rounded border-[#D6CEC2] text-[#6B1118] accent-[#6B1118] focus:ring-2 focus:ring-[#6B1118]/20 cursor-pointer"
-                      />
-                      <span>{t.auth.rememberMe}</span>
-                    </label>
-                  </div>
-
-                  <button
-                    type="submit"
-                    disabled={loading || socialBusy}
-                    className="w-full rounded-xl bg-[#6B1118] py-2 sm:py-2.5 text-sm font-semibold text-white hover:bg-[#530D12] transition-colors disabled:opacity-60 cursor-pointer min-h-[40px] sm:min-h-[42px]"
-                  >
-                    {restoringVault
-                      ? t.auth.restoringFromVault
-                      : loading
-                      ? t.auth.signingIn
-                      : t.auth.loginBtn}
-                  </button>
-                </form>
-
-                <div className="relative flex items-center py-0.5">
-                  <div className="flex-grow border-t border-[#E6DFD5]" />
-                  <span className="shrink mx-3 text-[10px] sm:text-[11px] font-semibold uppercase tracking-wider text-[#57534E]">
-                    {t.auth.orEmailSeparator}
-                  </span>
-                  <div className="flex-grow border-t border-[#E6DFD5]" />
-                </div>
-
-                <div>
-                  <button
-                    type="button"
-                    onClick={handleGoogleSignIn}
-                    disabled={socialBusy || loading}
-                    className="w-full flex items-center justify-center gap-2.5 rounded-xl border border-[#E6DFD5] bg-white px-4 py-2 text-sm font-semibold text-[#1C1917] hover:border-[#6B1118]/45 hover:bg-[#FAF8F5] shadow-xs transition-colors disabled:opacity-60 cursor-pointer min-h-[40px] sm:min-h-[42px]"
-                  >
-                    <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
-                      <path
-                        fill="#4285F4"
-                        d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"
-                      />
-                      <path
-                        fill="#34A853"
-                        d="M12 24c3.3 0 6.08-1.09 8.1-2.96l-3.88-3.05c-1.1.74-2.51 1.18-4.22 1.18-3.25 0-6-2.19-6.98-5.15H1.01v3.14C3.05 21.22 7.25 24 12 24Z"
-                      />
-                      <path
-                        fill="#FBBC05"
-                        d="M5.02 14.02c-.25-.74-.39-1.54-.39-2.36 0-.82.14-1.62.39-2.36V6.16H1.01C.37 7.45 0 8.88 0 10.36c0 1.48.37 2.91 1.01 4.2l4.01-3.14Z"
-                      />
-                      <path
-                        fill="#EA4335"
-                        d="M12 4.75c1.8 0 3.41.62 4.68 1.83l3.51-3.51C18.07 1.19 15.3 0 12 0 7.25 0 3.05 2.78 1.01 6.84l4.01 3.14C6 6.94 8.75 4.75 12 4.75Z"
-                      />
-                    </svg>
-                    <span>
-                      {googleLoading ? t.auth.googleSignInLoading : t.auth.continueWithGoogle}
-                    </span>
-                  </button>
-                </div>
+                )}
 
                 <LoginInstallAppButton />
 
@@ -1017,6 +1248,19 @@ export const AuthPage: React.FC<AuthPageProps> = ({
           </footer>
         </div>
       </div>
+
+      {mfaResolver && (
+        <MfaVerificationModal
+          resolver={mfaResolver}
+          onVerified={handleMfaVerified}
+          onCancel={() => {
+            setMfaResolver(null);
+            setLoading(false);
+            setGoogleLoading(false);
+            setFacebookLoading(false);
+          }}
+        />
+      )}
     </div>
   );
 };

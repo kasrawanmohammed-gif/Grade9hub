@@ -115,6 +115,7 @@ import {
   saveLocalHeroSlides,
 } from './lib/heroSlidesStore';
 import {
+  checkCurrentFirebaseAuthStatus,
   CloudRegisteredAccount,
   fetchCloudHeroBanners,
   fetchCloudRegisteredUsersAsAdmin,
@@ -125,6 +126,7 @@ import {
   pullCloudUserProfile,
   pushSchoolAccountsAsAdmin,
   reconcileAndBackfillAllAccountsAsAdmin,
+  reconcileAndPurgeRevokedCloudDocs,
   SchoolAccountMirrorRow,
   signOutFirebaseCloud,
   syncCurrentUserToFirestore,
@@ -577,6 +579,7 @@ export default function App() {
         return;
       }
 
+      await reconcileAndPurgeRevokedCloudDocs().catch(() => {});
       const [cloudAccounts, cloudUsers] = await Promise.all([
         pullAllSchoolAccountsAsAdmin(),
         fetchCloudRegisteredUsersAsAdmin(),
@@ -1538,6 +1541,17 @@ export default function App() {
           }
           setSessionNotice(null);
         } else if (revokedReason) {
+          const prevUser = userRef.current;
+          if (
+            prevUser &&
+            (revokedReason === 'account_deleted' || revokedReason === 'account_disabled')
+          ) {
+            void purgeDeletedAccountsFromLocalCache({
+              viewerUserId: prevUser.id,
+              userIds: [prevUser.id],
+              emails: prevUser.email ? [prevUser.email] : [],
+            });
+          }
           try {
             window.sessionStorage.setItem(SESSION_NOTICE_KEY, revokedReason);
           } catch {
@@ -1585,6 +1599,11 @@ export default function App() {
       lastCheckedAt = now;
       if (typeof navigator !== 'undefined' && !navigator.onLine) return;
       try {
+        const fbStatus = await checkCurrentFirebaseAuthStatus();
+        if (fbStatus === 'account_disabled' || fbStatus === 'account_deleted') {
+          void resetClientAuthState(false, fbStatus);
+          return;
+        }
         const res = await apiFetch<{
           user: User | null;
           sessionRevoked?: boolean;

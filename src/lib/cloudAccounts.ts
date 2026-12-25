@@ -1,7 +1,15 @@
 import {
   createUserWithEmailAndPassword,
+  getMultiFactorResolver,
   getRedirectResult,
+  multiFactor,
+  MultiFactorError,
+  MultiFactorInfo,
+  MultiFactorResolver,
   onAuthStateChanged,
+  PhoneAuthProvider,
+  PhoneMultiFactorGenerator,
+  RecaptchaVerifier,
   signInWithEmailAndPassword,
   signInWithPopup,
   signOut as firebaseSignOut,
@@ -41,6 +49,7 @@ import {
   applyFirebaseAuthPersistence,
   auth,
   db,
+  facebookProvider,
   googleProvider,
   handleFirestoreError,
   OperationType,
@@ -549,7 +558,11 @@ export async function ensureFirebaseStudentEmailAuth(
   password: string,
   displayName?: string,
   rememberMe = true,
-  options?: { preferCreate?: boolean; firebaseLinked?: boolean }
+  options?: {
+    preferCreate?: boolean;
+    firebaseLinked?: boolean;
+    onAuthError?: (code: string, rawError?: unknown) => void;
+  }
 ): Promise<FirebaseUser | null> {
   const normEmail = clampStr(email, 180).toLowerCase();
   if (!normEmail || normEmail === MAIN_ADMIN_EMAIL || !password) return null;
@@ -577,6 +590,12 @@ export async function ensureFirebaseStudentEmailAuth(
         ? (err as { code: string }).code
         : '';
 
+    const isFatalProviderOrAccountError = (code: string): boolean =>
+      code === 'auth/operation-not-allowed' ||
+      code === 'auth/admin-restricted-operation' ||
+      code === 'auth/configuration-not-found' ||
+      code === 'auth/user-disabled';
+
     const shouldCreateFirst =
       options?.preferCreate === true ||
       (options?.firebaseLinked !== true && !isEmailKnownLinkedToFirebase(normEmail));
@@ -588,11 +607,24 @@ export async function ensureFirebaseStudentEmailAuth(
         signedUser = created.user;
       } catch (createErr) {
         const code = extractAuthCode(createErr);
+        if (isFatalProviderOrAccountError(code)) {
+          options?.onAuthError?.(code);
+          return null;
+        }
         if (code === 'auth/email-already-in-use') {
           try {
             const cred = await signInWithEmailAndPassword(auth, normEmail, password);
             signedUser = cred.user;
-          } catch {
+          } catch (signInErr) {
+            const signInCode = extractAuthCode(signInErr);
+            if (isFatalProviderOrAccountError(signInCode)) {
+              options?.onAuthError?.(signInCode, signInErr);
+              return null;
+            }
+            if (signInCode === 'auth/multi-factor-auth-required') {
+              options?.onAuthError?.(signInCode, signInErr);
+              return null;
+            }
             markEmailLinkedToFirebase(normEmail);
             unrecoverableStudentAuthCache.add(attemptKey);
             return null;
@@ -607,6 +639,15 @@ export async function ensureFirebaseStudentEmailAuth(
         signedUser = cred.user;
       } catch (signInErr) {
         const code = extractAuthCode(signInErr);
+        if (isFatalProviderOrAccountError(code) || code === 'auth/multi-factor-auth-required') {
+          options?.onAuthError?.(code, signInErr);
+          return null;
+        }
+        // Do not silently recreate an account that was already known-linked to Firebase Auth
+        if (code === 'auth/user-not-found' && options?.firebaseLinked === true) {
+          options?.onAuthError?.(code, signInErr);
+          return null;
+        }
         if (
           code === 'auth/user-not-found' ||
           code === 'auth/invalid-credential' ||
@@ -615,7 +656,12 @@ export async function ensureFirebaseStudentEmailAuth(
           try {
             const created = await createUserWithEmailAndPassword(auth, normEmail, password);
             signedUser = created.user;
-          } catch {
+          } catch (createErr) {
+            const createCode = extractAuthCode(createErr);
+            if (isFatalProviderOrAccountError(createCode)) {
+              options?.onAuthError?.(createCode);
+              return null;
+            }
             unrecoverableStudentAuthCache.add(attemptKey);
             return null;
           }
@@ -653,6 +699,110 @@ export async function signInWithGoogleCloud(rememberMe = true): Promise<SocialAu
   await applyFirebaseAuthPersistence(rememberMe);
   const cred = await signInWithPopup(auth, googleProvider);
   return formatFirebaseSocialIdentity(cred.user);
+}
+
+export async function signInWithFacebookCloud(rememberMe = true): Promise<SocialAuthIdentity> {
+  await applyFirebaseAuthPersistence(rememberMe);
+  const cred = await signInWithPopup(auth, facebookProvider);
+  return formatFirebaseSocialIdentity(cred.user);
+}
+
+export function isMfaRequiredError(err: unknown): err is MultiFactorError {
+  if (!err || typeof err !== 'object') return false;
+  const code = (err as { code?: unknown }).code;
+  return code === 'auth/multi-factor-auth-required';
+}
+
+export function resolveMfaError(err: MultiFactorError): MultiFactorResolver {
+  return getMultiFactorResolver(auth, err);
+}
+
+export function createMfaRecaptchaVerifier(
+  container: HTMLElement | string,
+  size: 'invisible' | 'normal' = 'invisible'
+): RecaptchaVerifier {
+  return new RecaptchaVerifier(auth, container, { size });
+}
+
+export async function sendMfaSignInSms(
+  resolver: MultiFactorResolver,
+  hintIndex: number,
+  verifier: RecaptchaVerifier
+): Promise<string> {
+  const hint = resolver.hints[hintIndex] || resolver.hints[0];
+  if (!hint) {
+    throw new Error('No enrolled phone factor found for this account.');
+  }
+  const phoneProvider = new PhoneAuthProvider(auth);
+  return phoneProvider.verifyPhoneNumber(
+    {
+      multiFactorHint: hint,
+      session: resolver.session,
+    },
+    verifier
+  );
+}
+
+export async function completeMfaSignInWithCode(
+  resolver: MultiFactorResolver,
+  verificationId: string,
+  code: string
+): Promise<SocialAuthIdentity> {
+  const cred = PhoneAuthProvider.credential(verificationId, code.trim());
+  const assertion = PhoneMultiFactorGenerator.assertion(cred);
+  const userCred = await resolver.resolveSignIn(assertion);
+  return formatFirebaseSocialIdentity(userCred.user);
+}
+
+export function getEnrolledMfaFactors(): MultiFactorInfo[] {
+  const fbUser = auth.currentUser;
+  if (!fbUser) return [];
+  try {
+    return multiFactor(fbUser).enrolledFactors || [];
+  } catch {
+    return [];
+  }
+}
+
+export async function sendMfaEnrollmentSms(
+  phoneNumber: string,
+  verifier: RecaptchaVerifier
+): Promise<string> {
+  const fbUser = auth.currentUser;
+  if (!fbUser) {
+    throw new Error('You must be signed in with Firebase to enable 2FA.');
+  }
+  const session = await multiFactor(fbUser).getSession();
+  const phoneProvider = new PhoneAuthProvider(auth);
+  return phoneProvider.verifyPhoneNumber(
+    {
+      phoneNumber: phoneNumber.trim(),
+      session,
+    },
+    verifier
+  );
+}
+
+export async function enrollMfaPhoneFactor(
+  verificationId: string,
+  code: string,
+  displayName = 'Phone SMS'
+): Promise<void> {
+  const fbUser = auth.currentUser;
+  if (!fbUser) {
+    throw new Error('You must be signed in with Firebase to enable 2FA.');
+  }
+  const cred = PhoneAuthProvider.credential(verificationId, code.trim());
+  const assertion = PhoneMultiFactorGenerator.assertion(cred);
+  await multiFactor(fbUser).enroll(assertion, displayName.trim().slice(0, 40) || 'Phone SMS');
+}
+
+export async function unenrollMfaFactor(factor: MultiFactorInfo): Promise<void> {
+  const fbUser = auth.currentUser;
+  if (!fbUser) {
+    throw new Error('You must be signed in with Firebase to manage 2FA.');
+  }
+  await multiFactor(fbUser).unenroll(factor);
 }
 
 export async function consumePendingRedirectSignIn(): Promise<SocialAuthIdentity | null> {
@@ -1084,6 +1234,7 @@ export async function fetchAllPeerPresenceFromServer(): Promise<
       const isFresh = updatedMs > 0 && now - updatedMs <= PEER_ONLINE_TTL_MS;
       const uid = clampStr(d.uid || docSnap.id, 128);
       if (!uid) return;
+      if (isRevokedCloudIdentity(uid, docSnap.id)) return;
       list.push({
         uid,
         numericId: Number(d.numericId) || stableNumericId(uid),
@@ -1104,6 +1255,9 @@ export async function fetchAllPeerPresenceFromServer(): Promise<
 
   try {
     const isAdminViewer = await isCurrentUserCloudAdmin().catch(() => false);
+    if (isAdminViewer) {
+      await refreshAdminRevocationCache().catch(() => {});
+    }
     const q = isAdminViewer
       ? query(collection(db, 'peer_presence'), limit(300))
       : query(
@@ -1197,6 +1351,7 @@ export function subscribeAllPeerPresence(
             const isFresh = updatedMs > 0 && now - updatedMs <= PEER_ONLINE_TTL_MS;
             const uid = clampStr(d.uid || docSnap.id, 128);
             if (!uid) return;
+            if (isRevokedCloudIdentity(uid, docSnap.id)) return;
             list.push({
               uid,
               numericId: Number(d.numericId) || stableNumericId(uid),
@@ -3508,6 +3663,9 @@ export async function fetchFirestoreLeaderboardFromServer(): Promise<
   }
   try {
     const isAdminViewer = await isCurrentUserCloudAdmin().catch(() => false);
+    if (isAdminViewer) {
+      await refreshAdminRevocationCache().catch(() => {});
+    }
     const q = isAdminViewer
       ? query(collection(db, 'leaderboard_entries'), limit(300))
       : query(
@@ -3519,9 +3677,10 @@ export async function fetchFirestoreLeaderboardFromServer(): Promise<
     clearCloudError('leaderboard_entries');
     const rows: CloudLeaderboardRow[] = [];
     snaps.forEach((docSnap) => {
-      rows.push(
-        mapDocToCloudLeaderboardRow(docSnap.id, docSnap.data() as Record<string, unknown>)
-      );
+      const data = docSnap.data() as Record<string, unknown>;
+      const uid = clampStr(data.uid || docSnap.id, 128);
+      if (isRevokedCloudIdentity(uid, docSnap.id)) return;
+      rows.push(mapDocToCloudLeaderboardRow(docSnap.id, data));
     });
     return { ok: true, data: rows, fromServer: true, permissionDenied: false };
   } catch (err) {
@@ -3601,9 +3760,10 @@ export function subscribeFirestoreLeaderboard(
           clearCloudError('leaderboard_entries_live');
           const rows: CloudLeaderboardRow[] = [];
           snaps.forEach((docSnap) => {
-            rows.push(
-              mapDocToCloudLeaderboardRow(docSnap.id, docSnap.data() as Record<string, unknown>)
-            );
+            const data = docSnap.data() as Record<string, unknown>;
+            const uid = clampStr(data.uid || docSnap.id, 128);
+            if (isRevokedCloudIdentity(uid, docSnap.id)) return;
+            rows.push(mapDocToCloudLeaderboardRow(docSnap.id, data));
           });
           onChange(rows);
         },
@@ -4109,24 +4269,56 @@ async function evaluateRevocationStatus(
   return revokedAtMs >= loginTs - 10_000;
 }
 
-export async function isCurrentUserCloudRevoked(
+const revokedCloudUidsCache = new Set<string>();
+const revokedCloudKeysCache = new Set<string>();
+let revokedCloudCacheUpdatedAt = 0;
+
+function isRevokedCloudIdentity(uid?: string, docId?: string): boolean {
+  if (uid && revokedCloudUidsCache.has(uid)) return true;
+  if (docId && (revokedCloudUidsCache.has(docId) || revokedCloudKeysCache.has(docId))) return true;
+  return false;
+}
+
+export async function refreshAdminRevocationCache(force = false): Promise<void> {
+  if (!force && Date.now() - revokedCloudCacheUpdatedAt < 60_000) return;
+  if (!(await isCurrentUserCloudAdmin().catch(() => false))) return;
+  try {
+    const snaps = await getDocs(query(collection(db, 'account_revocations'), limit(500)));
+    revokedCloudUidsCache.clear();
+    revokedCloudKeysCache.clear();
+    snaps.forEach((s) => {
+      const d = s.data() as Record<string, unknown>;
+      if (d.reason !== 'account_deleted' && d.reason !== 'account_disabled') return;
+      const targetUid = clampStr(d.targetUid, 128);
+      const acctKey = clampStr(d.accountKey, 128);
+      if (targetUid) revokedCloudUidsCache.add(targetUid);
+      if (acctKey) revokedCloudKeysCache.add(acctKey);
+    });
+    revokedCloudCacheUpdatedAt = Date.now();
+  } catch {
+    // non-fatal revocation cache refresh error
+  }
+}
+
+export async function getCurrentUserCloudRevocationReason(
   email?: string,
   uid?: string
-): Promise<boolean> {
+): Promise<'account_deleted' | 'account_disabled' | null> {
   const fbUser = auth.currentUser;
   const checkEmail = clampStr(email || fbUser?.email || '', 180).toLowerCase();
   const checkUid = clampStr(uid || fbUser?.uid || '', 128);
-  if (!checkEmail && !checkUid) return false;
-  if (checkEmail === MAIN_ADMIN_EMAIL) return false;
-  if (!isTrustedCloudAuthUser(fbUser)) return false;
+  if (!checkEmail && !checkUid) return null;
+  if (checkEmail === MAIN_ADMIN_EMAIL) return null;
+  if (!isTrustedCloudAuthUser(fbUser)) return null;
 
   try {
     if (checkUid && VALID_ID_REGEX.test(checkUid)) {
       const uidRevSnap = await getDoc(doc(db, 'account_revocations', `uid_${checkUid}`)).catch(() => null);
       if (uidRevSnap?.exists()) {
-        const revMs = toMsFromFirestoreTimestamp(uidRevSnap.data()?.revokedAt);
+        const d = uidRevSnap.data();
+        const revMs = toMsFromFirestoreTimestamp(d?.revokedAt);
         if (await evaluateRevocationStatus(revMs, checkUid)) {
-          return true;
+          return d?.reason === 'account_disabled' ? 'account_disabled' : 'account_deleted';
         }
       }
     }
@@ -4135,9 +4327,10 @@ export async function isCurrentUserCloudRevoked(
       const accountKey = await sha256AccountKey(checkEmail);
       const acctRevSnap = await getDoc(doc(db, 'account_revocations', accountKey)).catch(() => null);
       if (acctRevSnap?.exists()) {
-        const revMs = toMsFromFirestoreTimestamp(acctRevSnap.data()?.revokedAt);
+        const d = acctRevSnap.data();
+        const revMs = toMsFromFirestoreTimestamp(d?.revokedAt);
         if (await evaluateRevocationStatus(revMs, checkUid || undefined)) {
-          return true;
+          return d?.reason === 'account_disabled' ? 'account_disabled' : 'account_deleted';
         }
       }
     }
@@ -4145,7 +4338,90 @@ export async function isCurrentUserCloudRevoked(
     // ignore transient lookup failures
   }
 
-  return false;
+  return null;
+}
+
+export async function isCurrentUserCloudRevoked(
+  email?: string,
+  uid?: string
+): Promise<boolean> {
+  const reason = await getCurrentUserCloudRevocationReason(email, uid);
+  return reason !== null;
+}
+
+export async function checkCurrentFirebaseAuthStatus(): Promise<
+  'ok' | 'account_deleted' | 'account_disabled'
+> {
+  await auth.authStateReady().catch(() => {});
+  const fbUser = auth.currentUser;
+  if (!fbUser) return 'ok';
+  const email = (fbUser.email || '').trim().toLowerCase();
+  if (email === MAIN_ADMIN_EMAIL) return 'ok';
+  try {
+    await fbUser.getIdToken(true);
+    return 'ok';
+  } catch (err) {
+    const code =
+      typeof (err as { code?: unknown })?.code === 'string'
+        ? (err as { code: string }).code
+        : '';
+    if (code === 'auth/user-disabled') return 'account_disabled';
+    if (code === 'auth/user-not-found') return 'account_deleted';
+    return 'ok';
+  }
+}
+
+export async function reconcileAndPurgeRevokedCloudDocs(): Promise<{
+  deletedCount: number;
+  revokedUids: string[];
+}> {
+  if (!(await isCurrentUserCloudAdmin().catch(() => false))) {
+    return { deletedCount: 0, revokedUids: [] };
+  }
+  await refreshAdminRevocationCache(true);
+  const revokedUids = Array.from(revokedCloudUidsCache);
+  const revokedKeys = Array.from(revokedCloudKeysCache);
+  if (revokedUids.length === 0 && revokedKeys.length === 0) {
+    return { deletedCount: 0, revokedUids: [] };
+  }
+
+  const selfUid = auth.currentUser?.uid || '';
+  let deletedCount = 0;
+  const targets = new Set<string>([...revokedUids, ...revokedKeys]);
+
+  for (const id of targets) {
+    if (!id || !VALID_ID_REGEX.test(id) || id === selfUid) continue;
+    for (const colName of ['leaderboard_entries', 'peer_presence'] as const) {
+      try {
+        const ref = doc(db, colName, id);
+        const snap = await getDoc(ref);
+        if (snap.exists()) {
+          await deleteDoc(ref);
+          deletedCount += 1;
+        }
+      } catch {
+        // non-fatal cleanup error
+      }
+    }
+    if (revokedCloudUidsCache.has(id)) {
+      deletedCount += await deleteCloudFcmTokensForUid(id).catch(() => 0);
+      try {
+        const uRef = doc(db, 'users', id);
+        const uSnap = await getDoc(uRef);
+        if (uSnap.exists()) {
+          const email = clampStr(uSnap.data()?.email, 180).toLowerCase();
+          if (email !== MAIN_ADMIN_EMAIL) {
+            await deleteDoc(uRef);
+            deletedCount += 1;
+          }
+        }
+      } catch {
+        // non-fatal cleanup error
+      }
+    }
+  }
+
+  return { deletedCount, revokedUids };
 }
 
 export function subscribeCurrentUserAccountValidity(
@@ -5030,7 +5306,7 @@ export async function runCloudAccountCleanupAudit(options?: {
       const snaps = await getDocs(query(collection(db, 'account_revocations'), limit(500)));
       snaps.forEach((s) => {
         const d = s.data() as Record<string, unknown>;
-        if (d.reason !== 'account_deleted') return;
+        if (d.reason !== 'account_deleted' && d.reason !== 'account_disabled') return;
         const targetUid = clampStr(d.targetUid, 128);
         const acctKey = clampStr(d.accountKey, 128);
         if (targetUid) revokedUids.add(targetUid);

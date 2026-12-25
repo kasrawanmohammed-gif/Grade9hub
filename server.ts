@@ -718,6 +718,12 @@ interface ServerVideoCuration {
   updatedAtMs: number;
 }
 
+interface ServerAuthProviders {
+  google: boolean;
+  facebook: boolean;
+  emailPassword: boolean;
+}
+
 interface ServerAppSettings {
   allowStudentRegistration: boolean;
   communityEnabled: boolean;
@@ -727,8 +733,15 @@ interface ServerAppSettings {
   maintenanceMessage: string;
   heroSlides?: ServerHeroSlide[];
   videoCuration?: ServerVideoCuration;
+  authProviders?: ServerAuthProviders;
   updatedAt?: string;
 }
+
+const DEFAULT_SERVER_AUTH_PROVIDERS: ServerAuthProviders = {
+  google: true,
+  facebook: true,
+  emailPassword: true,
+};
 
 const DEFAULT_SERVER_APP_SETTINGS: ServerAppSettings = {
   allowStudentRegistration: true,
@@ -737,7 +750,20 @@ const DEFAULT_SERVER_APP_SETTINGS: ServerAppSettings = {
   aiTutorEnabled: true,
   defaultLanguage: 'en',
   maintenanceMessage: '',
+  authProviders: { ...DEFAULT_SERVER_AUTH_PROVIDERS },
 };
+
+function sanitizeServerAuthProviders(raw: unknown): ServerAuthProviders {
+  if (!raw || typeof raw !== 'object') {
+    return { ...DEFAULT_SERVER_AUTH_PROVIDERS };
+  }
+  const rec = raw as Record<string, unknown>;
+  return {
+    google: typeof rec.google === 'boolean' ? rec.google : true,
+    facebook: typeof rec.facebook === 'boolean' ? rec.facebook : true,
+    emailPassword: typeof rec.emailPassword === 'boolean' ? rec.emailPassword : true,
+  };
+}
 
 const VIDEO_CURATION_SETTINGS_KEY = 'video_curation_v1';
 const SERVER_VIDEO_ID_REGEX = /^[A-Za-z0-9_-]{1,32}$/;
@@ -919,10 +945,15 @@ function getAppSettings(): ServerAppSettings {
           : '',
       ...(heroSlides ? { heroSlides } : {}),
       videoCuration: getVideoCuration(),
+      authProviders: sanitizeServerAuthProviders(parsed.authProviders),
       updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : undefined,
     };
   } catch {
-    return { ...DEFAULT_SERVER_APP_SETTINGS, videoCuration: getVideoCuration() };
+    return {
+      ...DEFAULT_SERVER_APP_SETTINGS,
+      videoCuration: getVideoCuration(),
+      authProviders: { ...DEFAULT_SERVER_AUTH_PROVIDERS },
+    };
   }
 }
 
@@ -934,6 +965,13 @@ function saveAppSettings(patch: Partial<ServerAppSettings> & { heroSlides?: Serv
   } else if (patch.heroSlides !== undefined) {
     nextHeroSlides = sanitizeServerHeroSlides(patch.heroSlides);
   }
+  const nextAuthProviders =
+    patch.authProviders !== undefined
+      ? sanitizeServerAuthProviders({
+          ...(current.authProviders || DEFAULT_SERVER_AUTH_PROVIDERS),
+          ...patch.authProviders,
+        })
+      : sanitizeServerAuthProviders(current.authProviders);
 
   const next: ServerAppSettings = {
     allowStudentRegistration:
@@ -959,6 +997,7 @@ function saveAppSettings(patch: Partial<ServerAppSettings> & { heroSlides?: Serv
         ? patch.maintenanceMessage.trim().slice(0, 300)
         : current.maintenanceMessage,
     ...(nextHeroSlides ? { heroSlides: nextHeroSlides } : {}),
+    authProviders: nextAuthProviders,
     updatedAt: new Date().toISOString(),
   };
 
@@ -2240,6 +2279,27 @@ async function startServer() {
       return;
     }
 
+    const currentSettings = getAppSettings();
+    const isMainAdminEmail = email === TEACHER_EMAIL.toLowerCase();
+    if (currentSettings.authProviders?.emailPassword === false && !isMainAdminEmail) {
+      res.status(403).json({
+        error: 'Email and password sign-in is currently disabled.',
+        providerDisabled: true,
+        provider: 'emailPassword',
+      });
+      return;
+    }
+
+    // Never auto-recreate or restore a deleted non-admin account from backup.
+    if (!isMainAdminEmail && getAccountDeletedAtMs(email) !== null) {
+      res.status(403).json({
+        error: 'This account has been deleted or disabled by an administrator.',
+        accountRevoked: true,
+        reason: 'account_deleted',
+      });
+      return;
+    }
+
     let row = db
       .prepare(
         `SELECT ${USER_SELECT_COLS}, password_hash FROM users WHERE LOWER(email) = LOWER(?)`
@@ -2258,8 +2318,7 @@ async function startServer() {
     }
 
     const isPrivilegedAccount =
-      email === TEACHER_EMAIL.toLowerCase() ||
-      Boolean(row && (row.role === 'teacher' || row.is_admin));
+      isMainAdminEmail || Boolean(row && (row.role === 'teacher' || row.is_admin));
 
     let isNewAccount = false;
     if (isPrivilegedAccount) {
@@ -2495,6 +2554,43 @@ async function startServer() {
 
     if (!identity.emailVerified && email === TEACHER_EMAIL.toLowerCase()) {
       res.status(401).json({ error: 'Verified email is required to access this administrator account.' });
+      return;
+    }
+
+    const currentSettings = getAppSettings();
+    if (
+      identity.provider === 'google.com' &&
+      currentSettings.authProviders?.google === false &&
+      !isMainAdmin
+    ) {
+      res.status(403).json({
+        error: 'Google sign-in is currently disabled.',
+        providerDisabled: true,
+        provider: 'google',
+      });
+      return;
+    }
+
+    if (
+      identity.provider === 'facebook.com' &&
+      currentSettings.authProviders?.facebook === false &&
+      !isMainAdmin
+    ) {
+      res.status(403).json({
+        error: 'Facebook sign-in is currently disabled.',
+        providerDisabled: true,
+        provider: 'facebook',
+      });
+      return;
+    }
+
+    // Prevent deleted accounts from being restored from backup or silently recreated via Google sign-in.
+    if (!isMainAdmin && getAccountDeletedAtMs(email) !== null) {
+      res.status(403).json({
+        error: 'This account has been deleted or disabled by an administrator.',
+        accountRevoked: true,
+        reason: 'account_deleted',
+      });
       return;
     }
 
@@ -3107,9 +3203,11 @@ async function startServer() {
 
   app.get('/api/auth/recovery-status', (_req: Request, res: Response) => {
     const userCount = getRealUserCount();
+    const settings = getAppSettings();
     res.json({
       dbEmpty: userCount === 0,
       userCount,
+      authProviders: sanitizeServerAuthProviders(settings.authProviders),
     });
   });
 

@@ -128,6 +128,38 @@ export interface Translations {
     orEmailSeparator: string;
     googleSignInLoading: string;
     googleSignInFailed: string;
+    continueWithFacebook: string;
+    facebookSignInLoading: string;
+    facebookSignInFailed: string;
+    facebookAccountExistsOtherMethod: string;
+    facebookDisabledError: string;
+    facebookEmailUnverifiedError: string;
+    mfaModalTitle: string;
+    mfaModalSubtitle: string;
+    mfaSendCodeBtn: string;
+    mfaSendingCode: string;
+    mfaCodeLabel: string;
+    mfaVerifyBtn: string;
+    mfaVerifying: string;
+    mfaResendCodeBtn: string;
+    mfaInvalidCode: string;
+    mfaCancelBtn: string;
+    mfaPhoneHintLabel: string;
+    mfaCodeSentNotice: string;
+    mfaSettingsTitle: string;
+    mfaSettingsSubtitle: string;
+    mfaEnrollBtn: string;
+    mfaEnrolledBadge: string;
+    mfaNotEnrolledBadge: string;
+    mfaPhoneLabel: string;
+    mfaPhonePlaceholder: string;
+    mfaRemoveBtn: string;
+    mfaRemovingBtn: string;
+    mfaEmailVerifyNeeded: string;
+    mfaEnrolledSuccess: string;
+    mfaRemovedSuccess: string;
+    mfaInvalidPhone: string;
+    mfaRequiresRecentLogin: string;
     adminClaimPrompt: string;
     sessionRevokedDeletedTitle: string;
     sessionRevokedDeletedDesc: string;
@@ -1282,6 +1314,43 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
       orEmailSeparator: 'OR',
       googleSignInLoading: 'Connecting with Google...',
       googleSignInFailed: 'Google sign-in could not be completed. Please allow popups and try again.',
+      continueWithFacebook: 'Continue with Facebook',
+      facebookSignInLoading: 'Connecting with Facebook...',
+      facebookSignInFailed: 'Facebook sign-in could not be completed. Please allow popups and try again.',
+      facebookAccountExistsOtherMethod:
+        'An account with this email already exists using another sign-in method. Please sign in with Google or email and password.',
+      facebookDisabledError: 'Facebook sign-in is currently disabled in Firebase Authentication.',
+      facebookEmailUnverifiedError:
+        'Your Facebook account does not provide a verified email address. Please sign in with Google or email and password.',
+      mfaModalTitle: 'Two-Factor Verification',
+      mfaModalSubtitle: 'Confirm your identity with a 6-digit SMS code sent to your phone.',
+      mfaSendCodeBtn: 'Send SMS Code',
+      mfaSendingCode: 'Sending SMS...',
+      mfaCodeLabel: '6-digit verification code',
+      mfaVerifyBtn: 'Verify & Sign In',
+      mfaVerifying: 'Verifying...',
+      mfaResendCodeBtn: 'Resend code',
+      mfaInvalidCode: 'Please enter a valid 6-digit SMS code.',
+      mfaCancelBtn: 'Cancel',
+      mfaPhoneHintLabel: 'Verified phone number',
+      mfaCodeSentNotice: 'Verification code sent to {phone}. Enter the 6 digits below.',
+      mfaSettingsTitle: 'Two-Factor Authentication (SMS)',
+      mfaSettingsSubtitle:
+        'Protect your account with a 6-digit SMS code sent to your phone whenever you sign in.',
+      mfaEnrollBtn: 'Enable SMS 2FA',
+      mfaEnrolledBadge: 'Enabled',
+      mfaNotEnrolledBadge: 'Optional',
+      mfaPhoneLabel: 'Phone number (with country code)',
+      mfaPhonePlaceholder: '+9647501234567',
+      mfaRemoveBtn: 'Remove',
+      mfaRemovingBtn: 'Removing...',
+      mfaEmailVerifyNeeded:
+        'Sign in with a verified Google or email account first to enable SMS two-factor authentication.',
+      mfaEnrolledSuccess: 'SMS two-factor authentication is now enabled on your account.',
+      mfaRemovedSuccess: 'SMS two-factor authentication has been removed.',
+      mfaInvalidPhone: 'Enter a valid phone number starting with + and country code (e.g. +9647501234567).',
+      mfaRequiresRecentLogin:
+        'For security, please sign out and sign back in before changing two-factor authentication.',
       adminClaimPrompt:
         'This server database was reset after an update. Sign in with Google below or switch to Create Account to set your administrator password.',
       sessionRevokedDeletedTitle: 'Account Session Ended',
@@ -2458,6 +2527,43 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
       orEmailSeparator: 'یان',
       googleSignInLoading: 'پەیوەندیکردن بە هەژماری گووگڵ...',
       googleSignInFailed: 'چوونەژوورەوە بە گووگڵ سەرکەوتوو نەبوو. تکایە ڕێگە بە پۆپئەپ بدە و دووبارە هەوڵبدە.',
+      continueWithFacebook: 'بەردەوامبوون بە فەیسبووک',
+      facebookSignInLoading: 'پەیوەندیکردن بە فەیسبووک...',
+      facebookSignInFailed: 'چوونەژوورەوە بە فەیسبووک سەرکەوتوو نەبوو. تکایە ڕێگە بە پۆپئەپ بدە و دووبارە هەوڵبدە.',
+      facebookAccountExistsOtherMethod:
+        'هەژمارێک بەم ئیمەیڵە پێشتر بە ڕێگەیەکی تر دروستکراوە. تکایە بە گووگڵ یان ئیمەیڵ و وشەی نهێنی بچۆ ژوورەوە.',
+      facebookDisabledError: 'چوونەژوورەوە بە فەیسبووک لە ئێستادا لە Firebase Authentication ناچالاک کراوە.',
+      facebookEmailUnverifiedError:
+        'هەژماری فەیسبووکەکەت ئیمەیڵێکی پشتڕاستکراو نانێرێت. تکایە بە گووگڵ یان ئیمەیڵ و وشەی نهێنی بچۆ ژوورەوە.',
+      mfaModalTitle: 'پشتڕاستکردنەوەی دوو قۆناغی',
+      mfaModalSubtitle: 'بۆ چوونەژوورەوە کۆدە ٦ ژمارەییەکەی ناو پەیامی SMS بنووسە.',
+      mfaSendCodeBtn: 'ناردنی کۆدی SMS',
+      mfaSendingCode: 'لە ناردندایە...',
+      mfaCodeLabel: 'کۆدی پشتڕاستکردنەوەی ٦ ژمارەیی',
+      mfaVerifyBtn: 'پشتڕاستکردنەوە و چوونەژوورەوە',
+      mfaVerifying: 'لە پشکنیندایە...',
+      mfaResendCodeBtn: 'دووبارە ناردنی کۆد',
+      mfaInvalidCode: 'تکایە کۆدێکی دروستی ٦ ژمارەیی بنووسە.',
+      mfaCancelBtn: 'هەڵوەشاندنەوە',
+      mfaPhoneHintLabel: 'ژمارەی مۆبایلی پشتڕاستکراو',
+      mfaCodeSentNotice: 'کۆدی پشتڕاستکردنەوە بۆ {phone} نێردرا. ٦ ژمارەکە لە خوارەوە بنووسە.',
+      mfaSettingsTitle: 'پشتڕاستکردنەوەی دوو قۆناغی (SMS)',
+      mfaSettingsSubtitle:
+        'هەژمارەکەت بپارێزە بە ناردنی کۆدی ٦ ژمارەیی SMS بۆ مۆبایلەکەت لە هەر چوونەژوورەوەیەکدا.',
+      mfaEnrollBtn: 'چالاککردنی 2FA بە SMS',
+      mfaEnrolledBadge: 'چالاککراوە',
+      mfaNotEnrolledBadge: 'ئارەزوومەندانە',
+      mfaPhoneLabel: 'ژمارەی مۆبایل (لەگەڵ کۆدی وڵات)',
+      mfaPhonePlaceholder: '+9647501234567',
+      mfaRemoveBtn: 'سڕینەوە',
+      mfaRemovingBtn: 'لە سڕینەوەدایە...',
+      mfaEmailVerifyNeeded:
+        'سەرەتا بە هەژمارێکی پشتڕاستکراوی گووگڵ یان ئیمەیڵ بچۆ ژوورەوە بۆ چالاککردنی پاراستنی دوو قۆناغی SMS.',
+      mfaEnrolledSuccess: 'پاراستنی دوو قۆناغی بە SMS لەسەر هەژمارەکەت چالاک کرا.',
+      mfaRemovedSuccess: 'پاراستنی دوو قۆناغی بە SMS لابرا.',
+      mfaInvalidPhone: 'ژمارەیەکی دروست بنووسە کە بە + و کۆدی وڵات دەست پێبکات (وەک +9647501234567).',
+      mfaRequiresRecentLogin:
+        'بۆ ئاسایش، تکایە سەرەتا دەرچۆ و دووبارە بچۆ ژوورەوە پێش گۆڕینی پاراستنی دوو قۆناغی.',
       adminClaimPrompt:
         'داتابەیسی سێرڤەر دوای نوێکردنەوە سڕاوەتەوە. لە خوارەوە بە گووگڵ بچۆ ژوورەوە یان بچۆ بۆ دروستکردنی هەژمار بۆ دانانی وشەی نهێنی.',
       sessionRevokedDeletedTitle: 'دانیشتنی هەژمارەکە کۆتایی هات',
@@ -3634,6 +3740,43 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
       orEmailSeparator: 'أو',
       googleSignInLoading: 'جاري الاتصال بحساب Google...',
       googleSignInFailed: 'تعذر إكمال تسجيل الدخول عبر Google. يرجى السماح بالنوافذ المنبثقة والمحاولة مجدداً.',
+      continueWithFacebook: 'المتابعة باستخدام Facebook',
+      facebookSignInLoading: 'جاري الاتصال بحساب Facebook...',
+      facebookSignInFailed: 'تعذر إكمال تسجيل الدخول عبر Facebook. يرجى السماح بالنوافذ المنبثقة والمحاولة مجدداً.',
+      facebookAccountExistsOtherMethod:
+        'يوجد حساب مسجّل بهذا البريد الإلكتروني بطريقة دخول أخرى. يرجى تسجيل الدخول عبر Google أو البريد وكلمة المرور.',
+      facebookDisabledError: 'تسجيل الدخول عبر Facebook معطّل حالياً في Firebase Authentication.',
+      facebookEmailUnverifiedError:
+        'حساب Facebook الخاص بك لا يوفّر بريداً إلكترونياً موثّقاً. يرجى تسجيل الدخول عبر Google أو البريد وكلمة المرور.',
+      mfaModalTitle: 'التحقق بخطوتين (SMS)',
+      mfaModalSubtitle: 'أكّد هويتك بإدخال الرمز المكون من 6 أرقام المرسل إلى هاتفك.',
+      mfaSendCodeBtn: 'إرسال رمز SMS',
+      mfaSendingCode: 'جاري الإرسال...',
+      mfaCodeLabel: 'رمز التحقق المكون من 6 أرقام',
+      mfaVerifyBtn: 'تحقق وسجّل الدخول',
+      mfaVerifying: 'جاري التحقق...',
+      mfaResendCodeBtn: 'إعادة إرسال الرمز',
+      mfaInvalidCode: 'يرجى إدخال رمز صالح مكون من 6 أرقام.',
+      mfaCancelBtn: 'إلغاء',
+      mfaPhoneHintLabel: 'رقم الهاتف الموثّق',
+      mfaCodeSentNotice: 'تم إرسال رمز التحقق إلى {phone}. أدخل الأرقام الـ 6 أدناه.',
+      mfaSettingsTitle: 'التحقق بخطوتين عبر SMS',
+      mfaSettingsSubtitle:
+        'احمِ حسابك برمز تحقق SMS مكون من 6 أرقام يُرسل إلى هاتفك عند كل تسجيل دخول.',
+      mfaEnrollBtn: 'تفعيل التحقق بخطوتين',
+      mfaEnrolledBadge: 'مفعّل',
+      mfaNotEnrolledBadge: 'اختياري',
+      mfaPhoneLabel: 'رقم الهاتف (مع رمز الدولة)',
+      mfaPhonePlaceholder: '+9647501234567',
+      mfaRemoveBtn: 'إزالة',
+      mfaRemovingBtn: 'جاري الإزالة...',
+      mfaEmailVerifyNeeded:
+        'سجّل الدخول بحساب Google أو بريد إلكتروني موثّق أولاً لتفعيل التحقق بخطوتين عبر SMS.',
+      mfaEnrolledSuccess: 'تم تفعيل التحقق بخطوتين عبر SMS لحسابك بنجاح.',
+      mfaRemovedSuccess: 'تمت إزالة التحقق بخطوتين عبر SMS.',
+      mfaInvalidPhone: 'أدخل رقم هاتف صحيح يبدأ بعلامة + ورمز الدولة (مثل +9647501234567).',
+      mfaRequiresRecentLogin:
+        'لدواعي الأمان، يرجى تسجيل الخروج وإعادة الدخول قبل تغيير إعدادات التحقق بخطوتين.',
       adminClaimPrompt:
         'تمت إعادة تعيين قاعدة البيانات بعد التحديث. سجّل الدخول عبر Google أدناه أو انتقل إلى إنشاء حساب لتعيين كلمة المرور.',
       sessionRevokedDeletedTitle: 'انتهت جلسة الحساب',

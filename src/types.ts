@@ -829,6 +829,12 @@ export interface VideoCurationState {
   updatedAtMs: number;
 }
 
+export interface AuthProvidersConfig {
+  google: boolean;
+  facebook?: boolean;
+  emailPassword: boolean;
+}
+
 export interface AppSettings {
   allowStudentRegistration: boolean;
   communityEnabled: boolean;
@@ -838,6 +844,7 @@ export interface AppSettings {
   maintenanceMessage: string;
   heroSlides?: HeroSlideItem[];
   videoCuration?: VideoCurationState;
+  authProviders?: AuthProvidersConfig;
   updatedAt?: string;
 }
 
