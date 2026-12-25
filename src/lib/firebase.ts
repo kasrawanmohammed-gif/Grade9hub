@@ -4,7 +4,6 @@ import {
   browserLocalPersistence,
   browserPopupRedirectResolver,
   browserSessionPersistence,
-  FacebookAuthProvider,
   getAuth,
   GoogleAuthProvider,
   indexedDBLocalPersistence,
@@ -51,14 +50,17 @@ export const firebaseApp = getApps().length > 0 ? getApp() : initializeApp(fireb
 
 let firestoreInstance: Firestore;
 try {
-  firestoreInstance = getFirestore(firebaseApp, firebaseConfig.firestoreDatabaseId);
+  firestoreInstance = initializeFirestore(
+    firebaseApp,
+    {
+      experimentalAutoDetectLongPolling: true,
+      localCache: memoryLocalCache(),
+    },
+    firebaseConfig.firestoreDatabaseId
+  );
 } catch {
   try {
-    firestoreInstance = initializeFirestore(
-      firebaseApp,
-      { localCache: memoryLocalCache() },
-      firebaseConfig.firestoreDatabaseId
-    );
+    firestoreInstance = getFirestore(firebaseApp, firebaseConfig.firestoreDatabaseId);
   } catch {
     firestoreInstance = getFirestore(firebaseApp);
   }
@@ -169,14 +171,6 @@ try {
   // ignore provider parameter restriction
 }
 
-export const facebookProvider = new FacebookAuthProvider();
-try {
-  facebookProvider.addScope('email');
-  facebookProvider.setCustomParameters({ display: 'popup' });
-} catch {
-  // ignore provider parameter restriction
-}
-
 export enum OperationType {
   CREATE = 'create',
   UPDATE = 'update',
@@ -231,11 +225,28 @@ export function handleFirestoreError(
 
 async function testConnection(): Promise<void> {
   if (typeof window === 'undefined') return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    const retryOnceOnline = () => {
+      window.removeEventListener('online', retryOnceOnline);
+      void testConnection();
+    };
+    window.addEventListener('online', retryOnceOnline, { once: true });
+    return;
+  }
   try {
     await getDocFromServer(doc(db, 'app_settings', 'global'));
   } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.warn('Firestore client appears offline; serving local IndexedDB cache.');
+    const code =
+      typeof (error as { code?: unknown })?.code === 'string'
+        ? (error as { code: string }).code
+        : '';
+    const msg = error instanceof Error ? error.message.toLowerCase() : '';
+    if (
+      code === 'unavailable' ||
+      msg.includes('the client is offline') ||
+      msg.includes('could not reach cloud firestore')
+    ) {
+      console.warn('Firestore client temporarily unreachable; serving local cache until reconnected.');
     }
   }
 }

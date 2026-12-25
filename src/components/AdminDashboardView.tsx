@@ -468,7 +468,6 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
     maintenanceMessage: appSettings?.maintenanceMessage ?? '',
     authProviders: {
       google: appSettings?.authProviders?.google !== false,
-      facebook: appSettings?.authProviders?.facebook !== false,
       emailPassword: appSettings?.authProviders?.emailPassword !== false,
     },
   });
@@ -4319,7 +4318,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                   disabled providers are hidden from the login screen.
                 </p>
               </div>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs sm:text-sm">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs sm:text-sm">
                 <label className="rounded-xl border border-[#E6DFD5] bg-white p-3 flex items-center justify-between gap-3 cursor-pointer">
                   <span className="font-semibold text-[#1C1917]">Google Sign-In</span>
                   <input
@@ -4327,37 +4326,12 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                     checked={settingsDraft.authProviders?.google !== false}
                     onChange={(e) => {
                       const nextGoogle = e.target.checked;
-                      const curFacebook = settingsDraft.authProviders?.facebook !== false;
                       const curEmail = settingsDraft.authProviders?.emailPassword !== false;
-                      if (!nextGoogle && !curFacebook && !curEmail) return;
+                      if (!nextGoogle && !curEmail) return;
                       setSettingsDraft((prev) => ({
                         ...prev,
                         authProviders: {
                           google: nextGoogle,
-                          facebook: prev.authProviders?.facebook !== false,
-                          emailPassword: prev.authProviders?.emailPassword !== false,
-                        },
-                      }));
-                    }}
-                    className="w-4 h-4 accent-[#6B1118]"
-                  />
-                </label>
-
-                <label className="rounded-xl border border-[#E6DFD5] bg-white p-3 flex items-center justify-between gap-3 cursor-pointer">
-                  <span className="font-semibold text-[#1C1917]">Facebook Sign-In</span>
-                  <input
-                    type="checkbox"
-                    checked={settingsDraft.authProviders?.facebook !== false}
-                    onChange={(e) => {
-                      const nextFacebook = e.target.checked;
-                      const curGoogle = settingsDraft.authProviders?.google !== false;
-                      const curEmail = settingsDraft.authProviders?.emailPassword !== false;
-                      if (!nextFacebook && !curGoogle && !curEmail) return;
-                      setSettingsDraft((prev) => ({
-                        ...prev,
-                        authProviders: {
-                          google: prev.authProviders?.google !== false,
-                          facebook: nextFacebook,
                           emailPassword: prev.authProviders?.emailPassword !== false,
                         },
                       }));
@@ -4374,13 +4348,11 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                     onChange={(e) => {
                       const nextEmail = e.target.checked;
                       const curGoogle = settingsDraft.authProviders?.google !== false;
-                      const curFacebook = settingsDraft.authProviders?.facebook !== false;
-                      if (!nextEmail && !curGoogle && !curFacebook) return;
+                      if (!nextEmail && !curGoogle) return;
                       setSettingsDraft((prev) => ({
                         ...prev,
                         authProviders: {
                           google: prev.authProviders?.google !== false,
-                          facebook: prev.authProviders?.facebook !== false,
                           emailPassword: nextEmail,
                         },
                       }));

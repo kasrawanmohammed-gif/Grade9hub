@@ -721,7 +721,6 @@ interface ServerVideoCuration {
 
 interface ServerAuthProviders {
   google: boolean;
-  facebook: boolean;
   emailPassword: boolean;
 }
 
@@ -740,7 +739,6 @@ interface ServerAppSettings {
 
 const DEFAULT_SERVER_AUTH_PROVIDERS: ServerAuthProviders = {
   google: true,
-  facebook: true,
   emailPassword: true,
 };
 
@@ -761,7 +759,6 @@ function sanitizeServerAuthProviders(raw: unknown): ServerAuthProviders {
   const rec = raw as Record<string, unknown>;
   return {
     google: typeof rec.google === 'boolean' ? rec.google : true,
-    facebook: typeof rec.facebook === 'boolean' ? rec.facebook : true,
     emailPassword: typeof rec.emailPassword === 'boolean' ? rec.emailPassword : true,
   };
 }
@@ -2576,13 +2573,9 @@ async function startServer() {
       return;
     }
 
-    if (
-      identity.provider === 'facebook.com' &&
-      currentSettings.authProviders?.facebook === false &&
-      !isMainAdmin
-    ) {
+    if (identity.provider === 'facebook.com' && !isMainAdmin) {
       res.status(403).json({
-        error: 'Facebook sign-in is currently disabled.',
+        error: 'Facebook sign-in is disabled. Please sign in with Google or Email & Password.',
         providerDisabled: true,
         provider: 'facebook',
       });

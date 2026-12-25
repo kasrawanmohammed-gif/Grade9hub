@@ -2,7 +2,6 @@ import {
   browserPopupRedirectResolver,
   createUserWithEmailAndPassword,
   getMultiFactorResolver,
-  getRedirectResult,
   multiFactor,
   MultiFactorError,
   MultiFactorInfo,
@@ -50,12 +49,9 @@ import {
   applyFirebaseAuthPersistence,
   auth,
   db,
-  facebookProvider,
   googleProvider,
   handleFirestoreError,
-  isSessionStorageAvailable,
   OperationType,
-  safeSessionGet,
 } from './firebase';
 
 export const MAIN_ADMIN_EMAIL = 'mohamdm791@gmail.com';
@@ -477,8 +473,6 @@ export interface SocialAuthIdentity {
 export function isTrustedCloudAuthUser(fbUser: FirebaseUser | null): fbUser is FirebaseUser {
   if (!fbUser) return false;
   if (fbUser.emailVerified) return true;
-  const isFacebook = fbUser.providerData?.some((p) => p.providerId === 'facebook.com');
-  if (isFacebook) return true;
   const email = (fbUser.email || '').trim().toLowerCase();
   const isPassword = fbUser.providerData?.some((p) => p.providerId === 'password');
   return Boolean(isPassword && email && email !== MAIN_ADMIN_EMAIL);
@@ -486,8 +480,7 @@ export function isTrustedCloudAuthUser(fbUser: FirebaseUser | null): fbUser is F
 
 export function isVerifiedCloudIdentityUser(fbUser: FirebaseUser | null): fbUser is FirebaseUser {
   if (!fbUser) return false;
-  if (fbUser.emailVerified) return true;
-  return Boolean(fbUser.providerData?.some((p) => p.providerId === 'facebook.com'));
+  return Boolean(fbUser.emailVerified);
 }
 
 const FB_LINKED_EMAILS_STORAGE_KEY = 'grade9hub_fb_email_linked_v1';
@@ -704,12 +697,6 @@ export async function signInWithGoogleCloud(rememberMe = true): Promise<SocialAu
   return formatFirebaseSocialIdentity(cred.user);
 }
 
-export async function signInWithFacebookCloud(rememberMe = true): Promise<SocialAuthIdentity> {
-  await applyFirebaseAuthPersistence(rememberMe);
-  const cred = await signInWithPopup(auth, facebookProvider, browserPopupRedirectResolver);
-  return formatFirebaseSocialIdentity(cred.user);
-}
-
 export function isMfaRequiredError(err: unknown): err is MultiFactorError {
   if (!err || typeof err !== 'object') return false;
   const code = (err as { code?: unknown }).code;
@@ -806,25 +793,6 @@ export async function unenrollMfaFactor(factor: MultiFactorInfo): Promise<void> 
     throw new Error('You must be signed in with Firebase to manage 2FA.');
   }
   await multiFactor(fbUser).unenroll(factor);
-}
-
-export async function consumePendingRedirectSignIn(): Promise<SocialAuthIdentity | null> {
-  // Never call getRedirectResult in storage-partitioned browsers or when no redirect was initiated,
-  // as mobile Chrome can show "missing initial state" on /__/auth/handler.
-  if (!isSessionStorageAvailable()) {
-    return null;
-  }
-  const hasPendingRedirectFlag = safeSessionGet('grade9hub_pending_redirect_auth') === '1';
-  if (!hasPendingRedirectFlag) {
-    return null;
-  }
-  try {
-    const res = await getRedirectResult(auth, browserPopupRedirectResolver);
-    if (!res?.user) return null;
-    return formatFirebaseSocialIdentity(res.user);
-  } catch {
-    return null;
-  }
 }
 
 export async function signOutFirebaseCloud(): Promise<void> {

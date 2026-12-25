@@ -831,7 +831,6 @@ export interface VideoCurationState {
 
 export interface AuthProvidersConfig {
   google: boolean;
-  facebook?: boolean;
   emailPassword: boolean;
 }
 

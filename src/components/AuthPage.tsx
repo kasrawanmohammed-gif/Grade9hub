@@ -37,7 +37,6 @@ import {
   backfillMissingLeaderboardEntriesAsAdmin,
   CloudRegisteredAccount,
   CloudSyncStatsInput,
-  consumePendingRedirectSignIn,
   ensureFirebaseStudentEmailAuth,
   fetchCloudRegisteredUsersAsAdmin,
   isMfaRequiredError,
@@ -47,7 +46,6 @@ import {
   pushSchoolAccountsAsAdmin,
   resolveMfaError,
   SchoolAccountMirrorRow,
-  signInWithFacebookCloud,
   signInWithGoogleCloud,
   signOutFirebaseCloud,
   SocialAuthIdentity,
@@ -79,18 +77,17 @@ const AUTH_PROVIDERS_CACHE_KEY = 'grade9hub_auth_providers_v1';
 function readCachedAuthProviders(): AuthProvidersConfig {
   try {
     if (typeof window === 'undefined' || !window.localStorage) {
-      return { google: true, facebook: true, emailPassword: true };
+      return { google: true, emailPassword: true };
     }
     const raw = window.localStorage.getItem(AUTH_PROVIDERS_CACHE_KEY);
-    if (!raw) return { google: true, facebook: true, emailPassword: true };
+    if (!raw) return { google: true, emailPassword: true };
     const parsed = JSON.parse(raw) as Partial<AuthProvidersConfig>;
     return {
       google: typeof parsed.google === 'boolean' ? parsed.google : true,
-      facebook: typeof parsed.facebook === 'boolean' ? parsed.facebook : true,
       emailPassword: typeof parsed.emailPassword === 'boolean' ? parsed.emailPassword : true,
     };
   } catch {
-    return { google: true, facebook: true, emailPassword: true };
+    return { google: true, emailPassword: true };
   }
 }
 
@@ -126,7 +123,6 @@ export const AuthPage: React.FC<AuthPageProps> = ({
 
   const [loading, setLoading] = useState(false);
   const [googleLoading, setGoogleLoading] = useState(false);
-  const [facebookLoading, setFacebookLoading] = useState(false);
   const [mfaResolver, setMfaResolver] = useState<MultiFactorResolver | null>(null);
   const [restoringVault, setRestoringVault] = useState(false);
   const [serverDbEmpty, setServerDbEmpty] = useState(false);
@@ -178,7 +174,6 @@ export const AuthPage: React.FC<AuthPageProps> = ({
         if (res.authProviders) {
           const synced: AuthProvidersConfig = {
             google: res.authProviders.google !== false,
-            facebook: res.authProviders.facebook !== false,
             emailPassword: res.authProviders.emailPassword !== false,
           };
           setAuthProviders(synced);
@@ -189,22 +184,6 @@ export const AuthPage: React.FC<AuthPageProps> = ({
     getAnyAdminVaultSummary()
       .then((summary) => {
         if (active) setVaultSummary(summary);
-      })
-      .catch(() => {});
-    consumePendingRedirectSignIn()
-      .then(async (redirectIdentity) => {
-        if (active && redirectIdentity) {
-          setGoogleLoading(true);
-          try {
-            await completeFirebaseSocialSignIn(redirectIdentity);
-          } catch (err) {
-            if (active) {
-              setError(err instanceof Error ? err.message : t.auth.googleSignInFailed);
-            }
-          } finally {
-            if (active) setGoogleLoading(false);
-          }
-        }
       })
       .catch(() => {});
     return () => {
@@ -348,17 +327,14 @@ export const AuthPage: React.FC<AuthPageProps> = ({
     return match ? match[1] : '';
   };
 
-  const handleSocialSignInError = async (
-    provider: 'google' | 'facebook',
-    err: unknown
-  ) => {
+  const handleGoogleSignInError = async (err: unknown) => {
     if (isMfaRequiredError(err)) {
       try {
         setMfaResolver(resolveMfaError(err));
         setError(null);
         return;
       } catch {
-        setError(provider === 'facebook' ? t.auth.facebookSignInFailed : t.auth.googleSignInFailed);
+        setError(t.auth.googleSignInFailed);
         return;
       }
     }
@@ -366,8 +342,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({
     const code = extractFirebaseAuthCode(err);
     const msg = err instanceof Error ? err.message : '';
     const msgLower = msg.toLowerCase();
-    const fallbackMsg =
-      provider === 'facebook' ? t.auth.facebookSignInFailed : t.auth.googleSignInFailed;
+    const fallbackMsg = t.auth.googleSignInFailed;
 
     if (
       code === 'auth/popup-closed-by-user' ||
@@ -403,15 +378,11 @@ export const AuthPage: React.FC<AuthPageProps> = ({
       code === 'auth/configuration-not-found'
     ) {
       setAuthProviders((prev) => {
-        const next = { ...prev, [provider]: false };
+        const next = { ...prev, google: false };
         writeCachedAuthProviders(next);
         return next;
       });
-      setError(
-        provider === 'facebook'
-          ? t.auth.facebookDisabledError
-          : 'Google sign-in is currently disabled in Firebase Authentication.'
-      );
+      setError('Google sign-in is currently disabled in Firebase Authentication.');
     } else if (code === 'auth/user-disabled') {
       await signOutFirebaseCloud();
       setError('This account has been disabled in Firebase Authentication.');
@@ -420,22 +391,14 @@ export const AuthPage: React.FC<AuthPageProps> = ({
       setError(t.auth.sessionRevokedDeletedDesc);
     } else if (err instanceof ApiError && err.data?.providerDisabled) {
       setAuthProviders((prev) => {
-        const next = { ...prev, [provider]: false };
+        const next = { ...prev, google: false };
         writeCachedAuthProviders(next);
         return next;
       });
-      setError(
-        msg ||
-          (provider === 'facebook'
-            ? t.auth.facebookDisabledError
-            : 'Google sign-in is currently disabled.')
-      );
+      setError(msg || 'Google sign-in is currently disabled.');
     } else if (err instanceof ApiError && err.data?.accountRevoked) {
       await signOutFirebaseCloud();
       setError(msg || t.auth.sessionRevokedDeletedDesc);
-    } else if (provider === 'facebook' && msg.includes('Verified email identity is required')) {
-      await signOutFirebaseCloud();
-      setError(t.auth.facebookEmailUnverifiedError);
     } else {
       setError(msg || fallbackMsg);
     }
@@ -450,24 +413,9 @@ export const AuthPage: React.FC<AuthPageProps> = ({
       const fbIdentity = await signInWithGoogleCloud(rememberMe);
       await completeFirebaseSocialSignIn(fbIdentity, rememberMe);
     } catch (err) {
-      await handleSocialSignInError('google', err);
+      await handleGoogleSignInError(err);
     } finally {
       setGoogleLoading(false);
-    }
-  };
-
-  const handleFacebookSignIn = async () => {
-    setError(null);
-    setInfo(null);
-    setFacebookLoading(true);
-    setRememberMePreference(rememberMe);
-    try {
-      const fbIdentity = await signInWithFacebookCloud(rememberMe);
-      await completeFirebaseSocialSignIn(fbIdentity, rememberMe);
-    } catch (err) {
-      await handleSocialSignInError('facebook', err);
-    } finally {
-      setFacebookLoading(false);
     }
   };
 
@@ -478,7 +426,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({
     try {
       await completeFirebaseSocialSignIn(identity, rememberMe);
     } catch (err) {
-      await handleSocialSignInError('google', err);
+      await handleGoogleSignInError(err);
     } finally {
       setLoading(false);
     }
@@ -742,7 +690,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({
 
   const BackIcon = dir === 'rtl' ? ArrowRight : ArrowLeft;
 
-  const socialBusy = googleLoading || facebookLoading;
+  const socialBusy = googleLoading;
 
   return (
     <div className="min-h-dvh flex flex-col bg-[#FAF8F5] text-[#1C1917]">
@@ -907,17 +855,15 @@ export const AuthPage: React.FC<AuthPageProps> = ({
 
             {mode === 'login' && (
               <div className="space-y-2 sm:space-y-2.5">
-                {!authProviders.emailPassword &&
-                  !authProviders.google &&
-                  authProviders.facebook === false && (
-                    <div
-                      role="alert"
-                      className="rounded-xl border border-[#D97706]/40 bg-[#FFFBEB] px-3.5 py-3 text-xs text-[#92400E]"
-                    >
-                      All sign-in providers are currently disabled. Enable Google, Facebook, or
-                      Email/Password in Firebase Authentication and Admin Settings.
-                    </div>
-                  )}
+                {!authProviders.emailPassword && !authProviders.google && (
+                  <div
+                    role="alert"
+                    className="rounded-xl border border-[#D97706]/40 bg-[#FFFBEB] px-3.5 py-3 text-xs text-[#92400E]"
+                  >
+                    All sign-in providers are currently disabled. Enable Google or Email/Password
+                    in Firebase Authentication and Admin Settings.
+                  </div>
+                )}
 
                 {authProviders.emailPassword && (
                   <form onSubmit={handleLogin} className="space-y-2 sm:space-y-2.5">
@@ -1010,83 +956,56 @@ export const AuthPage: React.FC<AuthPageProps> = ({
                   </form>
                 )}
 
-                {!authProviders.emailPassword &&
-                  (authProviders.google || authProviders.facebook !== false) && (
-                    <div className="pb-1">
-                      <h2 className="text-base sm:text-xl font-bold text-[#1C1917] leading-tight">
-                        {t.auth.welcomeBack}
-                      </h2>
-                      <p className="text-[11px] sm:text-xs text-[#57534E] mt-0.5">
-                        {t.auth.loginSubtitle}
-                      </p>
-                    </div>
-                  )}
-
-                {authProviders.emailPassword &&
-                  (authProviders.google || authProviders.facebook !== false) && (
-                    <div className="relative flex items-center py-0.5">
-                      <div className="flex-grow border-t border-[#E6DFD5]" />
-                      <span className="shrink mx-3 text-[10px] sm:text-[11px] font-semibold uppercase tracking-wider text-[#57534E]">
-                        {t.auth.orEmailSeparator}
-                      </span>
-                      <div className="flex-grow border-t border-[#E6DFD5]" />
-                    </div>
-                  )}
-
-                {(authProviders.google || authProviders.facebook !== false) && (
-                  <div className="space-y-2">
-                    {authProviders.google && (
-                      <button
-                        type="button"
-                        onClick={handleGoogleSignIn}
-                        disabled={socialBusy || loading}
-                        className="w-full flex items-center justify-center gap-2.5 rounded-xl border border-[#E6DFD5] bg-white px-4 py-2 text-sm font-semibold text-[#1C1917] hover:border-[#6B1118]/45 hover:bg-[#FAF8F5] shadow-xs transition-colors disabled:opacity-60 cursor-pointer min-h-[40px] sm:min-h-[42px]"
-                      >
-                        <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
-                          <path
-                            fill="#4285F4"
-                            d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"
-                          />
-                          <path
-                            fill="#34A853"
-                            d="M12 24c3.3 0 6.08-1.09 8.1-2.96l-3.88-3.05c-1.1.74-2.51 1.18-4.22 1.18-3.25 0-6-2.19-6.98-5.15H1.01v3.14C3.05 21.22 7.25 24 12 24Z"
-                          />
-                          <path
-                            fill="#FBBC05"
-                            d="M5.02 14.02c-.25-.74-.39-1.54-.39-2.36 0-.82.14-1.62.39-2.36V6.16H1.01C.37 7.45 0 8.88 0 10.36c0 1.48.37 2.91 1.01 4.2l4.01-3.14Z"
-                          />
-                          <path
-                            fill="#EA4335"
-                            d="M12 4.75c1.8 0 3.41.62 4.68 1.83l3.51-3.51C18.07 1.19 15.3 0 12 0 7.25 0 3.05 2.78 1.01 6.84l4.01 3.14C6 6.94 8.75 4.75 12 4.75Z"
-                          />
-                        </svg>
-                        <span>
-                          {googleLoading ? t.auth.googleSignInLoading : t.auth.continueWithGoogle}
-                        </span>
-                      </button>
-                    )}
-
-                    {authProviders.facebook !== false && (
-                      <button
-                        type="button"
-                        onClick={handleFacebookSignIn}
-                        disabled={socialBusy || loading}
-                        className="w-full flex items-center justify-center gap-2.5 rounded-xl border border-[#E6DFD5] bg-white px-4 py-2 text-sm font-semibold text-[#1C1917] hover:border-[#1877F2]/50 hover:bg-[#F0F6FF] shadow-xs transition-colors disabled:opacity-60 cursor-pointer min-h-[40px] sm:min-h-[42px]"
-                      >
-                        <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
-                          <path
-                            fill="#1877F2"
-                            d="M24 12.073C24 5.405 18.627 0 12 0S0 5.405 0 12.073c0 6.026 4.388 11.02 10.125 11.927v-8.437H7.078v-3.49h3.047V9.413c0-3.025 1.792-4.697 4.533-4.697 1.312 0 2.686.236 2.686.236v2.971h-1.514c-1.491 0-1.956.931-1.956 1.886v2.264h3.328l-.532 3.49h-2.796V24C19.612 23.093 24 18.099 24 12.073Z"
-                          />
-                        </svg>
-                        <span>
-                          {facebookLoading
-                            ? t.auth.facebookSignInLoading
-                            : t.auth.continueWithFacebook}
-                        </span>
-                      </button>
-                    )}
+                {!authProviders.emailPassword && authProviders.google && (
+                  <div className="pb-1">
+                    <h2 className="text-base sm:text-xl font-bold text-[#1C1917] leading-tight">
+                      {t.auth.welcomeBack}
+                    </h2>
+                    <p className="text-[11px] sm:text-xs text-[#57534E] mt-0.5">
+                      {t.auth.loginSubtitle}
+                    </p>
                   </div>
+                )}
+
+                {authProviders.emailPassword && authProviders.google && (
+                  <div className="relative flex items-center py-0.5">
+                    <div className="flex-grow border-t border-[#E6DFD5]" />
+                    <span className="shrink mx-3 text-[10px] sm:text-[11px] font-semibold uppercase tracking-wider text-[#57534E]">
+                      {t.auth.orEmailSeparator}
+                    </span>
+                    <div className="flex-grow border-t border-[#E6DFD5]" />
+                  </div>
+                )}
+
+                {authProviders.google && (
+                  <button
+                    type="button"
+                    onClick={handleGoogleSignIn}
+                    disabled={socialBusy || loading}
+                    className="w-full flex items-center justify-center gap-2.5 rounded-xl border border-[#E6DFD5] bg-white px-4 py-2 text-sm font-semibold text-[#1C1917] hover:border-[#6B1118]/45 hover:bg-[#FAF8F5] shadow-xs transition-colors disabled:opacity-60 cursor-pointer min-h-[40px] sm:min-h-[42px]"
+                  >
+                    <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+                      <path
+                        fill="#4285F4"
+                        d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"
+                      />
+                      <path
+                        fill="#34A853"
+                        d="M12 24c3.3 0 6.08-1.09 8.1-2.96l-3.88-3.05c-1.1.74-2.51 1.18-4.22 1.18-3.25 0-6-2.19-6.98-5.15H1.01v3.14C3.05 21.22 7.25 24 12 24Z"
+                      />
+                      <path
+                        fill="#FBBC05"
+                        d="M5.02 14.02c-.25-.74-.39-1.54-.39-2.36 0-.82.14-1.62.39-2.36V6.16H1.01C.37 7.45 0 8.88 0 10.36c0 1.48.37 2.91 1.01 4.2l4.01-3.14Z"
+                      />
+                      <path
+                        fill="#EA4335"
+                        d="M12 4.75c1.8 0 3.41.62 4.68 1.83l3.51-3.51C18.07 1.19 15.3 0 12 0 7.25 0 3.05 2.78 1.01 6.84l4.01 3.14C6 6.94 8.75 4.75 12 4.75Z"
+                      />
+                    </svg>
+                    <span>
+                      {googleLoading ? t.auth.googleSignInLoading : t.auth.continueWithGoogle}
+                    </span>
+                  </button>
                 )}
 
                 <LoginInstallAppButton />
@@ -1268,7 +1187,6 @@ export const AuthPage: React.FC<AuthPageProps> = ({
             setMfaResolver(null);
             setLoading(false);
             setGoogleLoading(false);
-            setFacebookLoading(false);
           }}
         />
       )}

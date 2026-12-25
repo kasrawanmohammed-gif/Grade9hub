@@ -763,7 +763,6 @@ function getLocalAppSettings(): AppSettings {
     ...(sanitizedSlides.length > 0 ? { heroSlides: sanitizedSlides } : {}),
     authProviders: {
       google: stored.authProviders?.google !== false,
-      facebook: stored.authProviders?.facebook !== false,
       emailPassword: stored.authProviders?.emailPassword !== false,
     },
     updatedAt: stored.updatedAt,
@@ -811,10 +810,6 @@ function saveLocalAppSettingsWithStatus(
         typeof patch.authProviders?.google === 'boolean'
           ? patch.authProviders.google
           : cur.authProviders?.google !== false,
-      facebook:
-        typeof patch.authProviders?.facebook === 'boolean'
-          ? patch.authProviders.facebook
-          : cur.authProviders?.facebook !== false,
       emailPassword:
         typeof patch.authProviders?.emailPassword === 'boolean'
           ? patch.authProviders.emailPassword
@@ -1582,7 +1577,6 @@ export async function handleStaticApiFallback(
       dbEmpty: false,
       authProviders: {
         google: localSettings.authProviders?.google !== false,
-        facebook: localSettings.authProviders?.facebook !== false,
         emailPassword: localSettings.authProviders?.emailPassword !== false,
       },
     };
