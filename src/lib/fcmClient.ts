@@ -20,6 +20,8 @@ import { auth, db, firebaseApp, handleFirestoreError, OperationType } from './fi
 
 const FCM_TOKEN_SIG_KEY = 'grade9hub_fcm_token_sig_v1';
 const FCM_TOKEN_HASH_KEY = 'grade9hub_fcm_token_hash_v1';
+const FCM_TOKEN_REFRESH_AT_KEY = 'grade9hub_fcm_token_refresh_at_v1';
+const FCM_TOKEN_REFRESH_TTL_MS = 24 * 60 * 60 * 1000;
 
 export interface ForegroundFcmPayload {
   title: string;
@@ -29,6 +31,10 @@ export interface ForegroundFcmPayload {
   url: string;
   notificationId?: number;
   announcementId?: number;
+  peerId?: number;
+  unreadCount?: number;
+  lang?: 'en' | 'ku' | 'ar';
+  dir?: 'ltr' | 'rtl';
   category?: string;
   createdAtMs?: number;
   dispatchedAtMs?: number;
@@ -134,12 +140,44 @@ async function computeFcmTokenDocId(token: string): Promise<string> {
 
 const verifiedFcmTokensThisSession = new Set<string>();
 
+function isInvalidFcmTokenError(err: unknown): boolean {
+  const code =
+    typeof (err as { code?: unknown })?.code === 'string'
+      ? (err as { code: string }).code.toLowerCase()
+      : '';
+  const msg = err instanceof Error ? err.message.toLowerCase() : String(err || '').toLowerCase();
+  return (
+    code.includes('registration-token-not-registered') ||
+    code.includes('invalid-registration-token') ||
+    code.includes('token-unsubscribe-failed') ||
+    msg.includes('registration-token-not-registered') ||
+    msg.includes('invalid-registration-token') ||
+    msg.includes('unsubscribed')
+  );
+}
+
+async function pruneSavedFcmTokenDoc(): Promise<void> {
+  const savedHash = safeReadLocal(FCM_TOKEN_HASH_KEY);
+  safeRemoveLocal(FCM_TOKEN_SIG_KEY);
+  safeRemoveLocal(FCM_TOKEN_HASH_KEY);
+  safeRemoveLocal(FCM_TOKEN_REFRESH_AT_KEY);
+  verifiedFcmTokensThisSession.clear();
+  if (savedHash && isTrustedCloudAuthUser(auth.currentUser)) {
+    try {
+      await deleteDoc(doc(db, 'fcm_tokens', savedHash));
+    } catch {
+      // ignore missing/permission cleanup errors
+    }
+  }
+}
+
 export async function registerFcmTokenForCurrentUser(params: {
   vapidKey: string;
   serviceWorkerRegistration: ServiceWorkerRegistration;
   role: 'student' | 'teacher';
   lang: 'en' | 'ku' | 'ar';
   notificationsEnabled: boolean;
+  forceRefresh?: boolean;
 }): Promise<string | null> {
   if (!params.vapidKey || !params.serviceWorkerRegistration || !hasSafePushBrowserApis()) {
     return null;
@@ -164,7 +202,10 @@ export async function registerFcmTokenForCurrentUser(params: {
       vapidKey: params.vapidKey,
       serviceWorkerRegistration: params.serviceWorkerRegistration,
     });
-  } catch {
+  } catch (err) {
+    if (isInvalidFcmTokenError(err)) {
+      await pruneSavedFcmTokenDoc();
+    }
     // Non-fatal: iOS WebKit / strict browsers may reject getToken when standard PushManager still works
     return null;
   }
@@ -176,7 +217,16 @@ export async function registerFcmTokenForCurrentUser(params: {
   const sig = `${fbUser.uid}|${token}|${params.role}|${params.lang}|${params.notificationsEnabled ? '1' : '0'}`;
   const prevSig = safeReadLocal(FCM_TOKEN_SIG_KEY);
   const prevHash = safeReadLocal(FCM_TOKEN_HASH_KEY);
-  if (prevSig === sig && prevHash && verifiedFcmTokensThisSession.has(sig)) {
+  const lastRefreshAt = Number(safeReadLocal(FCM_TOKEN_REFRESH_AT_KEY)) || 0;
+  const isFresh = lastRefreshAt > 0 && Date.now() - lastRefreshAt < FCM_TOKEN_REFRESH_TTL_MS;
+
+  if (
+    !params.forceRefresh &&
+    prevSig === sig &&
+    prevHash &&
+    isFresh &&
+    verifiedFcmTokensThisSession.has(sig)
+  ) {
     return token;
   }
 
@@ -186,11 +236,22 @@ export async function registerFcmTokenForCurrentUser(params: {
   const safeRole = params.role === 'teacher' ? 'teacher' : 'student';
   const safeLang = params.lang === 'ku' || params.lang === 'ar' ? params.lang : 'en';
 
+  // If the token rotated on this device, prune the previous hash doc cleanly.
+  if (prevHash && prevHash !== tokenHash) {
+    try {
+      await deleteDoc(doc(db, 'fcm_tokens', prevHash));
+    } catch {
+      // ignore stale doc delete error
+    }
+  }
+
   try {
     const existingSnap = await getDoc(tokenRef).catch(() => null);
     if (existingSnap && existingSnap.exists() && existingSnap.data()?.uid === fbUser.uid) {
       const existingData = existingSnap.data();
       const unchanged =
+        !params.forceRefresh &&
+        isFresh &&
         prevSig === sig &&
         existingData?.token === token &&
         existingData?.role === safeRole &&
@@ -224,8 +285,13 @@ export async function registerFcmTokenForCurrentUser(params: {
     verifiedFcmTokensThisSession.add(sig);
     safeWriteLocal(FCM_TOKEN_SIG_KEY, sig);
     safeWriteLocal(FCM_TOKEN_HASH_KEY, tokenHash);
+    safeWriteLocal(FCM_TOKEN_REFRESH_AT_KEY, String(Date.now()));
     return token;
   } catch (err) {
+    if (isInvalidFcmTokenError(err)) {
+      await pruneSavedFcmTokenDoc();
+      return null;
+    }
     try {
       handleFirestoreError(err, OperationType.WRITE, `fcm_tokens/${tokenHash}`);
     } catch {
@@ -236,10 +302,6 @@ export async function registerFcmTokenForCurrentUser(params: {
 }
 
 export async function unregisterFcmToken(): Promise<void> {
-  const savedHash = safeReadLocal(FCM_TOKEN_HASH_KEY);
-  safeRemoveLocal(FCM_TOKEN_SIG_KEY);
-  safeRemoveLocal(FCM_TOKEN_HASH_KEY);
-
   try {
     const messaging = await getSafeMessagingInstance();
     if (messaging) {
@@ -249,13 +311,7 @@ export async function unregisterFcmToken(): Promise<void> {
     // ignore unsupported deleteToken errors
   }
 
-  if (savedHash && isTrustedCloudAuthUser(auth.currentUser)) {
-    try {
-      await deleteDoc(doc(db, 'fcm_tokens', savedHash));
-    } catch {
-      // ignore missing/permission cleanup errors on sign-out
-    }
-  }
+  await pruneSavedFcmTokenDoc();
 }
 
 function normalizeFcmPayload(payload: MessagePayload): ForegroundFcmPayload | null {
@@ -270,12 +326,18 @@ function normalizeFcmPayload(payload: MessagePayload): ForegroundFcmPayload | nu
     (typeof data.url === 'string' && data.url ? data.url : `/?tab=${encodeURIComponent(rawTab)}`);
   const annNum = data.announcementId ? Number(data.announcementId) : undefined;
   const notifNum = data.notificationId ? Number(data.notificationId) : undefined;
+  const peerNum = data.peerId ? Number(data.peerId) : undefined;
+  const unreadNum = data.unreadCount !== undefined ? Number(data.unreadCount) : undefined;
+  const lang = data.lang === 'ku' || data.lang === 'ar' || data.lang === 'en' ? data.lang : undefined;
+  const dir = data.dir === 'rtl' || data.dir === 'ltr' ? data.dir : undefined;
   const tag =
     (typeof data.tag === 'string' && data.tag) ||
     (annNum && Number.isFinite(annNum)
       ? `grade9hub-announcement-${annNum}`
       : notifNum && Number.isFinite(notifNum)
       ? `grade9hub-notif-${notifNum}`
+      : peerNum && Number.isFinite(peerNum)
+      ? `grade9hub-dm-${peerNum}`
       : `grade9hub-fcm-${Date.now()}`);
 
   const createdAtMs = parseTimestampMs(data.createdAtMs);
@@ -289,6 +351,10 @@ function normalizeFcmPayload(payload: MessagePayload): ForegroundFcmPayload | nu
     url: rawUrl,
     notificationId: notifNum && Number.isFinite(notifNum) ? notifNum : undefined,
     announcementId: annNum && Number.isFinite(annNum) ? annNum : undefined,
+    peerId: peerNum && Number.isFinite(peerNum) ? peerNum : undefined,
+    unreadCount: unreadNum !== undefined && Number.isFinite(unreadNum) ? Math.max(0, Math.floor(unreadNum)) : undefined,
+    lang,
+    dir,
     category: typeof data.category === 'string' ? data.category : undefined,
     createdAtMs: createdAtMs > 0 ? createdAtMs : undefined,
     dispatchedAtMs: dispatchedAtMs > 0 ? dispatchedAtMs : undefined,

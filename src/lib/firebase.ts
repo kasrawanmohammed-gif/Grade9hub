@@ -65,16 +65,60 @@ try {
 }
 export const db = firestoreInstance;
 
+export function isSessionStorageAvailable(): boolean {
+  try {
+    if (typeof window === 'undefined' || !window.sessionStorage) return false;
+    const probeKey = '__g9_ss_probe__';
+    window.sessionStorage.setItem(probeKey, '1');
+    const ok = window.sessionStorage.getItem(probeKey) === '1';
+    window.sessionStorage.removeItem(probeKey);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+export function safeSessionGet(key: string): string | null {
+  try {
+    if (typeof window === 'undefined' || !window.sessionStorage) return null;
+    return window.sessionStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+export function safeSessionSet(key: string, value: string): void {
+  try {
+    if (typeof window === 'undefined' || !window.sessionStorage) return;
+    window.sessionStorage.setItem(key, value);
+  } catch {
+    // ignore partitioned or disabled sessionStorage
+  }
+}
+
+export function safeSessionRemove(key: string): void {
+  try {
+    if (typeof window === 'undefined' || !window.sessionStorage) return;
+    window.sessionStorage.removeItem(key);
+  } catch {
+    // ignore partitioned or disabled sessionStorage
+  }
+}
+
 let authInstance: Auth;
 if (typeof window !== 'undefined') {
-  try {
-    authInstance = initializeAuth(firebaseApp, {
-      persistence: [
+  const sessionOk = isSessionStorageAvailable();
+  const initialPersistence = sessionOk
+    ? [
         indexedDBLocalPersistence,
         browserLocalPersistence,
         browserSessionPersistence,
         inMemoryPersistence,
-      ],
+      ]
+    : [indexedDBLocalPersistence, browserLocalPersistence, inMemoryPersistence];
+  try {
+    authInstance = initializeAuth(firebaseApp, {
+      persistence: initialPersistence,
       popupRedirectResolver: browserPopupRedirectResolver,
     });
   } catch {
@@ -94,16 +138,21 @@ export const auth = authInstance;
 
 export async function applyFirebaseAuthPersistence(rememberMe: boolean): Promise<void> {
   if (typeof window === 'undefined') return;
+  const sessionOk = isSessionStorageAvailable();
   const order = rememberMe
-    ? [browserLocalPersistence, browserSessionPersistence, inMemoryPersistence]
-    : [browserSessionPersistence, inMemoryPersistence];
+    ? sessionOk
+      ? [browserLocalPersistence, browserSessionPersistence, inMemoryPersistence]
+      : [browserLocalPersistence, inMemoryPersistence]
+    : sessionOk
+    ? [browserSessionPersistence, browserLocalPersistence, inMemoryPersistence]
+    : [browserLocalPersistence, inMemoryPersistence];
 
   for (const persistenceMode of order) {
     try {
       await setPersistence(auth, persistenceMode);
       return;
     } catch {
-      // Try next persistence tier (iOS Safari Private Mode / WebView fallback)
+      // Try next persistence tier (iOS Safari Private Mode / partitioned Chrome / WebView fallback)
     }
   }
 }

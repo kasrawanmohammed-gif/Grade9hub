@@ -1,4 +1,5 @@
 import {
+  browserPopupRedirectResolver,
   createUserWithEmailAndPassword,
   getMultiFactorResolver,
   getRedirectResult,
@@ -52,7 +53,9 @@ import {
   facebookProvider,
   googleProvider,
   handleFirestoreError,
+  isSessionStorageAvailable,
   OperationType,
+  safeSessionGet,
 } from './firebase';
 
 export const MAIN_ADMIN_EMAIL = 'mohamdm791@gmail.com';
@@ -697,13 +700,13 @@ async function formatFirebaseSocialIdentity(fbUser: FirebaseUser): Promise<Socia
 
 export async function signInWithGoogleCloud(rememberMe = true): Promise<SocialAuthIdentity> {
   await applyFirebaseAuthPersistence(rememberMe);
-  const cred = await signInWithPopup(auth, googleProvider);
+  const cred = await signInWithPopup(auth, googleProvider, browserPopupRedirectResolver);
   return formatFirebaseSocialIdentity(cred.user);
 }
 
 export async function signInWithFacebookCloud(rememberMe = true): Promise<SocialAuthIdentity> {
   await applyFirebaseAuthPersistence(rememberMe);
-  const cred = await signInWithPopup(auth, facebookProvider);
+  const cred = await signInWithPopup(auth, facebookProvider, browserPopupRedirectResolver);
   return formatFirebaseSocialIdentity(cred.user);
 }
 
@@ -806,8 +809,17 @@ export async function unenrollMfaFactor(factor: MultiFactorInfo): Promise<void> 
 }
 
 export async function consumePendingRedirectSignIn(): Promise<SocialAuthIdentity | null> {
+  // Never call getRedirectResult in storage-partitioned browsers or when no redirect was initiated,
+  // as mobile Chrome can show "missing initial state" on /__/auth/handler.
+  if (!isSessionStorageAvailable()) {
+    return null;
+  }
+  const hasPendingRedirectFlag = safeSessionGet('grade9hub_pending_redirect_auth') === '1';
+  if (!hasPendingRedirectFlag) {
+    return null;
+  }
   try {
-    const res = await getRedirectResult(auth);
+    const res = await getRedirectResult(auth, browserPopupRedirectResolver);
     if (!res?.user) return null;
     return formatFirebaseSocialIdentity(res.user);
   } catch {

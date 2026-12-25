@@ -365,18 +365,29 @@ export const AuthPage: React.FC<AuthPageProps> = ({
 
     const code = extractFirebaseAuthCode(err);
     const msg = err instanceof Error ? err.message : '';
+    const msgLower = msg.toLowerCase();
     const fallbackMsg =
       provider === 'facebook' ? t.auth.facebookSignInFailed : t.auth.googleSignInFailed;
 
     if (
       code === 'auth/popup-closed-by-user' ||
       code === 'auth/cancelled-popup-request' ||
-      msg.includes('popup-closed-by-user') ||
-      msg.includes('cancelled-popup-request')
+      msgLower.includes('popup-closed-by-user') ||
+      msgLower.includes('cancelled-popup-request')
     ) {
       setError(null);
-    } else if (code === 'auth/popup-blocked' || msg.includes('popup-blocked')) {
-      setError(fallbackMsg);
+    } else if (
+      code === 'auth/popup-blocked' ||
+      code === 'auth/web-storage-unsupported' ||
+      code === 'auth/missing-initial-state' ||
+      code === 'auth/operation-not-supported-in-this-environment' ||
+      msgLower.includes('popup-blocked') ||
+      msgLower.includes('web-storage') ||
+      msgLower.includes('missing initial state') ||
+      msgLower.includes('storage-partitioned') ||
+      msgLower.includes('unable to process request')
+    ) {
+      setError(t.auth.popupStorageHelpError);
     } else if (code === 'auth/account-exists-with-different-credential') {
       setError(t.auth.facebookAccountExistsOtherMethod);
     } else if (code === 'auth/unauthorized-domain' || msg.includes('unauthorized-domain')) {

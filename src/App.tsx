@@ -50,10 +50,13 @@ import {
 } from './lib/competitionQueue';
 import {
   applyPeerProfileDeltaToLocalCache,
+  clearCachedNotifications,
+  loadCachedNotifications,
   purgeDeletedAccountsFromLocalCache,
   applyUserProfileUpdateToLocalCache,
   flushPendingMutationsWithBackoff,
   runConsistencyCheckNow,
+  saveCachedNotifications,
   startGlobalConsistencyChecker,
   subscribeAccountValidityLocal,
   subscribeLocalAnnouncements,
@@ -72,7 +75,7 @@ import {
 import { LanguageSwitcher, useLanguage } from './contexts/LanguageContext';
 import { ThemeToggleButton } from './contexts/SettingsContext';
 import { usePushNotifications } from './hooks/usePushNotifications';
-import type { ForegroundFcmPayload } from './lib/fcmClient';
+import { type ForegroundFcmPayload, unregisterFcmToken } from './lib/fcmClient';
 import { SplashScreen } from './components/SplashScreen';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { PWAInstallButton } from './components/PWAInstallButton';
@@ -105,9 +108,11 @@ import { onAuthStateChanged, User as FirebaseUser } from 'firebase/auth';
 import { auth } from './lib/firebase';
 import { useStudentGreeting } from './utils/greeting';
 import {
+  markNotificationAliasesSeen,
   markNotificationTagSeen,
   normalizeCanonicalNotificationTag,
   showDeviceScreenNotification,
+  syncAppUnreadBadge,
 } from './utils/deviceNotifications';
 import {
   broadcastHeroBannersUpdated,
@@ -449,72 +454,178 @@ export default function App() {
     }
   }, []);
 
-  const fetchNotifications = useCallback(async () => {
-    try {
-      const data = await apiFetch<{
-        notifications?: NotificationItem[];
-        unreadCount?: number;
-      }>('/api/notifications');
-      if (!Array.isArray(data?.notifications)) {
-        return;
-      }
-      const nextNotifications = data.notifications;
-      const nextUnread =
-        typeof data.unreadCount === 'number'
-          ? data.unreadCount
-          : nextNotifications.filter((n) => n.is_read === 0).length;
-      setNotifications(nextNotifications);
-      setUnreadCount(nextUnread);
+  const notifsFetchInFlightRef = useRef<Promise<void> | null>(null);
+  const notifsFetchQueuedRef = useRef(false);
 
-      if (user && nextNotifications.length > 0) {
-        const lastKey = `grade9hub_last_notif_${user.id}`;
-        try {
-          const stored = window.localStorage.getItem(lastKey);
-          const maxId = nextNotifications[0].id;
-          if (stored === null) {
-            window.localStorage.setItem(lastKey, String(maxId));
-          } else {
-            const prevId = Number(stored) || 0;
-            if (maxId > prevId) {
-              window.localStorage.setItem(lastKey, String(maxId));
-              const newUnread = nextNotifications.filter(
-                (n) => n.id > prevId && n.is_read === 0
-              );
-              if (
-                newUnread.length > 0 &&
-                user.notifications_enabled !== false
-              ) {
-                const latest = newUnread[0];
-                const canonicalTag = normalizeCanonicalNotificationTag({
-                  notificationId: latest.id,
-                });
-                void showDeviceScreenNotification(latest.title, latest.body, {
-                  tag: canonicalTag,
-                  tab: latest.link_tab || 'notifications',
-                  url:
-                    latest.link_url ||
-                    `/?tab=${encodeURIComponent(latest.link_tab || 'notifications')}&notificationId=${latest.id}`,
-                  createdAtMs: Date.parse(latest.created_at) || undefined,
-                  data: {
-                    notificationId: latest.id,
-                    fullBody: latest.full_body || latest.message || latest.body,
-                    category: latest.category,
-                    attachmentName: latest.attachment_name || undefined,
-                    authorName: latest.author_name || undefined,
-                    createdAtIso: latest.created_at,
-                  },
-                });
-              }
+  const reconcileNotifications = useCallback(
+    (nextNotifications: NotificationItem[]) => {
+      setNotifications((prev) => {
+        if (prev.length === nextNotifications.length) {
+          let allSame = true;
+          for (let i = 0; i < prev.length; i += 1) {
+            const a = prev[i];
+            const b = nextNotifications[i];
+            if (
+              a.id !== b.id ||
+              a.is_read !== b.is_read ||
+              a.title !== b.title ||
+              a.body !== b.body ||
+              a.full_body !== b.full_body ||
+              a.created_at !== b.created_at
+            ) {
+              allSame = false;
+              break;
             }
           }
-        } catch {
-          // ignore storage errors
+          if (allSame) return prev;
         }
-      }
-    } catch {
-      // ignore transient notification fetch errors
+        const prevById = new Map<number, NotificationItem>();
+        for (const item of prev) {
+          prevById.set(item.id, item);
+        }
+        return nextNotifications.map((next) => {
+          const old = prevById.get(next.id);
+          if (
+            old &&
+            old.is_read === next.is_read &&
+            old.title === next.title &&
+            old.body === next.body &&
+            old.full_body === next.full_body &&
+            old.created_at === next.created_at
+          ) {
+            return old;
+          }
+          return next;
+        });
+      });
+    },
+    []
+  );
+
+  // Instant IndexedDB hydration for notifications (`grade9hub_datasync_v2`) before network completes
+  useEffect(() => {
+    const uid = user?.id;
+    if (!uid) return;
+    let active = true;
+    void loadCachedNotifications(uid).then((cached) => {
+      if (!active || !cached) return;
+      reconcileNotifications(cached.notifications);
+      setUnreadCount(cached.unreadCount);
+      syncAppUnreadBadge(cached.unreadCount);
+    });
+    return () => {
+      active = false;
+    };
+  }, [user?.id, reconcileNotifications]);
+
+  // Keep PWA app icon badge synchronized with unread notification count
+  useEffect(() => {
+    syncAppUnreadBadge(unreadCount);
+  }, [unreadCount]);
+
+  const fetchNotifications = useCallback(async () => {
+    if (notifsFetchInFlightRef.current) {
+      notifsFetchQueuedRef.current = true;
+      return notifsFetchInFlightRef.current;
     }
-  }, [user]);
+
+    const runFetch = async () => {
+      try {
+        const data = await apiFetch<{
+          notifications?: NotificationItem[];
+          unreadCount?: number;
+        }>('/api/notifications');
+        if (!Array.isArray(data?.notifications)) {
+          return;
+        }
+        const nextNotifications = data.notifications;
+        const nextUnread =
+          typeof data.unreadCount === 'number'
+            ? data.unreadCount
+            : nextNotifications.filter((n) => n.is_read === 0).length;
+        reconcileNotifications(nextNotifications);
+        setUnreadCount(nextUnread);
+
+        const activeUser = userRef.current;
+        if (activeUser) {
+          void saveCachedNotifications(activeUser.id, nextNotifications, nextUnread);
+        }
+
+        if (activeUser && nextNotifications.length > 0) {
+          const lastKey = `grade9hub_last_notif_${activeUser.id}`;
+          try {
+            const stored = window.localStorage.getItem(lastKey);
+            let maxId = 0;
+            for (const n of nextNotifications) {
+              if (n.id > maxId) maxId = n.id;
+            }
+            if (stored === null) {
+              window.localStorage.setItem(lastKey, String(maxId));
+            } else {
+              const prevId = Number(stored) || 0;
+              if (maxId > prevId) {
+                window.localStorage.setItem(lastKey, String(maxId));
+                const newUnread = nextNotifications
+                  .filter((n) => n.id > prevId && n.is_read === 0)
+                  .sort((a, b) => b.id - a.id);
+                if (newUnread.length > 0 && activeUser.notifications_enabled !== false) {
+                  const latest = newUnread[0];
+                  let annIdFromLink: number | null = null;
+                  if (latest.link_url) {
+                    try {
+                      const parsedLink = new URL(latest.link_url, window.location.origin);
+                      annIdFromLink = parsePositiveInt(parsedLink.searchParams.get('announcementId'));
+                    } catch {
+                      annIdFromLink = null;
+                    }
+                  }
+                  const canonicalTag = normalizeCanonicalNotificationTag({
+                    notificationId: latest.id,
+                    announcementId: annIdFromLink,
+                  });
+                  void showDeviceScreenNotification(latest.title, latest.body, {
+                    tag: canonicalTag,
+                    notificationId: latest.id,
+                    announcementId: annIdFromLink,
+                    tab: latest.link_tab || 'notifications',
+                    url:
+                      latest.link_url ||
+                      `/?tab=${encodeURIComponent(latest.link_tab || 'notifications')}&notificationId=${latest.id}`,
+                    lang: language,
+                    dir: language === 'en' ? 'ltr' : 'rtl',
+                    createdAtMs: Date.parse(latest.created_at) || undefined,
+                    data: {
+                      notificationId: latest.id,
+                      announcementId: annIdFromLink || undefined,
+                      fullBody: latest.full_body || latest.message || latest.body,
+                      category: latest.category,
+                      attachmentName: latest.attachment_name || undefined,
+                      authorName: latest.author_name || undefined,
+                      createdAtIso: latest.created_at,
+                    },
+                  });
+                }
+              }
+            }
+          } catch {
+            // ignore storage errors
+          }
+        }
+      } catch {
+        // ignore transient notification fetch errors
+      }
+    };
+
+    const promise = runFetch().finally(() => {
+      notifsFetchInFlightRef.current = null;
+      if (notifsFetchQueuedRef.current) {
+        notifsFetchQueuedRef.current = false;
+        void fetchNotifications();
+      }
+    });
+    notifsFetchInFlightRef.current = promise;
+    return promise;
+  }, [reconcileNotifications, language]);
 
   const handleForegroundPush = useCallback(
     (payload: ForegroundFcmPayload) => {
@@ -522,19 +633,29 @@ export default function App() {
         tag: payload.tag,
         notificationId: payload.notificationId,
         announcementId: payload.announcementId,
+        dmPeerId: payload.peerId,
       });
+      if (typeof payload.unreadCount === 'number') {
+        syncAppUnreadBadge(payload.unreadCount);
+      }
       const activeUser = userRef.current;
       if (activeUser && activeUser.notifications_enabled !== false) {
         void showDeviceScreenNotification(payload.title, payload.body, {
           tag: canonicalTag,
+          notificationId: payload.notificationId,
+          announcementId: payload.announcementId,
+          dmPeerId: payload.peerId,
           tab: payload.tab || 'notifications',
           url: payload.url || `/?tab=${encodeURIComponent(payload.tab || 'notifications')}`,
+          lang: payload.lang || language,
+          dir: payload.dir || ((payload.lang || language) === 'en' ? 'ltr' : 'rtl'),
           createdAtMs: payload.createdAtMs,
           dispatchedAtMs: payload.dispatchedAtMs,
           data: {
             ...payload.data,
             notificationId: payload.notificationId,
             announcementId: payload.announcementId,
+            peerId: payload.peerId,
             category: payload.category,
             fullBody: payload.data?.fullBody || payload.body,
           },
@@ -547,7 +668,7 @@ export default function App() {
         }
       }
     },
-    [fetchNotifications, fetchAnnouncements]
+    [fetchNotifications, fetchAnnouncements, language]
   );
 
   const push = usePushNotifications({
@@ -1121,12 +1242,17 @@ export default function App() {
               });
               void showDeviceScreenNotification(p.title, (p.body || '').slice(0, 140), {
                 tag: canonicalTag,
+                notificationId: resolvedNotifId,
+                announcementId: p.announcementId,
+                dmPeerId: p.peerId,
                 tab: p.linkTab || 'notifications',
                 url:
                   p.linkUrl ||
                   (resolvedNotifId
                     ? `/?tab=${encodeURIComponent(p.linkTab || 'notifications')}&notificationId=${resolvedNotifId}`
                     : `/?tab=${encodeURIComponent(p.linkTab || 'notifications')}`),
+                lang: language,
+                dir: language === 'en' ? 'ltr' : 'rtl',
                 createdAtMs: p.createdAtMs,
                 data: {
                   notificationId: resolvedNotifId,
@@ -1559,6 +1685,12 @@ export default function App() {
           }
           setSessionNotice(revokedReason);
         }
+        if (callServerLogout) {
+          await unregisterFcmToken().catch(() => {});
+          await clearCachedNotifications(userRef.current?.id).catch(() => {});
+        } else {
+          await clearCachedNotifications(userRef.current?.id).catch(() => {});
+        }
         await signOutFirebaseCloud();
         clearStoredSessionToken();
         clearStoredCachedUser();
@@ -1568,6 +1700,7 @@ export default function App() {
         setAdminSnapshot(null);
         setNotifications([]);
         setUnreadCount(0);
+        syncAppUnreadBadge(0);
         setAnnouncements([]);
         setInitialChapterSelection(null);
         setInitialStudentChatId(null);
@@ -1659,19 +1792,23 @@ export default function App() {
           latest.type === 'material'
             ? `New Study Material: ${latest.title}`
             : `Announcement: ${latest.title}`;
+        const annId = latest.id || latest.announcementId;
         const canonicalTag = normalizeCanonicalNotificationTag({
-          announcementId: latest.id || latest.announcementId,
+          announcementId: annId,
         });
         void showDeviceScreenNotification(
           notifTitle,
           (latest.content || '').slice(0, 140),
           {
             tag: canonicalTag,
+            announcementId: annId,
             tab: 'home',
-            url: latest.id ? `/?tab=home&announcementId=${latest.id}` : '/?tab=home',
+            url: annId ? `/?tab=home&announcementId=${annId}` : '/?tab=home',
+            lang: language,
+            dir: language === 'en' ? 'ltr' : 'rtl',
             createdAtMs: latest.createdAtMs,
             data: {
-              announcementId: latest.id,
+              announcementId: annId,
               fullBody: latest.content || '',
               category: latest.type || 'announcement',
               createdAtIso: latest.created_at,
@@ -1728,11 +1865,13 @@ export default function App() {
         groupId?: string | number;
         studentId?: string | number;
         announcementId?: string | number;
+        chapter?: string | number;
         postId?: string | number;
         payload?: {
           tag?: string;
           notificationId?: number | string;
           announcementId?: number | string;
+          peerId?: number | string;
           data?: Record<string, unknown>;
         };
       };
@@ -1761,6 +1900,13 @@ export default function App() {
         );
         if (studentId) {
           setInitialStudentChatId(studentId);
+        }
+
+        const chapterNum = parsePositiveInt(
+          msg.chapter !== undefined ? String(msg.chapter) : null
+        );
+        if (chapterNum && (targetTab === 'multiple-choice' || targetTab === 'textbooks-qa')) {
+          setInitialChapterSelection(chapterNum);
         }
 
         const peerId = parsePositiveInt(msg.peerId !== undefined ? String(msg.peerId) : null);
@@ -1821,19 +1967,32 @@ export default function App() {
         setActiveTab(msg.tab as TabId);
         setMobileMenuOpen(false);
       } else if (msg.type === 'PUSH_RECEIVED') {
+        const notifIdVal =
+          msg.payload?.notificationId ??
+          (msg.payload?.data?.notificationId as string | number | undefined);
+        const annIdVal =
+          msg.payload?.announcementId ??
+          (msg.payload?.data?.announcementId as string | number | undefined);
+        const peerIdVal =
+          msg.payload?.peerId ?? (msg.payload?.data?.peerId as string | number | undefined);
         const canonicalTag = normalizeCanonicalNotificationTag({
           tag: msg.payload?.tag,
-          notificationId:
-            msg.payload?.notificationId ??
-            (msg.payload?.data?.notificationId as string | number | undefined),
-          announcementId:
-            msg.payload?.announcementId ??
-            (msg.payload?.data?.announcementId as string | number | undefined),
+          notificationId: notifIdVal,
+          announcementId: annIdVal,
+          dmPeerId: peerIdVal,
         });
         markNotificationTagSeen(canonicalTag);
+        markNotificationAliasesSeen({
+          tag: msg.payload?.tag,
+          notificationId: notifIdVal,
+          announcementId: annIdVal,
+          dmPeerId: peerIdVal,
+        });
         if (userRef.current) {
           void fetchNotifications().catch(() => {});
-          void fetchAnnouncements().catch(() => {});
+          if (annIdVal) {
+            void fetchAnnouncements().catch(() => {});
+          }
         }
       }
     };

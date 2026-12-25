@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   Bell,
   BellOff,
@@ -197,6 +197,97 @@ export interface InitialNotificationTarget {
   fallback?: Partial<NotificationItem>;
 }
 
+function renderNotificationCategoryIcon(
+  cat: NotificationItem['category'],
+  onDark = false
+): React.ReactNode {
+  const iconColor = onDark ? 'text-[#E5B742]' : 'text-[#6B1118]';
+  switch (cat) {
+    case 'question':
+    case 'chapter':
+      return <BookOpen className={`w-4 h-4 ${iconColor}`} />;
+    case 'material':
+      return <FileText className="w-4 h-4 text-[#D9A62E]" />;
+    case 'reply':
+      return <MessageSquare className={`w-4 h-4 ${iconColor}`} />;
+    default:
+      return <Megaphone className={`w-4 h-4 ${iconColor}`} />;
+  }
+}
+
+interface NotificationRowProps {
+  item: NotificationItem;
+  read: boolean;
+  fullBody: string;
+  categoryLabel: string;
+  unreadTagLabel: string;
+  viewDetailsLabel: string;
+  dir: 'rtl' | 'ltr';
+  onOpen: (item: NotificationItem) => void;
+}
+
+const NotificationRow = React.memo<NotificationRowProps>(
+  ({
+    item,
+    read,
+    fullBody,
+    categoryLabel,
+    unreadTagLabel,
+    viewDetailsLabel,
+    dir,
+    onOpen,
+  }) => {
+    const NavArrow = dir === 'rtl' ? ChevronLeft : ChevronRight;
+    const titleDir = detectTextDirection(item.title, dir);
+    const bodyDir = detectTextDirection(fullBody, dir);
+    return (
+      <button
+        type="button"
+        onClick={() => onOpen(item)}
+        className={`w-full text-start p-4 sm:p-5 flex items-start justify-between gap-3 sm:gap-4 transition-colors cursor-pointer ${
+          !read ? 'bg-[#F9EFF0]/60 hover:bg-[#F9EFF0]' : 'hover:bg-[#FAF8F5]'
+        }`}
+      >
+        <div className="flex items-start gap-3.5 min-w-0 flex-1">
+          <div className="w-9 h-9 rounded-xl bg-white border border-[#E6DFD5] flex items-center justify-center shrink-0 mt-0.5">
+            {renderNotificationCategoryIcon(item.category)}
+          </div>
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[#57534E]">
+              <span className="font-semibold text-[#6B1118]">{categoryLabel}</span>
+              <span aria-hidden="true">·</span>
+              <span className="tabular-nums">{formatUtcDateTime(item.created_at)}</span>
+              {!read && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="font-bold text-[#6B1118]">{unreadTagLabel}</span>
+                </>
+              )}
+            </div>
+            <h4
+              dir={titleDir}
+              className="mt-1 text-sm sm:text-base font-semibold text-[#1C1917] break-words"
+            >
+              {item.title}
+            </h4>
+            <p
+              dir={bodyDir}
+              className="mt-0.5 text-sm text-[#57534E] line-clamp-2 whitespace-pre-line break-words"
+            >
+              {fullBody}
+            </p>
+            <span className="mt-2 inline-flex items-center gap-1 text-xs font-semibold text-[#6B1118]">
+              <span>{viewDetailsLabel}</span>
+              <NavArrow className="w-3.5 h-3.5 shrink-0" />
+            </span>
+          </div>
+        </div>
+      </button>
+    );
+  }
+);
+NotificationRow.displayName = 'NotificationRow';
+
 interface NotificationsViewProps {
   notifications: NotificationItem[];
   unreadCount: number;
@@ -301,24 +392,32 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
     }
   };
 
-  const handleOpenNotification = async (item: NotificationItem) => {
-    setActionError(null);
-    const alreadyRead = isNotificationRead(item);
-    setSelectedWasUnread(!alreadyRead);
-    setSelectedNotification({ ...item, is_read: 1 });
+  const readIdsRef = React.useRef(readIds);
+  useEffect(() => {
+    readIdsRef.current = readIds;
+  }, [readIds]);
 
-    if (!alreadyRead && item.id > 0) {
-      setReadIds((prev) => ({ ...prev, [item.id]: true }));
-      try {
-        await apiFetch(`/api/notifications/${item.id}/read`, { method: 'POST' });
-        await onRefresh();
-      } catch (err) {
-        setActionError(
-          err instanceof Error ? err.message : 'Unable to mark notification as read.'
-        );
+  const handleOpenNotification = useCallback(
+    async (item: NotificationItem) => {
+      setActionError(null);
+      const alreadyRead = item.is_read !== 0 || Boolean(readIdsRef.current[item.id]);
+      setSelectedWasUnread(!alreadyRead);
+      setSelectedNotification({ ...item, is_read: 1 });
+
+      if (!alreadyRead && item.id > 0) {
+        setReadIds((prev) => ({ ...prev, [item.id]: true }));
+        try {
+          await apiFetch(`/api/notifications/${item.id}/read`, { method: 'POST' });
+          await onRefresh();
+        } catch (err) {
+          setActionError(
+            err instanceof Error ? err.message : 'Unable to mark notification as read.'
+          );
+        }
       }
-    }
-  };
+    },
+    [onRefresh]
+  );
 
   useEffect(() => {
     if (!initialNotificationTarget || initialNotificationTarget.seq === handledTargetSeqRef.current) {
@@ -391,20 +490,7 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
     }
   };
 
-  const getCategoryIcon = (cat: NotificationItem['category'], onDark = false) => {
-    const iconColor = onDark ? 'text-[#E5B742]' : 'text-[#6B1118]';
-    switch (cat) {
-      case 'question':
-      case 'chapter':
-        return <BookOpen className={`w-4 h-4 ${iconColor}`} />;
-      case 'material':
-        return <FileText className="w-4 h-4 text-[#D9A62E]" />;
-      case 'reply':
-        return <MessageSquare className={`w-4 h-4 ${iconColor}`} />;
-      default:
-        return <Megaphone className={`w-4 h-4 ${iconColor}`} />;
-    }
-  };
+  const getCategoryIcon = renderNotificationCategoryIcon;
 
   const NavArrow = dir === 'rtl' ? ChevronLeft : ChevronRight;
 
@@ -555,53 +641,19 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
             <p className="text-sm text-[#57534E]">{t.notifications.emptyDesc}</p>
           </div>
         ) : (
-          notifications.map((n) => {
-            const read = isNotificationRead(n);
-            const fullBody = getFullNotificationBody(n);
-            return (
-              <button
-                key={n.id}
-                type="button"
-                onClick={() => void handleOpenNotification(n)}
-                className={`w-full text-start p-4 sm:p-5 flex items-start justify-between gap-3 sm:gap-4 transition-colors cursor-pointer ${
-                  !read ? 'bg-[#F9EFF0]/60 hover:bg-[#F9EFF0]' : 'hover:bg-[#FAF8F5]'
-                }`}
-              >
-                <div className="flex items-start gap-3.5 min-w-0 flex-1">
-                  <div className="w-9 h-9 rounded-xl bg-white border border-[#E6DFD5] flex items-center justify-center shrink-0 mt-0.5">
-                    {getCategoryIcon(n.category)}
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[#57534E]">
-                      <span className="font-semibold text-[#6B1118]">
-                        {t.notifications.categories[n.category] || n.category}
-                      </span>
-                      <span aria-hidden="true">·</span>
-                      <span className="tabular-nums">{formatUtcDateTime(n.created_at)}</span>
-                      {!read && (
-                        <>
-                          <span aria-hidden="true">·</span>
-                          <span className="font-bold text-[#6B1118]">
-                            {t.notifications.unreadTag}
-                          </span>
-                        </>
-                      )}
-                    </div>
-                    <h4 className="mt-1 text-sm sm:text-base font-semibold text-[#1C1917] break-words">
-                      {n.title}
-                    </h4>
-                    <p className="mt-0.5 text-sm text-[#57534E] line-clamp-2 whitespace-pre-line break-words">
-                      {fullBody}
-                    </p>
-                    <span className="mt-2 inline-flex items-center gap-1 text-xs font-semibold text-[#6B1118]">
-                      <span>{t.notifications.viewDetails}</span>
-                      <NavArrow className="w-3.5 h-3.5 shrink-0" />
-                    </span>
-                  </div>
-                </div>
-              </button>
-            );
-          })
+          notifications.map((n) => (
+            <NotificationRow
+              key={n.id}
+              item={n}
+              read={isNotificationRead(n)}
+              fullBody={getFullNotificationBody(n)}
+              categoryLabel={t.notifications.categories[n.category] || n.category}
+              unreadTagLabel={t.notifications.unreadTag}
+              viewDetailsLabel={t.notifications.viewDetails}
+              dir={dir}
+              onOpen={handleOpenNotification}
+            />
+          ))
         )}
       </div>
 

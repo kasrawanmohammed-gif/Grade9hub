@@ -1688,7 +1688,7 @@ function notifyAllStudents(params: {
   tx();
 
   const url = params.linkUrl || `/?tab=${encodeURIComponent(params.linkTab)}`;
-  const tag = params.tag || `grade9hub-${params.category}`;
+  const tag = params.tag || `grade9hub-${params.category}-${createdAtMs}`;
   const icon = sanitizePushIconUrl(params.icon);
   const compactPushBody = params.pushBody ?? params.body.slice(0, 200);
   const fullPushBody = params.body;
@@ -1754,7 +1754,11 @@ function notifySingleUser(params: {
   const notificationId = Number(insertRes.lastInsertRowid) || undefined;
 
   const url = params.linkUrl || `/?tab=${encodeURIComponent(params.linkTab)}`;
-  const tag = params.tag || `grade9hub-${params.category}`;
+  const tag =
+    params.tag ||
+    (notificationId
+      ? `grade9hub-notif-${notificationId}`
+      : `grade9hub-${params.category}-${createdAtMs}`);
   const icon = sanitizePushIconUrl(params.icon);
   const compactPushBody = params.pushBody ?? params.body.slice(0, 200);
   const fullPushBody = params.body;

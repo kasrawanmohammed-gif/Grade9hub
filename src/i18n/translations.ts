@@ -134,6 +134,7 @@ export interface Translations {
     facebookAccountExistsOtherMethod: string;
     facebookDisabledError: string;
     facebookEmailUnverifiedError: string;
+    popupStorageHelpError: string;
     mfaModalTitle: string;
     mfaModalSubtitle: string;
     mfaSendCodeBtn: string;
@@ -1322,6 +1323,8 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
       facebookDisabledError: 'Facebook sign-in is currently disabled in Firebase Authentication.',
       facebookEmailUnverifiedError:
         'Your Facebook account does not provide a verified email address. Please sign in with Google or email and password.',
+      popupStorageHelpError:
+        'Your browser blocked the sign-in popup or partitioned site storage. Please allow popups and cookies/storage in Chrome settings, or sign in using Google or Email & Password.',
       mfaModalTitle: 'Two-Factor Verification',
       mfaModalSubtitle: 'Confirm your identity with a 6-digit SMS code sent to your phone.',
       mfaSendCodeBtn: 'Send SMS Code',
@@ -2535,6 +2538,8 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
       facebookDisabledError: 'چوونەژوورەوە بە فەیسبووک لە ئێستادا لە Firebase Authentication ناچالاک کراوە.',
       facebookEmailUnverifiedError:
         'هەژماری فەیسبووکەکەت ئیمەیڵێکی پشتڕاستکراو نانێرێت. تکایە بە گووگڵ یان ئیمەیڵ و وشەی نهێنی بچۆ ژوورەوە.',
+      popupStorageHelpError:
+        'وێبگەڕەکەت پۆپئەپی چوونەژوورەوە یان هەڵگرتنی داتای ماڵپەڕەکەی بلۆک کردووە. تکایە لە ڕێکخستنەکانی Chrome ڕێگە بە پۆپئەپ و هەڵگرتن (Storage/Cookies) بدە، یان بە گووگڵ یان ئیمەیڵ و وشەی نهێنی بچۆ ژوورەوە.',
       mfaModalTitle: 'پشتڕاستکردنەوەی دوو قۆناغی',
       mfaModalSubtitle: 'بۆ چوونەژوورەوە کۆدە ٦ ژمارەییەکەی ناو پەیامی SMS بنووسە.',
       mfaSendCodeBtn: 'ناردنی کۆدی SMS',
@@ -3748,6 +3753,8 @@ export const TRANSLATIONS: Record<AppLanguage, Translations> = {
       facebookDisabledError: 'تسجيل الدخول عبر Facebook معطّل حالياً في Firebase Authentication.',
       facebookEmailUnverifiedError:
         'حساب Facebook الخاص بك لا يوفّر بريداً إلكترونياً موثّقاً. يرجى تسجيل الدخول عبر Google أو البريد وكلمة المرور.',
+      popupStorageHelpError:
+        'حظر متصفحك نافذة تسجيل الدخول المنبثقة أو قيّد تخزين الموقع. يرجى السماح بالنوافذ المنبثقة وملفات تعريف الارتباط/التخزين في إعدادات Chrome، أو تسجيل الدخول باستخدام Google أو البريد وكلمة المرور.',
       mfaModalTitle: 'التحقق بخطوتين (SMS)',
       mfaModalSubtitle: 'أكّد هويتك بإدخال الرمز المكون من 6 أرقام المرسل إلى هاتفك.',
       mfaSendCodeBtn: 'إرسال رمز SMS',

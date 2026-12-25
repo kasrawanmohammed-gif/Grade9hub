@@ -10,6 +10,7 @@ import type {
   DataSyncStatePhase,
   DataSyncStatus,
   LeaderboardEntry,
+  NotificationItem,
   QueuedPointEvent,
   User,
   VideoCurationState,
@@ -145,6 +146,8 @@ export interface SyncMetaRecord {
   permissionDeniedScopes: string[];
   lastError: string | null;
   videoCuration?: VideoCurationState;
+  cachedNotifications?: NotificationItem[];
+  cachedUnreadCount?: number;
 }
 
 interface Grade9HubDataSyncDB extends DBSchema {
@@ -3595,4 +3598,125 @@ export function subscribeAccountValidityLocal(
   onRevoked: (reason: 'account_deleted' | 'account_disabled') => void
 ): () => void {
   return subscribeCurrentUserAccountValidity(email, onRevoked);
+}
+
+// ---------------- LOCAL-FIRST NOTIFICATIONS CACHE (`grade9hub_datasync_v2`) ----------------
+const LS_NOTIFICATIONS_CACHE_PREFIX = 'grade9hub_ds_notifs_v2_';
+const MAX_CACHED_NOTIFICATIONS = 100;
+
+export interface CachedNotificationsPayload {
+  notifications: NotificationItem[];
+  unreadCount: number;
+  updatedAtMs: number;
+}
+
+const memNotifsCache = new Map<number, CachedNotificationsPayload>();
+
+export async function saveCachedNotifications(
+  userId: number,
+  notifications: NotificationItem[],
+  unreadCount: number
+): Promise<void> {
+  if (!Number.isFinite(userId) || userId <= 0) return;
+  const trimmed = notifications.slice(0, MAX_CACHED_NOTIFICATIONS);
+  const safeUnread = Number.isFinite(unreadCount)
+    ? Math.max(0, Math.floor(unreadCount))
+    : trimmed.filter((n) => n.is_read === 0).length;
+  const updatedAtMs = Date.now();
+  const payload: CachedNotificationsPayload = {
+    notifications: trimmed,
+    unreadCount: safeUnread,
+    updatedAtMs,
+  };
+  memNotifsCache.set(userId, payload);
+  writeLsJson(`${LS_NOTIFICATIONS_CACHE_PREFIX}${userId}`, payload);
+
+  const metaKey = `notifications:${userId}`;
+  const record: SyncMetaRecord = {
+    key: metaKey,
+    lastServerSyncMs: updatedAtMs,
+    lastConsistencyCheckMs: 0,
+    lastMismatchRepairedAtMs: 0,
+    permissionDeniedScopes: [],
+    lastError: null,
+    cachedNotifications: trimmed,
+    cachedUnreadCount: safeUnread,
+  };
+  memSyncMeta.set(metaKey, record);
+
+  const db = await getDb();
+  if (!db) return;
+  try {
+    await db.put('syncMeta', record);
+  } catch {
+    // non-fatal: memory/localStorage cache remains active
+  }
+}
+
+export async function loadCachedNotifications(
+  userId: number
+): Promise<CachedNotificationsPayload | null> {
+  if (!Number.isFinite(userId) || userId <= 0) return null;
+  const inMem = memNotifsCache.get(userId);
+  if (inMem) return inMem;
+
+  const metaKey = `notifications:${userId}`;
+  const db = await getDb();
+  if (db) {
+    try {
+      const rec = await withTimeout(db.get('syncMeta', metaKey), 1500, undefined);
+      if (rec && Array.isArray(rec.cachedNotifications)) {
+        const loaded: CachedNotificationsPayload = {
+          notifications: rec.cachedNotifications,
+          unreadCount:
+            typeof rec.cachedUnreadCount === 'number'
+              ? rec.cachedUnreadCount
+              : rec.cachedNotifications.filter((n) => n.is_read === 0).length,
+          updatedAtMs: rec.lastServerSyncMs || 0,
+        };
+        memNotifsCache.set(userId, loaded);
+        return loaded;
+      }
+    } catch {
+      // fall through to localStorage
+    }
+  }
+
+  const ls = readLsJson<CachedNotificationsPayload | null>(
+    `${LS_NOTIFICATIONS_CACHE_PREFIX}${userId}`,
+    null
+  );
+  if (ls && Array.isArray(ls.notifications)) {
+    memNotifsCache.set(userId, ls);
+    return ls;
+  }
+  return null;
+}
+
+export async function clearCachedNotifications(userId?: number): Promise<void> {
+  if (typeof userId === 'number' && Number.isFinite(userId) && userId > 0) {
+    memNotifsCache.delete(userId);
+    memSyncMeta.delete(`notifications:${userId}`);
+    try {
+      window.localStorage?.removeItem(`${LS_NOTIFICATIONS_CACHE_PREFIX}${userId}`);
+    } catch {
+      // ignore storage error
+    }
+    const db = await getDb();
+    if (db) {
+      await db.delete('syncMeta', `notifications:${userId}`).catch(() => {});
+    }
+    return;
+  }
+
+  const userIds = Array.from(memNotifsCache.keys());
+  memNotifsCache.clear();
+  for (const id of userIds) {
+    memSyncMeta.delete(`notifications:${id}`);
+    try {
+      window.localStorage?.removeItem(`${LS_NOTIFICATIONS_CACHE_PREFIX}${id}`);
+    } catch {
+      // ignore storage error
+    }
+  }
 }

@@ -101,17 +101,28 @@ function normalizeIncomingPushData(raw: unknown): PushNotificationPayload {
 
   const rawAnnId = obj.announcementId ?? nestedData.announcementId;
   const rawNotifId = obj.notificationId ?? nestedData.notificationId;
+  const rawPeerId = obj.peerId ?? nestedData.peerId;
   const parsedAnnId = rawAnnId !== undefined ? Number(rawAnnId) : NaN;
   const parsedNotifId = rawNotifId !== undefined ? Number(rawNotifId) : NaN;
+  const parsedPeerId = rawPeerId !== undefined ? Number(rawPeerId) : NaN;
 
-  const tag =
+  const rawTag =
     (typeof obj.tag === 'string' && obj.tag) ||
     (fcmNotif && typeof fcmNotif.tag === 'string' && fcmNotif.tag) ||
     (typeof nestedData.tag === 'string' && nestedData.tag) ||
+    '';
+  const normalizedRawTag = rawTag.startsWith('grade9hub-ann-')
+    ? `grade9hub-announcement-${rawTag.slice('grade9hub-ann-'.length)}`
+    : rawTag;
+
+  const tag =
+    normalizedRawTag ||
     (Number.isFinite(parsedAnnId) && parsedAnnId > 0
       ? `grade9hub-announcement-${parsedAnnId}`
       : Number.isFinite(parsedNotifId) && parsedNotifId > 0
       ? `grade9hub-notif-${parsedNotifId}`
+      : Number.isFinite(parsedPeerId) && parsedPeerId > 0
+      ? `grade9hub-dm-${parsedPeerId}`
       : defaults.tag);
 
   const createdAtMs =
@@ -193,9 +204,48 @@ self.addEventListener('activate', (event: ExtendableEvent) => {
   );
 });
 
+const SW_TAG_DEDUPE_MS = 60_000;
+const recentSwPushTags = new Map<string, number>();
+
+function checkAndMarkSwTag(tag: string): boolean {
+  if (!tag || tag === 'grade9hub-notification' || tag === 'grade9hub-test') return false;
+  const now = Date.now();
+  for (const [k, ts] of recentSwPushTags.entries()) {
+    if (now - ts > SW_TAG_DEDUPE_MS) recentSwPushTags.delete(k);
+  }
+  const prev = recentSwPushTags.get(tag);
+  recentSwPushTags.set(tag, now);
+  return Boolean(prev && now - prev <= SW_TAG_DEDUPE_MS);
+}
+
+function applySwAppBadge(count?: number): void {
+  const nav = self.navigator as Navigator & {
+    setAppBadge?: (contents?: number) => Promise<void>;
+    clearAppBadge?: () => Promise<void>;
+  };
+  try {
+    if (typeof count === 'number' && Number.isFinite(count)) {
+      const safe = Math.max(0, Math.floor(count));
+      if (safe > 0 && typeof nav.setAppBadge === 'function') {
+        void nav.setAppBadge(safe).catch(() => {});
+      } else if (safe === 0 && typeof nav.clearAppBadge === 'function') {
+        void nav.clearAppBadge().catch(() => {});
+      }
+    } else if (typeof nav.setAppBadge === 'function') {
+      void nav.setAppBadge().catch(() => {});
+    }
+  } catch {
+    // ignore unsupported Badging API errors
+  }
+}
+
 self.addEventListener('message', (event: ExtendableMessageEvent) => {
-  if (event.data && (event.data as { type?: string }).type === 'SKIP_WAITING') {
+  const msg = event.data as { type?: string; count?: number } | undefined;
+  if (!msg) return;
+  if (msg.type === 'SKIP_WAITING') {
     event.waitUntil(self.skipWaiting());
+  } else if (msg.type === 'SET_APP_BADGE') {
+    applySwAppBadge(typeof msg.count === 'number' ? msg.count : 0);
   }
 });
 
@@ -360,6 +410,16 @@ self.addEventListener('push', (event: PushEvent) => {
         );
       }
 
+      const isDuplicateSwTag = checkAndMarkSwTag(safeTag);
+      const rawUnreadBadge = payload.data?.unreadCount;
+      const parsedUnreadBadge =
+        rawUnreadBadge !== undefined ? Number(rawUnreadBadge) : undefined;
+      if (parsedUnreadBadge !== undefined && Number.isFinite(parsedUnreadBadge)) {
+        applySwAppBadge(parsedUnreadBadge);
+      } else if (!isDuplicateSwTag) {
+        applySwAppBadge();
+      }
+
       const notificationOptions: NotificationOptions & {
         renotify?: boolean;
         vibrate?: number[];
@@ -370,9 +430,9 @@ self.addEventListener('push', (event: PushEvent) => {
         icon: sanitizeNotificationIcon(payload.icon),
         badge: sanitizeNotificationIcon(payload.badge),
         tag: safeTag,
-        renotify: payload.renotify !== false,
-        silent: false,
-        vibrate: [180, 90, 180],
+        renotify: isDuplicateSwTag ? false : Boolean(payload.renotify),
+        silent: isDuplicateSwTag,
+        vibrate: isDuplicateSwTag ? undefined : [180, 90, 180],
         dir: payload.dir || (payload.lang === 'ku' || payload.lang === 'ar' ? 'rtl' : 'ltr'),
         lang: payload.lang || 'en',
         timestamp: typeof payload.timestamp === 'number' ? payload.timestamp : deliveredAtMs,
@@ -529,6 +589,9 @@ self.addEventListener('notificationclick', (event: NotificationEvent) => {
     announcementId:
       fullTargetUrl.searchParams.get('announcementId') ||
       (notifData.announcementId !== undefined ? String(notifData.announcementId) : undefined),
+    chapter:
+      fullTargetUrl.searchParams.get('chapter') ||
+      (notifData.chapter !== undefined ? String(notifData.chapter) : undefined),
     postId:
       fullTargetUrl.searchParams.get('postId') ||
       (notifData.postId !== undefined ? String(notifData.postId) : undefined),
@@ -538,7 +601,14 @@ self.addEventListener('notificationclick', (event: NotificationEvent) => {
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(async (clientList) => {
       broadcastToOpenClients(targetPayload);
 
-      for (const client of clientList) {
+      // Prefer an already-visible same-origin tab, falling back to any open origin tab.
+      const sortedClients = [...clientList].sort((a, b) => {
+        const aVis = (a as WindowClient).visibilityState === 'visible' ? 1 : 0;
+        const bVis = (b as WindowClient).visibilityState === 'visible' ? 1 : 0;
+        return bVis - aVis;
+      });
+
+      for (const client of sortedClients) {
         if ('focus' in client) {
           try {
             client.postMessage(targetPayload);
@@ -549,7 +619,10 @@ self.addEventListener('notificationclick', (event: NotificationEvent) => {
           if ('navigate' in client && typeof client.navigate === 'function') {
             try {
               const currentUrl = new URL(client.url);
-              if (currentUrl.origin === self.location.origin) {
+              if (
+                currentUrl.origin === self.location.origin &&
+                currentUrl.search !== fullTargetUrl.search
+              ) {
                 await client.navigate(fullTargetUrl.href);
               }
             } catch {

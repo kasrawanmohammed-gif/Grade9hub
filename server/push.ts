@@ -256,13 +256,32 @@ function isUnregisteredPushError(err: unknown): boolean {
     return true;
   }
   const errText = `${String(pushErr?.body || '')} ${String(pushErr?.message || '')}`.toLowerCase();
+  if (
+    pushErr?.statusCode === 400 ||
+    pushErr?.statusCode === 401 ||
+    pushErr?.statusCode === 403
+  ) {
+    if (
+      errText.includes('vapid') ||
+      errText.includes('sender-id') ||
+      errText.includes('mismatched') ||
+      errText.includes('invalidendpoint') ||
+      errText.includes('invalid subscription') ||
+      errText.includes('badjwt') ||
+      errText.includes('baddevicetoken')
+    ) {
+      return true;
+    }
+  }
   return (
     errText.includes('notregistered') ||
     errText.includes('unregistered') ||
     errText.includes('invalidregistration') ||
     errText.includes('registration-token-not-registered') ||
     errText.includes('invalid-registration-token') ||
-    errText.includes('unsubscribed or expired')
+    errText.includes('unsubscribed or expired') ||
+    errText.includes('push subscription has unsubscribed') ||
+    errText.includes('subscription no longer valid')
   );
 }
 
