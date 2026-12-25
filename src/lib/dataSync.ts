@@ -3130,6 +3130,77 @@ export async function applyPeerProfileDeltaToLocalCache(
   }
 }
 
+/**
+ * Strip deleted account entries from IndexedDB (`grade9hub_datasync_v2`) so purged
+ * students/test accounts never reappear from stale local snapshots. Preserves
+ * remaining users' `*_v2` canonical point stats and `pendingMutations`.
+ */
+export async function purgeDeletedAccountsFromLocalCache(params: {
+  viewerUserId?: number;
+  userIds?: number[];
+  emails?: string[];
+}): Promise<void> {
+  const idSet = new Set((params.userIds || []).filter((id) => Number.isFinite(id) && id > 0));
+  const emailSet = new Set(
+    (params.emails || [])
+      .map((e) => String(e || '').trim().toLowerCase())
+      .filter((e) => Boolean(e) && e !== MAIN_ADMIN_EMAIL)
+  );
+  if (idSet.size === 0 && emailSet.size === 0) return;
+
+  const isDeletedPerf = (item?: { id?: number; email?: string } | null): boolean => {
+    if (!item) return false;
+    if (typeof item.id === 'number' && idSet.has(item.id)) return true;
+    const em = String(item.email || '').trim().toLowerCase();
+    if (em && emailSet.has(em)) return true;
+    return false;
+  };
+
+  const isDeletedLb = (item?: { userId?: number } | null): boolean => {
+    if (!item) return false;
+    return typeof item.userId === 'number' && idSet.has(item.userId);
+  };
+
+  if (params.viewerUserId && idSet.size > 0) {
+    const localRec = await getLocalCompetitionSnapshot(params.viewerUserId).catch(() => null);
+    if (localRec?.snapshot) {
+      const nextLb = localRec.snapshot.leaderboard.filter((e) => !isDeletedLb(e));
+      const nextTopThree = localRec.snapshot.topThree.filter((e) => !isDeletedLb(e));
+      await writeLocalCompetitionSnapshot(params.viewerUserId, {
+        ...localRec.snapshot,
+        leaderboard: nextLb,
+        topThree: nextTopThree,
+        topStudent: isDeletedLb(localRec.snapshot.topStudent)
+          ? nextLb[0] || null
+          : localRec.snapshot.topStudent,
+        mostActiveStudent: isDeletedLb(localRec.snapshot.mostActiveStudent)
+          ? null
+          : localRec.snapshot.mostActiveStudent,
+      }).catch(() => {});
+    }
+  }
+
+  const localAdminSnap = await getLocalAdminSnapshot().catch(() => null);
+  if (localAdminSnap) {
+    const nextSnap = localAdminSnap.snapshot
+      ? {
+          ...localAdminSnap.snapshot,
+          activeStudents: localAdminSnap.snapshot.activeStudents.filter((s) => !isDeletedPerf(s)),
+          students: localAdminSnap.snapshot.students.filter((s) => !isDeletedPerf(s)),
+          topStudent: isDeletedPerf(localAdminSnap.snapshot.topStudent)
+            ? null
+            : localAdminSnap.snapshot.topStudent,
+          mostActiveStudent: isDeletedPerf(localAdminSnap.snapshot.mostActiveStudent)
+            ? null
+            : localAdminSnap.snapshot.mostActiveStudent,
+        }
+      : null;
+
+    const nextUsers = localAdminSnap.allUsers.filter((u) => !isDeletedPerf(u));
+    await writeLocalAdminSnapshot(nextSnap, nextUsers).catch(() => {});
+  }
+}
+
 // ---------------- BACKGROUND REALTIME DELTA PRODUCERS ----------------
 // Note: These attach resilient listeners INSIDE dataSync.ts (never directly in UI components)
 // and write incoming deltas through IndexedDB before notifying UI subscribers.

@@ -50,6 +50,7 @@ import {
 } from './lib/competitionQueue';
 import {
   applyPeerProfileDeltaToLocalCache,
+  purgeDeletedAccountsFromLocalCache,
   applyUserProfileUpdateToLocalCache,
   flushPendingMutationsWithBackoff,
   runConsistencyCheckNow,
@@ -1165,6 +1166,7 @@ export default function App() {
               const p = msg.payload as {
                 userId?: number;
                 online?: boolean;
+                deleted?: boolean;
                 name?: string;
                 grade?: string;
                 avatar_url?: string;
@@ -1172,15 +1174,22 @@ export default function App() {
                 lastActiveAt?: string;
               };
               if (p.userId) {
-                void applyPeerProfileDeltaToLocalCache(user?.id || 0, {
-                  userId: p.userId,
-                  online: p.online,
-                  name: p.name,
-                  grade: p.grade,
-                  avatar_url: p.avatar_url,
-                  bio: p.bio,
-                  lastActiveAt: p.lastActiveAt,
-                });
+                if (p.deleted) {
+                  void purgeDeletedAccountsFromLocalCache({
+                    viewerUserId: user?.id || 0,
+                    userIds: [p.userId],
+                  });
+                } else {
+                  void applyPeerProfileDeltaToLocalCache(user?.id || 0, {
+                    userId: p.userId,
+                    online: p.online,
+                    name: p.name,
+                    grade: p.grade,
+                    avatar_url: p.avatar_url,
+                    bio: p.bio,
+                    lastActiveAt: p.lastActiveAt,
+                  });
+                }
               }
             }
             if (msg.type === 'videos:curation' && msg.payload) {
@@ -1198,6 +1207,13 @@ export default function App() {
               payload: msg.payload,
             });
           } else if (msg.type === 'leaderboard:update') {
+            const p = msg.payload as { userId?: number; deleted?: boolean } | undefined;
+            if (p?.deleted && p.userId) {
+              void purgeDeletedAccountsFromLocalCache({
+                viewerUserId: user?.id || 0,
+                userIds: [p.userId],
+              });
+            }
             setLeaderboardVersion((v) => v + 1);
             wsEventSeqRef.current += 1;
             setLiveCommunityEvent({

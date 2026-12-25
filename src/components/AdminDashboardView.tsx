@@ -52,7 +52,11 @@ import {
   updateCloudUserAsAdmin,
 } from '../lib/cloudAccounts';
 import { useAdminStats } from '../hooks/useStats';
-import { applyPeerProfileDeltaToLocalCache } from '../lib/dataSync';
+import {
+  applyPeerProfileDeltaToLocalCache,
+  purgeDeletedAccountsFromLocalCache,
+} from '../lib/dataSync';
+import { AccountCleanupPanel } from './AccountCleanupPanel';
 import { syncAdminVaultWithStoredKey, syncSessionBoundVault } from '../lib/recoveryVault';
 import { useLanguage } from '../contexts/LanguageContext';
 import { formatMsg } from '../i18n/translations';
@@ -1433,6 +1437,11 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
         }
       }
       await deleteCloudUserAsAdmin(removed.email, removed.cloudUid);
+      await purgeDeletedAccountsFromLocalCache({
+        viewerUserId: currentUser.id,
+        userIds: [removed.id],
+        emails: removed.email ? [removed.email] : [],
+      });
 
       setDeleteTarget(null);
       if (selectedStudentId === removed.id) {
@@ -2892,6 +2901,19 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                 </button>
               </div>
             </div>
+
+            <AccountCleanupPanel
+              lang={language}
+              currentUserId={currentUser.id}
+              onPurgeComplete={async () => {
+                await Promise.all([
+                  onRefreshDashboard(),
+                  fetchRegisteredUsers(),
+                  fetchCommunityOverview(),
+                  fetchBackups(),
+                ]);
+              }}
+            />
 
             <div className="relative">
               <Search className="w-4 h-4 text-[#57534E] absolute start-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />

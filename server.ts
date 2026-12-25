@@ -4315,6 +4315,396 @@ async function startServer() {
     res.json({ ok: true, deletedUserId: targetId, deletedEmail: result.deletedEmail });
   });
 
+  // ---------------- ADMIN SAFE ACCOUNT CLEANUP (DRY-RUN + CONFIRMED PURGE) ----------------
+  const FIREBASE_AUTH_DELETION_NOTE =
+    'Deleting Firestore documents and SQLite rows does not delete Firebase Authentication login records. Removing Firebase Auth users separately requires the Firebase Admin SDK / Cloud Functions (on a project you own) or the Firebase Console.';
+
+  const parseCleanupTimestampMs = (raw?: string | null): number => {
+    if (!raw) return 0;
+    const trimmed = String(raw).trim();
+    if (!trimmed) return 0;
+    const hasTz = /(?:[Zz]|[+-]\d{2}:?\d{2})$/.test(trimmed);
+    const normalized =
+      !hasTz && /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/.test(trimmed)
+        ? `${trimmed.replace(' ', 'T')}Z`
+        : trimmed;
+    const ms = Date.parse(normalized);
+    return Number.isFinite(ms) && ms > 0 ? ms : 0;
+  };
+
+  const isCleanupTestAccount = (name?: string | null, email?: string | null): boolean => {
+    const cleanName = String(name || '').trim();
+    const cleanEmail = String(email || '').trim().toLowerCase();
+    const emailLocal = cleanEmail.includes('@') ? cleanEmail.split('@')[0] : cleanEmail;
+    return /^(?:e2e|probe)/i.test(cleanName) || /^(?:e2e|probe)/i.test(emailLocal);
+  };
+
+  app.post('/api/admin/cleanup/audit', requireTeacher, (req: AuthenticatedRequest, res: Response) => {
+    const requester = req.user!;
+    const rawDays = Number(req.body?.inactiveDays);
+    const inactiveDays = Number.isFinite(rawDays)
+      ? Math.min(365, Math.max(7, Math.floor(rawDays)))
+      : 60;
+    const nowMs = Date.now();
+    const thresholdMs = inactiveDays * 24 * 60 * 60 * 1000;
+
+    const rows = db
+      .prepare(
+        `SELECT u.id, u.name, u.email, u.role, u.is_admin, u.grade,
+                u.created_at, u.last_active_at, u.last_login_at,
+                COALESCE(qa.quizzes_completed, 0) AS quizzes_completed,
+                qa.latest_quiz_at AS latest_quiz_at,
+                COALESCE(sqa.answers_count, 0) AS answers_count,
+                sqa.latest_answer_at AS latest_answer_at,
+                COALESCE(tm.messages_count, 0) AS teacher_messages_count,
+                tm.latest_message_at AS latest_teacher_msg_at,
+                COALESCE(cp_posts.posts_count, 0) AS posts_count,
+                cp_posts.latest_post_at AS latest_post_at,
+                COALESCE(cdm.dm_count, 0) AS dm_count,
+                cdm.latest_dm_at AS latest_dm_at,
+                COALESCE(pts.total_points, 0) AS total_points,
+                COALESCE(sess.session_count, 0) AS session_count
+         FROM users u
+         LEFT JOIN (
+           SELECT user_id, COUNT(*) AS quizzes_completed, MAX(created_at) AS latest_quiz_at
+           FROM quiz_attempts GROUP BY user_id
+         ) qa ON qa.user_id = u.id
+         LEFT JOIN (
+           SELECT user_id, COUNT(*) AS answers_count, MAX(created_at) AS latest_answer_at
+           FROM student_question_answers GROUP BY user_id
+         ) sqa ON sqa.user_id = u.id
+         LEFT JOIN (
+           SELECT sender_id AS user_id, COUNT(*) AS messages_count, MAX(created_at) AS latest_message_at
+           FROM teacher_messages WHERE sender_role = 'student' GROUP BY sender_id
+         ) tm ON tm.user_id = u.id
+         LEFT JOIN (
+           SELECT author_id AS user_id, COUNT(*) AS posts_count, MAX(created_at) AS latest_post_at
+           FROM community_posts GROUP BY author_id
+         ) cp_posts ON cp_posts.user_id = u.id
+         LEFT JOIN (
+           SELECT sender_id AS user_id, COUNT(*) AS dm_count, MAX(created_at) AS latest_dm_at
+           FROM community_direct_messages GROUP BY sender_id
+         ) cdm ON cdm.user_id = u.id
+         LEFT JOIN (
+           SELECT user_id, COALESCE(SUM(points), 0) AS total_points
+           FROM competition_point_events GROUP BY user_id
+         ) pts ON pts.user_id = u.id
+         LEFT JOIN (
+           SELECT user_id, COUNT(*) AS session_count
+           FROM sessions GROUP BY user_id
+         ) sess ON sess.user_id = u.id
+         ORDER BY u.id ASC`
+      )
+      .all() as Array<{
+      id: number;
+      name: string;
+      email: string;
+      role: string;
+      is_admin: number;
+      grade: string;
+      created_at: string;
+      last_active_at: string;
+      last_login_at: string;
+      quizzes_completed: number;
+      latest_quiz_at: string | null;
+      answers_count: number;
+      latest_answer_at: string | null;
+      teacher_messages_count: number;
+      latest_teacher_msg_at: string | null;
+      posts_count: number;
+      latest_post_at: string | null;
+      dm_count: number;
+      latest_dm_at: string | null;
+      total_points: number;
+      session_count: number;
+    }>;
+
+    // Detect duplicate normalized emails in SQLite
+    const emailGroups = new Map<string, typeof rows>();
+    for (const r of rows) {
+      const normEmail = String(r.email || '').trim().toLowerCase();
+      if (!normEmail) continue;
+      const list = emailGroups.get(normEmail) || [];
+      list.push(r);
+      emailGroups.set(normEmail, list);
+    }
+
+    const keeperIdByEmail = new Map<string, number>();
+    for (const [normEmail, group] of emailGroups.entries()) {
+      if (group.length <= 1) continue;
+      const sorted = [...group].sort((a, b) => {
+        const aPriv = a.role === 'teacher' || a.is_admin === 1 ? 1 : 0;
+        const bPriv = b.role === 'teacher' || b.is_admin === 1 ? 1 : 0;
+        if (aPriv !== bPriv) return bPriv - aPriv;
+        const aScore = a.total_points + a.quizzes_completed * 20 + a.teacher_messages_count * 5;
+        const bScore = b.total_points + b.quizzes_completed * 20 + b.teacher_messages_count * 5;
+        if (aScore !== bScore) return bScore - aScore;
+        const aMs = Math.max(
+          parseCleanupTimestampMs(a.last_active_at),
+          parseCleanupTimestampMs(a.last_login_at),
+          parseCleanupTimestampMs(a.created_at)
+        );
+        const bMs = Math.max(
+          parseCleanupTimestampMs(b.last_active_at),
+          parseCleanupTimestampMs(b.last_login_at),
+          parseCleanupTimestampMs(b.created_at)
+        );
+        return bMs - aMs;
+      });
+      keeperIdByEmail.set(normEmail, sorted[0].id);
+    }
+
+    const items = rows.map((r) => {
+      const normEmail = String(r.email || '').trim().toLowerCase();
+      const isMainAdmin = normEmail === TEACHER_EMAIL.toLowerCase();
+      const isSelf = r.id === requester.id;
+      const isPrivileged = r.role === 'teacher' || Boolean(r.is_admin);
+      const isTestAccount = isCleanupTestAccount(r.name, r.email);
+      const keeperId = keeperIdByEmail.get(normEmail);
+      const isDuplicate = keeperId !== undefined && keeperId !== r.id;
+      const isOrphaned = !normEmail;
+
+      const latestCandidates = [
+        r.last_active_at,
+        r.last_login_at,
+        r.latest_quiz_at,
+        r.latest_answer_at,
+        r.latest_teacher_msg_at,
+        r.latest_post_at,
+        r.latest_dm_at,
+        r.created_at,
+      ];
+      let latestMs = 0;
+      let latestIso = '';
+      for (const candidate of latestCandidates) {
+        const ms = parseCleanupTimestampMs(candidate);
+        if (ms > latestMs) {
+          latestMs = ms;
+          latestIso = String(candidate || '');
+        }
+      }
+
+      const ageMs = latestMs > 0 ? Math.max(0, nowMs - latestMs) : Number.POSITIVE_INFINITY;
+      const daysInactive =
+        Number.isFinite(ageMs) && latestMs > 0 ? Math.floor(ageMs / (24 * 60 * 60 * 1000)) : null;
+      const messagesCount = r.teacher_messages_count + r.posts_count + r.dm_count;
+      const hasEngagement =
+        r.quizzes_completed > 0 ||
+        r.answers_count > 0 ||
+        messagesCount > 0 ||
+        r.total_points > 0;
+      const isRecent = latestMs > 0 && ageMs < thresholdMs;
+
+      const collections: string[] = ['users'];
+      if (r.quizzes_completed > 0) collections.push('quiz_attempts');
+      if (r.teacher_messages_count > 0) collections.push('teacher_messages');
+      if (r.posts_count > 0) collections.push('community_posts');
+      if (r.dm_count > 0) collections.push('community_direct_messages');
+      if (r.total_points > 0) collections.push('competition_point_events');
+      if (r.session_count > 0) collections.push('sessions');
+
+      const reasons: string[] = [];
+      let category: 'protected' | 'duplicate_or_orphaned' | 'inactive' = 'protected';
+
+      if (isMainAdmin) {
+        category = 'protected';
+        reasons.push('Main administrator account');
+      } else if (isSelf) {
+        category = 'protected';
+        reasons.push('Your active administrator account');
+      } else if (isPrivileged) {
+        category = 'protected';
+        reasons.push('Teacher / administrator role');
+      } else if (isTestAccount) {
+        category = 'duplicate_or_orphaned';
+        reasons.push('Test/probe account prefix');
+        if (hasEngagement) {
+          reasons.push('Contains test activity (review before purge)');
+        }
+      } else if (isOrphaned) {
+        category = 'duplicate_or_orphaned';
+        reasons.push('Missing email address');
+      } else if (isDuplicate) {
+        category = 'duplicate_or_orphaned';
+        reasons.push('Duplicate email (newer/richer record kept)');
+      } else if (!isRecent && !hasEngagement) {
+        category = 'inactive';
+        reasons.push(
+          daysInactive !== null
+            ? `No activity for ${daysInactive} days (threshold: ${inactiveDays}d)`
+            : 'No recorded activity'
+        );
+      } else {
+        category = 'protected';
+        if (isRecent) reasons.push(`Active within last ${inactiveDays} days`);
+        if (r.quizzes_completed > 0) reasons.push(`${r.quizzes_completed} quiz attempt(s)`);
+        if (r.answers_count > 0) reasons.push(`${r.answers_count} answered question(s)`);
+        if (messagesCount > 0) reasons.push(`${messagesCount} message(s)/post(s)`);
+        if (r.total_points > 0) reasons.push(`${r.total_points} point(s)`);
+      }
+
+      return {
+        key: `sqlite:${r.id}`,
+        source: 'sqlite' as const,
+        id: r.id,
+        email: r.email || '',
+        name: r.name || 'Grade 9 Student',
+        role: (r.role === 'teacher' ? 'teacher' : 'student') as 'student' | 'teacher',
+        isAdmin: Boolean(r.is_admin) || isMainAdmin,
+        category,
+        reasons,
+        createdAt: r.created_at || '',
+        lastActiveAt: latestIso || '',
+        daysInactive,
+        totalPoints: r.total_points,
+        quizzesCompleted: r.quizzes_completed,
+        messagesCount,
+        collections,
+        isDuplicate,
+        isTestAccount,
+        isOrphaned,
+      };
+    });
+
+    const summary = {
+      totalScanned: items.length,
+      protectedCount: items.filter((i) => i.category === 'protected').length,
+      duplicateOrOrphanedCount: items.filter((i) => i.category === 'duplicate_or_orphaned').length,
+      inactiveCount: items.filter((i) => i.category === 'inactive').length,
+      sqliteTotal: items.length,
+      firestoreTotal: 0,
+      orphanDocsByCollection: {
+        leaderboard_entries: 0,
+        peer_presence: 0,
+        fcm_tokens: 0,
+        school_accounts: 0,
+      },
+      totalOrphanDocs: 0,
+    };
+
+    res.json({
+      generatedAt: new Date().toISOString(),
+      inactiveDaysThreshold: inactiveDays,
+      summary,
+      items,
+      orphanRefs: [],
+      backupAvailable: true,
+      firebaseAuthNote: FIREBASE_AUTH_DELETION_NOTE,
+    });
+  });
+
+  app.post(
+    '/api/admin/cleanup/purge',
+    requireTeacher,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const requester = req.user!;
+      const confirmationText = String(req.body?.confirmationText || '').trim().toUpperCase();
+      if (confirmationText !== 'PURGE') {
+        res.status(400).json({
+          error: 'Explicit confirmation required. Please type PURGE to proceed.',
+        });
+        return;
+      }
+
+      const rawIds: unknown[] = Array.isArray(req.body?.userIds) ? req.body.userIds : [];
+      const uniqueIds = Array.from(
+        new Set(
+          rawIds
+            .map((id) => Number(id))
+            .filter((n) => Number.isInteger(n) && n > 0)
+        )
+      ).slice(0, 500);
+
+      if (uniqueIds.length === 0) {
+        res.status(400).json({ error: 'No valid account IDs selected for purge.' });
+        return;
+      }
+
+      // Always create a timestamped pre-purge backup snapshot in data/backups/ first
+      let backupDbFile: string | null = null;
+      let backupJsonFile: string | null = null;
+      try {
+        const backup = await createFullBackup('pre-account-cleanup', {
+          saveTimestampedDb: true,
+          saveTimestampedJson: true,
+          forceSnapshot: true,
+        });
+        backupDbFile = backup.dbFilename;
+        backupJsonFile = backup.jsonFilename;
+      } catch (err) {
+        res.status(500).json({
+          error:
+            err instanceof Error
+              ? `Aborted purge because pre-purge backup failed: ${err.message}`
+              : 'Aborted purge because pre-purge backup failed.',
+        });
+        return;
+      }
+
+      const deletedSqliteIds: number[] = [];
+      const deletedEmails: string[] = [];
+      const skipped: Array<{ label: string; reason: string }> = [];
+      const errors: string[] = [];
+
+      for (const targetId of uniqueIds) {
+        if (targetId === requester.id) {
+          skipped.push({ label: `#${targetId}`, reason: 'Cannot delete your own active account' });
+          continue;
+        }
+        const row = db
+          .prepare('SELECT id, name, email, role, is_admin FROM users WHERE id = ?')
+          .get(targetId) as
+          | { id: number; name: string; email: string; role: string; is_admin: number }
+          | undefined;
+
+        if (!row) {
+          skipped.push({ label: `#${targetId}`, reason: 'Account not found in SQLite' });
+          continue;
+        }
+        const normEmail = String(row.email || '').trim().toLowerCase();
+        if (normEmail === TEACHER_EMAIL.toLowerCase()) {
+          skipped.push({ label: row.email || `#${targetId}`, reason: 'Main admin is protected' });
+          continue;
+        }
+        if (row.role === 'teacher' || row.is_admin === 1) {
+          skipped.push({
+            label: row.email || row.name || `#${targetId}`,
+            reason: 'Teacher/admin accounts are protected',
+          });
+          continue;
+        }
+
+        const result = permanentlyDeleteUserAccount(targetId, {
+          reason: 'admin-cleanup-purge',
+        });
+        if (result.ok) {
+          deletedSqliteIds.push(targetId);
+          if (result.deletedEmail) deletedEmails.push(result.deletedEmail);
+        } else {
+          errors.push(`#${targetId}: ${result.error}`);
+        }
+      }
+
+      if (deletedSqliteIds.length > 0) {
+        broadcastToAdmins({ type: 'admin:users_updated' });
+        broadcastAdminDashboard();
+      }
+
+      res.json({
+        ok: errors.length === 0,
+        backupDbFile,
+        backupJsonFile,
+        deletedSqliteIds,
+        deletedCloudUids: [],
+        deletedEmails,
+        deletedOrphanDocs: 0,
+        skipped,
+        errors,
+        firebaseAuthNote: FIREBASE_AUTH_DELETION_NOTE,
+      });
+    }
+  );
+
   // ---------------- ADMIN ANALYTICS, ACTIVE PRESENCE & SEARCH ----------------
   app.get('/api/admin/dashboard', requireTeacher, (_req: AuthenticatedRequest, res: Response) => {
     res.json(computeAdminDashboardSnapshot());

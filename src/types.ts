@@ -841,6 +841,80 @@ export interface AppSettings {
   updatedAt?: string;
 }
 
+export type AccountCleanupCategory = 'protected' | 'duplicate_or_orphaned' | 'inactive';
+
+export type AccountCleanupOrphanCollection =
+  | 'leaderboard_entries'
+  | 'peer_presence'
+  | 'fcm_tokens'
+  | 'school_accounts';
+
+export interface AccountCleanupOrphanRef {
+  collection: AccountCleanupOrphanCollection;
+  docId: string;
+  uid?: string;
+  email?: string;
+  reason: string;
+}
+
+export interface AccountCleanupAuditItem {
+  key: string;
+  source: 'sqlite' | 'firestore' | 'both';
+  id?: number;
+  uid?: string;
+  email?: string;
+  name: string;
+  role: 'student' | 'teacher';
+  isAdmin: boolean;
+  category: AccountCleanupCategory;
+  reasons: string[];
+  createdAt?: string;
+  lastActiveAt?: string;
+  daysInactive: number | null;
+  totalPoints: number;
+  quizzesCompleted: number;
+  messagesCount: number;
+  collections: string[];
+  isDuplicate?: boolean;
+  isTestAccount?: boolean;
+  isOrphaned?: boolean;
+  orphanRefs?: AccountCleanupOrphanRef[];
+}
+
+export interface AccountCleanupSummary {
+  totalScanned: number;
+  protectedCount: number;
+  duplicateOrOrphanedCount: number;
+  inactiveCount: number;
+  sqliteTotal: number;
+  firestoreTotal: number;
+  orphanDocsByCollection: Record<AccountCleanupOrphanCollection, number>;
+  totalOrphanDocs: number;
+}
+
+export interface AccountCleanupAuditReport {
+  generatedAt: string;
+  inactiveDaysThreshold: number;
+  summary: AccountCleanupSummary;
+  items: AccountCleanupAuditItem[];
+  orphanRefs: AccountCleanupOrphanRef[];
+  backupAvailable: boolean;
+  firebaseAuthNote: string;
+}
+
+export interface AccountCleanupPurgeResult {
+  ok: boolean;
+  backupDbFile?: string | null;
+  backupJsonFile?: string | null;
+  deletedSqliteIds: number[];
+  deletedCloudUids: string[];
+  deletedEmails: string[];
+  deletedOrphanDocs: number;
+  skipped: Array<{ label: string; reason: string }>;
+  errors: string[];
+  firebaseAuthNote: string;
+}
+
 export type TabId =
   | 'home'
   | 'community'

@@ -25,7 +25,16 @@ import {
   where,
 } from 'firebase/firestore';
 import type { HeroSlide } from '../config/heroSlides';
-import { AppSettings, User, VideoCurationState } from '../types';
+import {
+  AccountCleanupAuditItem,
+  AccountCleanupAuditReport,
+  AccountCleanupOrphanCollection,
+  AccountCleanupOrphanRef,
+  AppSettings,
+  User,
+  VideoCurationState,
+} from '../types';
+import { isExcludedTestAccount } from '../utils/dateFormat';
 import { computeStudentFairMetrics } from '../utils/studentScoring';
 import { sanitizeHeroSlidesList } from './heroSlidesStore';
 import {
@@ -3293,6 +3302,7 @@ export async function deleteCloudUserAsAdmin(email: string, uid?: string): Promi
     }
     await deleteDoc(doc(db, 'leaderboard_entries', targetUid)).catch(() => {});
     await deleteDoc(doc(db, 'peer_presence', targetUid)).catch(() => {});
+    await deleteCloudFcmTokensForUid(targetUid).catch(() => {});
     await syncAdminRegistryEntry(targetUid, normalized, false).catch(() => {});
     await deleteDoc(doc(db, 'users', targetUid)).catch((err) =>
       recordCloudError('admin_delete_user_doc', err)
@@ -4927,4 +4937,518 @@ export async function deleteCloudDirectMessage(messageIdOrNumeric: number | stri
     logStructuredFirestoreError('direct_message_delete', err, OperationType.DELETE, 'direct_messages');
   }
 }
+
+export const CLOUD_FIREBASE_AUTH_DELETION_NOTE =
+  'Deleting Firestore documents and SQLite rows does not delete Firebase Authentication login records. Removing Firebase Auth users separately requires the Firebase Admin SDK / Cloud Functions (on a project you own) or the Firebase Console.';
+
+export async function deleteCloudFcmTokensForUid(uid: string): Promise<number> {
+  const cleanUid = clampStr(uid, 128);
+  if (!cleanUid || !VALID_ID_REGEX.test(cleanUid)) return 0;
+  if (!(await isCurrentUserCloudAdmin())) return 0;
+  try {
+    const snaps = await getDocs(
+      query(collection(db, 'fcm_tokens'), where('uid', '==', cleanUid), limit(50))
+    );
+    let deleted = 0;
+    for (const snap of snaps.docs) {
+      try {
+        await deleteDoc(snap.ref);
+        deleted += 1;
+      } catch (err) {
+        recordCloudError('admin_delete_fcm_token', err);
+      }
+    }
+    return deleted;
+  } catch (err) {
+    recordCloudError('admin_delete_fcm_lookup', err);
+    return 0;
+  }
+}
+
+export async function runCloudAccountCleanupAudit(options?: {
+  inactiveDays?: number;
+}): Promise<AccountCleanupAuditReport | null> {
+  if (!(await isCurrentUserCloudAdmin())) return null;
+  const rawDays = Number(options?.inactiveDays);
+  const inactiveDays = Number.isFinite(rawDays)
+    ? Math.min(365, Math.max(7, Math.floor(rawDays)))
+    : 60;
+  const nowMs = Date.now();
+  const thresholdMs = inactiveDays * 24 * 60 * 60 * 1000;
+  const selfUid = auth.currentUser?.uid || '';
+
+  const usersByUid = new Map<string, Record<string, unknown>>();
+  const schoolByKey = new Map<string, Record<string, unknown>>();
+  const lbById = new Map<string, Record<string, unknown>>();
+  const peerById = new Map<string, Record<string, unknown>>();
+  const fcmById = new Map<string, Record<string, unknown>>();
+  const adminsByUid = new Map<string, Record<string, unknown>>();
+  const revokedUids = new Set<string>();
+  const revokedKeys = new Set<string>();
+  const dmCountByUid = new Map<string, { count: number; latestIso: string }>();
+  const quizByUid = new Map<string, { count: number; points: number; latestIso: string }>();
+
+  const safeFetchDocs = async <T>(
+    label: string,
+    loader: () => Promise<T>,
+    fallback: T
+  ): Promise<T> => {
+    try {
+      return await withCloudTimeout(loader(), 10000, fallback);
+    } catch (err) {
+      recordCloudError(`cleanup_audit_${label}`, err);
+      return fallback;
+    }
+  };
+
+  await Promise.all([
+    safeFetchDocs('users', async () => {
+      const snaps = await getDocs(query(collection(db, 'users'), limit(500)));
+      snaps.forEach((s) => usersByUid.set(s.id, s.data() as Record<string, unknown>));
+    }, undefined),
+    safeFetchDocs('school_accounts', async () => {
+      const snaps = await getDocs(query(collection(db, 'school_accounts'), limit(500)));
+      snaps.forEach((s) => schoolByKey.set(s.id, s.data() as Record<string, unknown>));
+    }, undefined),
+    safeFetchDocs('leaderboard_entries', async () => {
+      const snaps = await getDocs(query(collection(db, 'leaderboard_entries'), limit(500)));
+      snaps.forEach((s) => lbById.set(s.id, s.data() as Record<string, unknown>));
+    }, undefined),
+    safeFetchDocs('peer_presence', async () => {
+      const snaps = await getDocs(query(collection(db, 'peer_presence'), limit(500)));
+      snaps.forEach((s) => peerById.set(s.id, s.data() as Record<string, unknown>));
+    }, undefined),
+    safeFetchDocs('fcm_tokens', async () => {
+      const snaps = await getDocs(query(collection(db, 'fcm_tokens'), limit(500)));
+      snaps.forEach((s) => fcmById.set(s.id, s.data() as Record<string, unknown>));
+    }, undefined),
+    safeFetchDocs('admins', async () => {
+      const snaps = await getDocs(query(collection(db, 'admins'), limit(100)));
+      snaps.forEach((s) => adminsByUid.set(s.id, s.data() as Record<string, unknown>));
+    }, undefined),
+    safeFetchDocs('account_revocations', async () => {
+      const snaps = await getDocs(query(collection(db, 'account_revocations'), limit(500)));
+      snaps.forEach((s) => {
+        const d = s.data() as Record<string, unknown>;
+        if (d.reason !== 'account_deleted') return;
+        const targetUid = clampStr(d.targetUid, 128);
+        const acctKey = clampStr(d.accountKey, 128);
+        if (targetUid) revokedUids.add(targetUid);
+        if (acctKey) revokedKeys.add(acctKey);
+      });
+    }, undefined),
+    safeFetchDocs('direct_messages', async () => {
+      const snaps = await getDocs(query(collection(db, 'direct_messages'), limit(500)));
+      snaps.forEach((s) => {
+        const d = s.data() as Record<string, unknown>;
+        const sUid = clampStr(d.senderUid, 128);
+        const iso = clampStr(d.createdAtIso, 64) || toIsoFromTimestampOrString(d.createdAt);
+        if (!sUid) return;
+        const prev = dmCountByUid.get(sUid) || { count: 0, latestIso: '' };
+        dmCountByUid.set(sUid, {
+          count: prev.count + 1,
+          latestIso: [prev.latestIso, iso].filter(Boolean).sort().pop() || '',
+        });
+      });
+    }, undefined),
+    safeFetchDocs('quiz_attempts', async () => {
+      const snaps = await getDocs(query(collectionGroup(db, 'quiz_attempts'), limit(500)));
+      snaps.forEach((s) => {
+        const d = s.data() as Record<string, unknown>;
+        const parentUid = s.ref?.parent?.parent?.id || '';
+        const uid = clampStr(d.userId || parentUid, 128);
+        if (!uid) return;
+        const iso = toIsoFromTimestampOrString(d.createdAt);
+        const prev = quizByUid.get(uid) || { count: 0, points: 0, latestIso: '' };
+        quizByUid.set(uid, {
+          count: prev.count + 1,
+          points: prev.points + clampNonNegInt(d.pointsAwarded, 1000),
+          latestIso: [prev.latestIso, iso].filter(Boolean).sort().pop() || '',
+        });
+      });
+    }, undefined),
+  ]);
+
+  const userAccountKeys = new Set<string>();
+  const userEmails = new Map<string, string[]>();
+  const rawRecords: Array<{
+    uid: string;
+    email: string;
+    name: string;
+    role: 'student' | 'teacher';
+    isAdmin: boolean;
+    createdAt: string;
+    lastActiveIso: string;
+    lastActiveMs: number;
+    totalPoints: number;
+    quizzesCompleted: number;
+    messagesCount: number;
+    collections: string[];
+  }> = [];
+
+  for (const [uid, d] of usersByUid.entries()) {
+    const email = clampStr(d.email, 180).toLowerCase();
+    if (email) {
+      const key = await sha256AccountKey(email);
+      userAccountKeys.add(key);
+      const list = userEmails.get(email) || [];
+      list.push(uid);
+      userEmails.set(email, list);
+    }
+
+    const lb = lbById.get(uid);
+    const peer = peerById.get(uid);
+    const qInfo = quizByUid.get(uid);
+    const dmInfo = dmCountByUid.get(uid);
+
+    const role: 'student' | 'teacher' =
+      d.role === 'teacher' || email === MAIN_ADMIN_EMAIL ? 'teacher' : 'student';
+    const isAdmin =
+      Boolean(d.isAdmin) || adminsByUid.has(uid) || email === MAIN_ADMIN_EMAIL;
+
+    const totalPoints = Math.max(
+      clampNonNegInt(d.totalPoints, 1_000_000),
+      clampNonNegInt(lb?.totalPoints, 1_000_000),
+      qInfo?.points || 0
+    );
+    const quizzesCompleted = Math.max(
+      clampNonNegInt(d.quizzesCompleted, 100_000),
+      clampNonNegInt(lb?.quizzesCompleted, 100_000),
+      qInfo?.count || 0
+    );
+    const messagesCount = dmInfo?.count || 0;
+
+    const tsCandidates = [
+      toIsoFromTimestampOrString(d.lastActiveAt),
+      clampStr(d.lastActiveAtIso, 64),
+      toIsoFromTimestampOrString(d.lastLoginAt),
+      toIsoFromTimestampOrString(d.updatedAt),
+      toIsoFromTimestampOrString(peer?.lastSeen),
+      toIsoFromTimestampOrString(lb?.updatedAt),
+      qInfo?.latestIso || '',
+      dmInfo?.latestIso || '',
+      clampStr(d.createdAtIso, 64) || toIsoFromTimestampOrString(d.createdAt),
+    ];
+    let lastActiveMs = 0;
+    let lastActiveIso = '';
+    for (const c of tsCandidates) {
+      const ms = parseTimestampMs(c);
+      if (ms > lastActiveMs) {
+        lastActiveMs = ms;
+        lastActiveIso = c;
+      }
+    }
+
+    const collections: string[] = ['users'];
+    if (lb) collections.push('leaderboard_entries');
+    if (peer) collections.push('peer_presence');
+    if (qInfo && qInfo.count > 0) collections.push('quiz_attempts');
+    if (dmInfo && dmInfo.count > 0) collections.push('direct_messages');
+    if (adminsByUid.has(uid)) collections.push('admins');
+
+    rawRecords.push({
+      uid,
+      email,
+      name: clampStr(d.name || d.displayName, 120) || 'Grade 9 Student',
+      role,
+      isAdmin,
+      createdAt: clampStr(d.createdAtIso, 64) || toIsoFromTimestampOrString(d.createdAt),
+      lastActiveIso,
+      lastActiveMs,
+      totalPoints,
+      quizzesCompleted,
+      messagesCount,
+      collections,
+    });
+  }
+
+  // Pick keeper UID for duplicate emails in Firestore
+  const keeperUidByEmail = new Map<string, string>();
+  const recByUid = new Map(rawRecords.map((r) => [r.uid, r]));
+  for (const [email, uids] of userEmails.entries()) {
+    if (uids.length <= 1) continue;
+    const sorted = [...uids].sort((a, b) => {
+      const ra = recByUid.get(a)!;
+      const rb = recByUid.get(b)!;
+      if (ra.isAdmin !== rb.isAdmin) return ra.isAdmin ? -1 : 1;
+      const sa = ra.totalPoints + ra.quizzesCompleted * 20 + ra.messagesCount * 5;
+      const sb = rb.totalPoints + rb.quizzesCompleted * 20 + rb.messagesCount * 5;
+      if (sa !== sb) return sb - sa;
+      return rb.lastActiveMs - ra.lastActiveMs;
+    });
+    keeperUidByEmail.set(email, sorted[0]);
+  }
+
+  // Identify orphaned docs across leaderboard_entries, peer_presence, fcm_tokens, school_accounts
+  const orphanRefs: AccountCleanupOrphanRef[] = [];
+  const orphanCounts: Record<AccountCleanupOrphanCollection, number> = {
+    leaderboard_entries: 0,
+    peer_presence: 0,
+    fcm_tokens: 0,
+    school_accounts: 0,
+  };
+
+  for (const [docId, d] of lbById.entries()) {
+    const uid = clampStr(d.uid || docId, 128);
+    const isRevoked = revokedUids.has(uid) || revokedKeys.has(docId);
+    const matchesUser = usersByUid.has(docId) || usersByUid.has(uid) || userAccountKeys.has(docId);
+    if (!matchesUser || isRevoked) {
+      orphanCounts.leaderboard_entries += 1;
+      orphanRefs.push({
+        collection: 'leaderboard_entries',
+        docId,
+        uid: uid || undefined,
+        reason: isRevoked ? 'Revoked deleted account remnant' : 'No matching /users profile',
+      });
+    }
+  }
+
+  for (const [docId, d] of peerById.entries()) {
+    const uid = clampStr(d.uid || docId, 128);
+    const isRevoked = revokedUids.has(uid) || revokedKeys.has(docId);
+    const matchesUser = usersByUid.has(docId) || usersByUid.has(uid) || userAccountKeys.has(docId);
+    if (!matchesUser || isRevoked) {
+      orphanCounts.peer_presence += 1;
+      orphanRefs.push({
+        collection: 'peer_presence',
+        docId,
+        uid: uid || undefined,
+        reason: isRevoked ? 'Revoked deleted account remnant' : 'No matching /users profile',
+      });
+    }
+  }
+
+  for (const [docId, d] of fcmById.entries()) {
+    const uid = clampStr(d.uid, 128);
+    const isRevoked = Boolean(uid && revokedUids.has(uid));
+    const matchesUser = Boolean(uid && usersByUid.has(uid));
+    if (!uid || !matchesUser || isRevoked) {
+      orphanCounts.fcm_tokens += 1;
+      orphanRefs.push({
+        collection: 'fcm_tokens',
+        docId,
+        uid: uid || undefined,
+        reason: isRevoked
+          ? 'FCM token belongs to revoked account'
+          : !uid
+          ? 'FCM token missing owner UID'
+          : 'No matching /users profile',
+      });
+    }
+  }
+
+  for (const [docId, d] of schoolByKey.entries()) {
+    const email = clampStr(d.email, 180).toLowerCase();
+    const isRevoked = revokedKeys.has(docId);
+    const matchesUser = userAccountKeys.has(docId) || (Boolean(email) && userEmails.has(email));
+    if (isRevoked && email !== MAIN_ADMIN_EMAIL) {
+      orphanCounts.school_accounts += 1;
+      orphanRefs.push({
+        collection: 'school_accounts',
+        docId,
+        email: email || undefined,
+        reason: 'Revoked deleted account mirror',
+      });
+    } else if (!matchesUser && isExcludedTestAccount(String(d.name || ''), email)) {
+      orphanCounts.school_accounts += 1;
+      orphanRefs.push({
+        collection: 'school_accounts',
+        docId,
+        email: email || undefined,
+        reason: 'Unlinked test/probe mirror record',
+      });
+    }
+  }
+
+  const items: AccountCleanupAuditItem[] = rawRecords.map((r) => {
+    const isMainAdmin = r.email === MAIN_ADMIN_EMAIL;
+    const isSelf = Boolean(selfUid && r.uid === selfUid);
+    const isTestAccount = isExcludedTestAccount(r.name, r.email);
+    const keeperUid = r.email ? keeperUidByEmail.get(r.email) : undefined;
+    const isDuplicate = Boolean(keeperUid && keeperUid !== r.uid);
+    const isOrphaned = !r.email;
+    const isRevoked = revokedUids.has(r.uid);
+
+    const ageMs = r.lastActiveMs > 0 ? Math.max(0, nowMs - r.lastActiveMs) : Number.POSITIVE_INFINITY;
+    const daysInactive =
+      Number.isFinite(ageMs) && r.lastActiveMs > 0
+        ? Math.floor(ageMs / (24 * 60 * 60 * 1000))
+        : null;
+    const isRecent = r.lastActiveMs > 0 && ageMs < thresholdMs;
+    const hasEngagement = r.quizzesCompleted > 0 || r.messagesCount > 0 || r.totalPoints > 0;
+
+    const reasons: string[] = [];
+    let category: AccountCleanupAuditItem['category'] = 'protected';
+
+    if (isMainAdmin) {
+      reasons.push('Main administrator account');
+    } else if (isSelf) {
+      reasons.push('Your active administrator account');
+    } else if (r.role === 'teacher' || r.isAdmin) {
+      reasons.push('Teacher / administrator role');
+    } else if (isRevoked) {
+      category = 'duplicate_or_orphaned';
+      reasons.push('Already revoked (leftover Firestore profile)');
+    } else if (isTestAccount) {
+      category = 'duplicate_or_orphaned';
+      reasons.push('Test/probe account prefix');
+      if (hasEngagement) reasons.push('Contains test activity (review before purge)');
+    } else if (isOrphaned) {
+      category = 'duplicate_or_orphaned';
+      reasons.push('Missing email address');
+    } else if (isDuplicate) {
+      category = 'duplicate_or_orphaned';
+      reasons.push('Duplicate email (newer/richer record kept)');
+    } else if (!isRecent && !hasEngagement) {
+      category = 'inactive';
+      reasons.push(
+        daysInactive !== null
+          ? `No activity for ${daysInactive} days (threshold: ${inactiveDays}d)`
+          : 'No recorded activity'
+      );
+    } else {
+      if (isRecent) reasons.push(`Active within last ${inactiveDays} days`);
+      if (r.quizzesCompleted > 0) reasons.push(`${r.quizzesCompleted} quiz attempt(s)`);
+      if (r.messagesCount > 0) reasons.push(`${r.messagesCount} message(s)`);
+      if (r.totalPoints > 0) reasons.push(`${r.totalPoints} point(s)`);
+    }
+
+    return {
+      key: `firestore:${r.uid}`,
+      source: 'firestore',
+      uid: r.uid,
+      email: r.email,
+      name: r.name,
+      role: r.role,
+      isAdmin: r.isAdmin,
+      category,
+      reasons,
+      createdAt: r.createdAt,
+      lastActiveAt: r.lastActiveIso,
+      daysInactive,
+      totalPoints: r.totalPoints,
+      quizzesCompleted: r.quizzesCompleted,
+      messagesCount: r.messagesCount,
+      collections: r.collections,
+      isDuplicate,
+      isTestAccount,
+      isOrphaned: isOrphaned || isRevoked,
+    };
+  });
+
+  const totalOrphanDocs =
+    orphanCounts.leaderboard_entries +
+    orphanCounts.peer_presence +
+    orphanCounts.fcm_tokens +
+    orphanCounts.school_accounts;
+
+  return {
+    generatedAt: new Date().toISOString(),
+    inactiveDaysThreshold: inactiveDays,
+    summary: {
+      totalScanned: items.length,
+      protectedCount: items.filter((i) => i.category === 'protected').length,
+      duplicateOrOrphanedCount: items.filter((i) => i.category === 'duplicate_or_orphaned').length,
+      inactiveCount: items.filter((i) => i.category === 'inactive').length,
+      sqliteTotal: 0,
+      firestoreTotal: items.length,
+      orphanDocsByCollection: orphanCounts,
+      totalOrphanDocs,
+    },
+    items,
+    orphanRefs,
+    backupAvailable: false,
+    firebaseAuthNote: CLOUD_FIREBASE_AUTH_DELETION_NOTE,
+  };
+}
+
+export async function purgeCloudAccountsAndOrphansAsAdmin(params: {
+  accounts: Array<{ email?: string; uid?: string; role?: string; isAdmin?: boolean }>;
+  orphanRefs: AccountCleanupOrphanRef[];
+}): Promise<{
+  deletedCloudUids: string[];
+  deletedEmails: string[];
+  deletedOrphanDocs: number;
+  skipped: Array<{ label: string; reason: string }>;
+  errors: string[];
+}> {
+  const deletedCloudUids: string[] = [];
+  const deletedEmails: string[] = [];
+  let deletedOrphanDocs = 0;
+  const skipped: Array<{ label: string; reason: string }> = [];
+  const errors: string[] = [];
+
+  if (!(await isCurrentUserCloudAdmin())) {
+    return {
+      deletedCloudUids,
+      deletedEmails,
+      deletedOrphanDocs,
+      skipped,
+      errors: ['Cloud administrator verification required to purge Firestore records.'],
+    };
+  }
+
+  const selfUid = auth.currentUser?.uid || '';
+
+  for (const acct of params.accounts) {
+    const email = clampStr(acct.email || '', 180).toLowerCase();
+    const uid = clampStr(acct.uid || '', 128);
+    if (email === MAIN_ADMIN_EMAIL) {
+      skipped.push({ label: email, reason: 'Main admin is protected' });
+      continue;
+    }
+    if (selfUid && uid === selfUid) {
+      skipped.push({ label: email || uid, reason: 'Cannot delete your own active account' });
+      continue;
+    }
+    if (acct.role === 'teacher' || acct.isAdmin) {
+      skipped.push({ label: email || uid, reason: 'Teacher/admin accounts are protected' });
+      continue;
+    }
+    try {
+      if (email) {
+        await deleteCloudUserAsAdmin(email, uid || undefined);
+        deletedEmails.push(email);
+        if (uid) deletedCloudUids.push(uid);
+      } else if (uid && VALID_ID_REGEX.test(uid)) {
+        await writeCloudAccountRevocation('', uid, 'account_deleted').catch(() => {});
+        await deleteDoc(doc(db, 'leaderboard_entries', uid)).catch(() => {});
+        await deleteDoc(doc(db, 'peer_presence', uid)).catch(() => {});
+        await deleteCloudFcmTokensForUid(uid).catch(() => {});
+        await deleteDoc(doc(db, 'users', uid));
+        deletedCloudUids.push(uid);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      errors.push(`${email || uid}: ${msg}`);
+      recordCloudError('cleanup_purge_account', err);
+    }
+  }
+
+  for (const ref of params.orphanRefs) {
+    if (!ref.docId || !VALID_ID_REGEX.test(ref.docId)) continue;
+    if (ref.email && ref.email.toLowerCase() === MAIN_ADMIN_EMAIL) {
+      skipped.push({ label: `${ref.collection}/${ref.docId}`, reason: 'Main admin is protected' });
+      continue;
+    }
+    if (selfUid && ref.uid === selfUid) {
+      skipped.push({
+        label: `${ref.collection}/${ref.docId}`,
+        reason: 'Belongs to your active admin account',
+      });
+      continue;
+    }
+    try {
+      await deleteDoc(doc(db, ref.collection, ref.docId));
+      deletedOrphanDocs += 1;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      errors.push(`${ref.collection}/${ref.docId}: ${msg}`);
+      recordCloudError('cleanup_purge_orphan', err);
+    }
+  }
+
+  return { deletedCloudUids, deletedEmails, deletedOrphanDocs, skipped, errors };
+}
+
 

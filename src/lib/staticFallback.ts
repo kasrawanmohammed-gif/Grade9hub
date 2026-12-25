@@ -59,6 +59,7 @@ import {
   createCloudAnnouncement,
   deleteCloudAnnouncement,
   deleteCloudDirectMessage,
+  CLOUD_FIREBASE_AUTH_DELETION_NOTE,
   deleteCloudUserAsAdmin,
   encodeFileForFirestoreAttachment,
   fetchCloudAnnouncements,
@@ -4681,6 +4682,66 @@ async function triggerVercelPushSend(payload: Record<string, unknown>): Promise<
       await deleteCloudUserAsAdmin(target.email, target.cloudUid).catch(() => {});
     }
     return { ok: true, deletedUserId: targetId };
+  }
+
+  if (pathname === '/api/admin/cleanup/audit' && method === 'POST') {
+    if (!isPrivilegedCachedUser()) {
+      throw new StaticFallbackHttpError('Administrator privileges required.', 403);
+    }
+    const rawDays = Number(body?.inactiveDays);
+    const inactiveDays = Number.isFinite(rawDays)
+      ? Math.min(365, Math.max(7, Math.floor(rawDays)))
+      : 60;
+    // In cloud/static mode, Firestore audit & orphan discovery run directly in AccountCleanupPanel.
+    return {
+      generatedAt: new Date().toISOString(),
+      inactiveDaysThreshold: inactiveDays,
+      summary: {
+        totalScanned: 0,
+        protectedCount: 0,
+        duplicateOrOrphanedCount: 0,
+        inactiveCount: 0,
+        sqliteTotal: 0,
+        firestoreTotal: 0,
+        orphanDocsByCollection: {
+          leaderboard_entries: 0,
+          peer_presence: 0,
+          fcm_tokens: 0,
+          school_accounts: 0,
+        },
+        totalOrphanDocs: 0,
+      },
+      items: [],
+      orphanRefs: [],
+      backupAvailable: false,
+      firebaseAuthNote: CLOUD_FIREBASE_AUTH_DELETION_NOTE,
+    };
+  }
+
+  if (pathname === '/api/admin/cleanup/purge' && method === 'POST') {
+    if (!isPrivilegedCachedUser()) {
+      throw new StaticFallbackHttpError('Administrator privileges required.', 403);
+    }
+    const confirmationText = String(body?.confirmationText || '').trim().toUpperCase();
+    if (confirmationText !== 'PURGE') {
+      throw new StaticFallbackHttpError(
+        'Explicit confirmation required. Please type PURGE to proceed.',
+        400
+      );
+    }
+    // Disk backups in data/backups/ and SQLite rows only exist when the live Express server is active.
+    return {
+      ok: true,
+      backupDbFile: null,
+      backupJsonFile: null,
+      deletedSqliteIds: [],
+      deletedCloudUids: [],
+      deletedEmails: [],
+      deletedOrphanDocs: 0,
+      skipped: [],
+      errors: [],
+      firebaseAuthNote: CLOUD_FIREBASE_AUTH_DELETION_NOTE,
+    };
   }
 
   if (pathname === '/api/admin/dashboard' && method === 'GET') {
