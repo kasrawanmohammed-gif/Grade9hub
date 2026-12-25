@@ -158,6 +158,20 @@ export function buildNotificationTagAliases(opts: {
   return Array.from(aliases);
 }
 
+function postMarkTagSeenToSw(aliases: string[]): void {
+  if (!aliases.length || typeof navigator === 'undefined') return;
+  try {
+    if ('serviceWorker' in navigator && navigator.serviceWorker.controller) {
+      navigator.serviceWorker.controller.postMessage({
+        type: 'MARK_TAG_SEEN',
+        aliases: aliases.slice(0, 12),
+      });
+    }
+  } catch {
+    // ignore SW postMessage error
+  }
+}
+
 export function markNotificationTagSeen(tag: string): void {
   if (isGenericTag(tag)) return;
   hydrateSessionTagsOnce();
@@ -165,6 +179,7 @@ export function markNotificationTagSeen(tag: string): void {
   pruneExpiredTags(now);
   recentAlertTags.set(tag, now);
   persistSessionTags();
+  postMarkTagSeenToSw([tag]);
 }
 
 export function markNotificationAliasesSeen(opts: {
@@ -182,6 +197,7 @@ export function markNotificationAliasesSeen(opts: {
     recentAlertTags.set(alias, now);
   }
   persistSessionTags();
+  postMarkTagSeenToSw(aliases);
 }
 
 export function shouldSuppressDuplicateTag(tag: string): boolean {

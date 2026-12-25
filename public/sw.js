@@ -68,9 +68,101 @@ self.addEventListener('fetch', (event) => {
   }
 });
 
+var SW_TAG_DEDUPE_MS = 90000;
+var recentSwPushTags = new Map();
+
+function isGenericSwTag(tag) {
+  return (
+    !tag ||
+    tag === 'grade9hub-notification' ||
+    tag === 'grade9hub-announcement' ||
+    tag === 'grade9hub-reply' ||
+    tag === 'grade9hub-material' ||
+    tag === 'grade9hub-question' ||
+    tag === 'grade9hub-chapter' ||
+    tag === 'grade9hub-test'
+  );
+}
+
+function pruneSwTags(now) {
+  recentSwPushTags.forEach(function (ts, key) {
+    if (now - ts > SW_TAG_DEDUPE_MS) recentSwPushTags.delete(key);
+  });
+}
+
+function normalizeSwTag(raw) {
+  var t = typeof raw === 'string' ? raw.trim() : '';
+  return t.startsWith('grade9hub-ann-')
+    ? 'grade9hub-announcement-' + t.slice('grade9hub-ann-'.length)
+    : t;
+}
+
+function buildSwTagAliases(tag, data) {
+  var aliases = new Set();
+  var normalized = normalizeSwTag(tag);
+  if (!isGenericSwTag(normalized)) aliases.add(normalized);
+  var annId = Number(data && data.announcementId);
+  if (Number.isFinite(annId) && annId > 0) aliases.add('grade9hub-announcement-' + annId);
+  var notifId = Number(data && data.notificationId);
+  if (Number.isFinite(notifId) && notifId > 0) aliases.add('grade9hub-notif-' + notifId);
+  var peerId = Number(data && data.peerId);
+  if (Number.isFinite(peerId) && peerId > 0) aliases.add('grade9hub-dm-' + peerId);
+  return Array.from(aliases);
+}
+
+function markSwAliasesSeen(aliases) {
+  var now = Date.now();
+  pruneSwTags(now);
+  for (var i = 0; i < aliases.length; i += 1) {
+    var normalized = normalizeSwTag(aliases[i]);
+    if (!isGenericSwTag(normalized)) {
+      recentSwPushTags.set(normalized, now);
+    }
+  }
+}
+
+function checkAndMarkSwTag(tag, data) {
+  var aliases = buildSwTagAliases(tag, data);
+  if (aliases.length === 0) return false;
+  var now = Date.now();
+  pruneSwTags(now);
+  var alreadySeen = aliases.some(function (alias) {
+    var prev = recentSwPushTags.get(alias);
+    return Boolean(prev && now - prev <= SW_TAG_DEDUPE_MS);
+  });
+  for (var i = 0; i < aliases.length; i += 1) {
+    recentSwPushTags.set(aliases[i], now);
+  }
+  return alreadySeen;
+}
+
+function applySwAppBadge(count) {
+  try {
+    var nav = self.navigator;
+    if (typeof count === 'number' && Number.isFinite(count)) {
+      var safe = Math.max(0, Math.floor(count));
+      if (safe > 0 && typeof nav.setAppBadge === 'function') {
+        nav.setAppBadge(safe).catch(function () {});
+      } else if (safe === 0 && typeof nav.clearAppBadge === 'function') {
+        nav.clearAppBadge().catch(function () {});
+      }
+    } else if (typeof nav.setAppBadge === 'function') {
+      nav.setAppBadge().catch(function () {});
+    }
+  } catch {
+    // ignore unsupported Badging API errors
+  }
+}
+
 self.addEventListener('message', (event) => {
-  if (event.data && event.data.type === 'SKIP_WAITING') {
+  var msg = event.data;
+  if (!msg) return;
+  if (msg.type === 'SKIP_WAITING') {
     event.waitUntil(self.skipWaiting());
+  } else if (msg.type === 'SET_APP_BADGE') {
+    applySwAppBadge(typeof msg.count === 'number' ? msg.count : 0);
+  } else if (msg.type === 'MARK_TAG_SEEN' && Array.isArray(msg.aliases)) {
+    markSwAliasesSeen(msg.aliases.slice(0, 12));
   }
 });
 
@@ -234,21 +326,30 @@ self.addEventListener('push', (event) => {
         }
       }
 
-      const safeTag = String(payload.tag || 'grade9hub-notification-' + deliveredAtMs).slice(0, 120);
+      const safeTag = normalizeSwTag(payload.tag || 'grade9hub-notification-' + deliveredAtMs).slice(0, 120);
       const safeTab = typeof payload.tab === 'string' && payload.tab ? payload.tab : 'notifications';
       const safeUrl =
         typeof payload.url === 'string' && payload.url.startsWith('/')
           ? payload.url
           : '/?tab=' + encodeURIComponent(safeTab);
+      const isDuplicateSwTag = checkAndMarkSwTag(safeTag, payload.data);
+      const rawUnreadBadge = payload.data && payload.data.unreadCount;
+      const parsedUnreadBadge =
+        rawUnreadBadge !== undefined ? Number(rawUnreadBadge) : undefined;
+      if (parsedUnreadBadge !== undefined && Number.isFinite(parsedUnreadBadge)) {
+        applySwAppBadge(parsedUnreadBadge);
+      } else if (!isDuplicateSwTag) {
+        applySwAppBadge();
+      }
 
       const notificationOptions = {
         body: payload.body || 'You have a new update.',
         icon: sanitizeNotificationIcon(payload.icon),
         badge: sanitizeNotificationIcon(payload.badge),
         tag: safeTag,
-        renotify: payload.renotify !== false,
-        silent: false,
-        vibrate: [180, 90, 180],
+        renotify: isDuplicateSwTag ? false : payload.renotify !== false,
+        silent: isDuplicateSwTag,
+        vibrate: isDuplicateSwTag ? undefined : [180, 90, 180],
         dir: payload.dir || (payload.lang === 'ku' || payload.lang === 'ar' ? 'rtl' : 'ltr'),
         lang: payload.lang || 'en',
         timestamp: typeof payload.timestamp === 'number' ? payload.timestamp : deliveredAtMs,
@@ -308,8 +409,20 @@ self.addEventListener('notificationclick', (event) => {
   event.notification.close();
   const notifData = event.notification.data || {};
   const rawUrl = typeof notifData.url === 'string' && notifData.url ? notifData.url : '/';
-  const fullTargetUrl = new URL(rawUrl, self.location.origin);
   const tabFromData = typeof notifData.tab === 'string' && notifData.tab ? notifData.tab : '';
+  let fullTargetUrl;
+  try {
+    const candidate = new URL(rawUrl, self.location.origin);
+    fullTargetUrl =
+      candidate.origin === self.location.origin
+        ? candidate
+        : new URL('/?tab=' + encodeURIComponent(tabFromData || 'notifications'), self.location.origin);
+  } catch {
+    fullTargetUrl = new URL(
+      '/?tab=' + encodeURIComponent(tabFromData || 'notifications'),
+      self.location.origin
+    );
+  }
   const tab = fullTargetUrl.searchParams.get('tab') || tabFromData || 'notifications';
   if (!fullTargetUrl.searchParams.get('tab')) {
     fullTargetUrl.searchParams.set('tab', tab);
@@ -379,6 +492,9 @@ self.addEventListener('notificationclick', (event) => {
     announcementId:
       fullTargetUrl.searchParams.get('announcementId') ||
       (notifData.announcementId !== undefined ? String(notifData.announcementId) : undefined),
+    chapter:
+      fullTargetUrl.searchParams.get('chapter') ||
+      (notifData.chapter !== undefined ? String(notifData.chapter) : undefined),
     postId:
       fullTargetUrl.searchParams.get('postId') ||
       (notifData.postId !== undefined ? String(notifData.postId) : undefined),

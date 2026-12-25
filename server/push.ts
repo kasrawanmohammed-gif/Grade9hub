@@ -285,13 +285,22 @@ function isUnregisteredPushError(err: unknown): boolean {
   );
 }
 
+export interface PushDeliveryErrorDetail {
+  host: string;
+  statusCode?: number;
+  message: string;
+  unregistered: boolean;
+}
+
 export interface PushDeliveryResult {
+  targetCount: number;
   sent: number;
   failed: number;
   removed: number;
   createdAtMs: number;
   dispatchedAtMs: number;
   dispatchLatencyMs: number;
+  errors: PushDeliveryErrorDetail[];
 }
 
 function emptyDeliveryResult(payloadOrFactory?: PushPayload | LocalizedPushFactory): PushDeliveryResult {
@@ -301,12 +310,14 @@ function emptyDeliveryResult(payloadOrFactory?: PushPayload | LocalizedPushFacto
       ? parseTimestampMs(payloadOrFactory.createdAtMs) || now
       : now;
   return {
+    targetCount: 0,
     sent: 0,
     failed: 0,
     removed: 0,
     createdAtMs,
     dispatchedAtMs: now,
     dispatchLatencyMs: Math.max(0, now - createdAtMs),
+    errors: [],
   };
 }
 
@@ -323,6 +334,7 @@ async function deliverToRows(
   let sent = 0;
   let failed = 0;
   const staleIds: number[] = [];
+  const errors: PushDeliveryErrorDetail[] = [];
 
   // Pre-serialize once per language for sub-millisecond O(L) payload construction
   const wireByLang = new Map<PushLang, string>();
@@ -364,15 +376,21 @@ async function deliverToRows(
         } catch {
           // ignore invalid URL
         }
+        const shortMsg = String(pushErr?.message || 'Push delivery failed').slice(0, 140);
+        const unregistered = isUnregisteredPushError(err);
         console.warn(
-          `[server/push] delivery failed host=${endpointHost} status=${pushErr?.statusCode ?? 'err'} msg=${String(
-            pushErr?.message || ''
-          ).slice(0, 120)}`
+          `[server/push] delivery failed host=${endpointHost} status=${pushErr?.statusCode ?? 'err'} msg=${shortMsg}`
         );
         return {
           ok: false as const,
           id: sub.id,
-          unregistered: isUnregisteredPushError(err),
+          unregistered,
+          detail: {
+            host: endpointHost,
+            ...(typeof pushErr?.statusCode === 'number' ? { statusCode: pushErr.statusCode } : {}),
+            message: shortMsg,
+            unregistered,
+          } as PushDeliveryErrorDetail,
         };
       }
     })
@@ -384,12 +402,18 @@ async function deliverToRows(
         sent += 1;
       } else {
         failed += 1;
+        errors.push(r.value.detail);
         if (r.value.unregistered) {
           staleIds.push(r.value.id);
         }
       }
     } else {
       failed += 1;
+      errors.push({
+        host: 'unknown',
+        message: r.reason instanceof Error ? r.reason.message.slice(0, 140) : 'Unhandled delivery error',
+        unregistered: false,
+      });
     }
   }
 
@@ -414,12 +438,14 @@ async function deliverToRows(
   );
 
   return {
+    targetCount: subs.length,
     sent,
     failed,
     removed,
     createdAtMs: baseCreatedAtMs,
     dispatchedAtMs: finishedAtMs,
     dispatchLatencyMs,
+    errors: errors.slice(0, 10),
   };
 }
 

@@ -1196,6 +1196,7 @@ export default function App() {
               });
               void showDeviceScreenNotification(notifTitle, (p.content || '').slice(0, 140), {
                 tag: canonicalTag,
+                announcementId: p.id,
                 tab: 'home',
                 url: p.id ? `/?tab=home&announcementId=${p.id}` : '/?tab=home',
                 createdAtMs: p.createdAtMs || (p.created_at ? Date.parse(p.created_at) : undefined),
@@ -2623,6 +2624,26 @@ export default function App() {
                   onOpenStudentChat={(studentId) => {
                     setInitialStudentChatId(studentId);
                     navigateTo('ask-teacher');
+                  }}
+                  pushDiagnostics={{
+                    supported: push.supported,
+                    permission: push.permission,
+                    isSubscribed: push.isSubscribed,
+                    subscriptionCount: push.subscriptionCount,
+                    swState: push.swState,
+                    vapidMissing: push.vapidMissing,
+                    serverVapidSource: push.serverVapidSource,
+                    fcmDiagnostic: push.fcmDiagnostic,
+                    busy: push.busy,
+                    testBusy: push.testBusy,
+                    error: push.error,
+                    lastTestDiagnostic: push.lastTestDiagnostic,
+                    onEnablePush: () => push.subscribe(),
+                    onSendTestPush: () => push.sendTestPush(),
+                    onRefresh: async () => {
+                      push.refreshStatus();
+                      await push.forceRefreshFcmToken();
+                    },
                   }}
                 />
               )}

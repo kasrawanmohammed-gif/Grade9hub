@@ -23,6 +23,25 @@ const FCM_TOKEN_HASH_KEY = 'grade9hub_fcm_token_hash_v1';
 const FCM_TOKEN_REFRESH_AT_KEY = 'grade9hub_fcm_token_refresh_at_v1';
 const FCM_TOKEN_REFRESH_TTL_MS = 24 * 60 * 60 * 1000;
 
+export type FcmRegistrationState =
+  | 'idle'
+  | 'registered'
+  | 'unsupported'
+  | 'permission_needed'
+  | 'auth_needed'
+  | 'missing_vapid'
+  | 'error';
+
+export interface FcmRegistrationDiagnostic {
+  state: FcmRegistrationState;
+  tokenPreview: string | null;
+  docId: string | null;
+  platform: string;
+  vapidSource: 'firebase-env' | 'server-vapid' | 'missing';
+  lastAttemptAtMs: number;
+  lastError: string | null;
+}
+
 export interface ForegroundFcmPayload {
   title: string;
   body: string;
@@ -42,6 +61,37 @@ export interface ForegroundFcmPayload {
 }
 
 let cachedMessaging: Messaging | null | undefined;
+let lastFcmDiagnostic: FcmRegistrationDiagnostic = {
+  state: 'idle',
+  tokenPreview: null,
+  docId: null,
+  platform: 'web',
+  vapidSource: 'missing',
+  lastAttemptAtMs: 0,
+  lastError: null,
+};
+
+function maskTokenPreview(token: string): string {
+  const clean = token.trim();
+  if (!clean) return '';
+  if (clean.length <= 16) return `${clean.slice(0, 4)}…${clean.slice(-3)}`;
+  return `${clean.slice(0, 8)}…${clean.slice(-6)}`;
+}
+
+function updateFcmDiagnostic(
+  patch: Partial<FcmRegistrationDiagnostic>
+): FcmRegistrationDiagnostic {
+  lastFcmDiagnostic = {
+    ...lastFcmDiagnostic,
+    ...patch,
+    lastAttemptAtMs: Date.now(),
+  };
+  return lastFcmDiagnostic;
+}
+
+export function getFcmDiagnostics(): FcmRegistrationDiagnostic {
+  return { ...lastFcmDiagnostic };
+}
 
 function detectPlatformLabel(): string {
   try {
@@ -173,28 +223,79 @@ async function pruneSavedFcmTokenDoc(): Promise<void> {
 
 export async function registerFcmTokenForCurrentUser(params: {
   vapidKey: string;
+  vapidSource?: 'firebase-env' | 'server-vapid';
   serviceWorkerRegistration: ServiceWorkerRegistration;
   role: 'student' | 'teacher';
   lang: 'en' | 'ku' | 'ar';
   notificationsEnabled: boolean;
   forceRefresh?: boolean;
 }): Promise<string | null> {
-  if (!params.vapidKey || !params.serviceWorkerRegistration || !hasSafePushBrowserApis()) {
+  const platform = detectPlatformLabel().slice(0, 40);
+  const resolvedVapidSource: 'firebase-env' | 'server-vapid' | 'missing' = params.vapidKey
+    ? params.vapidSource || 'server-vapid'
+    : 'missing';
+
+  if (!params.vapidKey) {
+    updateFcmDiagnostic({
+      state: 'missing_vapid',
+      platform,
+      vapidSource: 'missing',
+      lastError: 'Missing VAPID public key (configure VITE_FIREBASE_VAPID_KEY or server VAPID keys).',
+    });
+    return null;
+  }
+  if (!params.serviceWorkerRegistration || !hasSafePushBrowserApis()) {
+    updateFcmDiagnostic({
+      state: 'unsupported',
+      platform,
+      vapidSource: resolvedVapidSource,
+      lastError: !params.serviceWorkerRegistration
+        ? 'Service Worker registration is not active.'
+        : 'Browser does not support Web Push / Notification / Service Worker APIs.',
+    });
     return null;
   }
   try {
-    if (window.Notification.permission !== 'granted') return null;
+    if (window.Notification.permission !== 'granted') {
+      updateFcmDiagnostic({
+        state: 'permission_needed',
+        platform,
+        vapidSource: resolvedVapidSource,
+        lastError: `Notification permission is "${window.Notification.permission}".`,
+      });
+      return null;
+    }
   } catch {
+    updateFcmDiagnostic({
+      state: 'unsupported',
+      platform,
+      vapidSource: resolvedVapidSource,
+      lastError: 'Notification permission API is unavailable.',
+    });
     return null;
   }
 
   const fbUser = auth.currentUser;
   if (!isTrustedCloudAuthUser(fbUser)) {
+    updateFcmDiagnostic({
+      state: 'auth_needed',
+      platform,
+      vapidSource: resolvedVapidSource,
+      lastError: 'Sign in with a verified Firebase account to sync FCM tokens.',
+    });
     return null;
   }
 
   const messaging = await getSafeMessagingInstance();
-  if (!messaging) return null;
+  if (!messaging) {
+    updateFcmDiagnostic({
+      state: 'unsupported',
+      platform,
+      vapidSource: resolvedVapidSource,
+      lastError: 'Firebase Cloud Messaging is not supported in this browser context.',
+    });
+    return null;
+  }
 
   let token = '';
   try {
@@ -203,14 +304,35 @@ export async function registerFcmTokenForCurrentUser(params: {
       serviceWorkerRegistration: params.serviceWorkerRegistration,
     });
   } catch (err) {
+    const code =
+      typeof (err as { code?: unknown })?.code === 'string'
+        ? (err as { code: string }).code
+        : '';
+    const msg = err instanceof Error ? err.message : String(err || 'getToken failed');
     if (isInvalidFcmTokenError(err)) {
       await pruneSavedFcmTokenDoc();
     }
+    updateFcmDiagnostic({
+      state: 'error',
+      tokenPreview: null,
+      docId: null,
+      platform,
+      vapidSource: resolvedVapidSource,
+      lastError: `${code ? `${code}: ` : ''}${msg.slice(0, 180)}`,
+    });
     // Non-fatal: iOS WebKit / strict browsers may reject getToken when standard PushManager still works
     return null;
   }
 
   if (!token || token.length < 16 || token.length > 512) {
+    updateFcmDiagnostic({
+      state: 'error',
+      tokenPreview: null,
+      docId: null,
+      platform,
+      vapidSource: resolvedVapidSource,
+      lastError: 'FCM returned an empty or invalid registration token.',
+    });
     return null;
   }
 
@@ -227,12 +349,19 @@ export async function registerFcmTokenForCurrentUser(params: {
     isFresh &&
     verifiedFcmTokensThisSession.has(sig)
   ) {
+    updateFcmDiagnostic({
+      state: 'registered',
+      tokenPreview: maskTokenPreview(token),
+      docId: prevHash,
+      platform,
+      vapidSource: resolvedVapidSource,
+      lastError: null,
+    });
     return token;
   }
 
   const tokenHash = await computeFcmTokenDocId(token);
   const tokenRef = doc(db, 'fcm_tokens', tokenHash);
-  const platform = detectPlatformLabel().slice(0, 40);
   const safeRole = params.role === 'teacher' ? 'teacher' : 'student';
   const safeLang = params.lang === 'ku' || params.lang === 'ar' ? params.lang : 'en';
 
@@ -286,12 +415,37 @@ export async function registerFcmTokenForCurrentUser(params: {
     safeWriteLocal(FCM_TOKEN_SIG_KEY, sig);
     safeWriteLocal(FCM_TOKEN_HASH_KEY, tokenHash);
     safeWriteLocal(FCM_TOKEN_REFRESH_AT_KEY, String(Date.now()));
+    updateFcmDiagnostic({
+      state: 'registered',
+      tokenPreview: maskTokenPreview(token),
+      docId: tokenHash,
+      platform,
+      vapidSource: resolvedVapidSource,
+      lastError: null,
+    });
     return token;
   } catch (err) {
     if (isInvalidFcmTokenError(err)) {
       await pruneSavedFcmTokenDoc();
+      updateFcmDiagnostic({
+        state: 'error',
+        tokenPreview: null,
+        docId: null,
+        platform,
+        vapidSource: resolvedVapidSource,
+        lastError: 'FCM token expired or was unregistered; pruned stale Firestore record.',
+      });
       return null;
     }
+    const errMsg = err instanceof Error ? err.message : String(err || 'Firestore write failed');
+    updateFcmDiagnostic({
+      state: 'error',
+      tokenPreview: maskTokenPreview(token),
+      docId: tokenHash,
+      platform,
+      vapidSource: resolvedVapidSource,
+      lastError: `Firestore fcm_tokens write failed: ${errMsg.slice(0, 160)}`,
+    });
     try {
       handleFirestoreError(err, OperationType.WRITE, `fcm_tokens/${tokenHash}`);
     } catch {
@@ -312,6 +466,12 @@ export async function unregisterFcmToken(): Promise<void> {
   }
 
   await pruneSavedFcmTokenDoc();
+  updateFcmDiagnostic({
+    state: 'idle',
+    tokenPreview: null,
+    docId: null,
+    lastError: null,
+  });
 }
 
 function normalizeFcmPayload(payload: MessagePayload): ForegroundFcmPayload | null {

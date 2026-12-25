@@ -3348,6 +3348,18 @@ async function triggerVercelPushSend(payload: Record<string, unknown>): Promise<
       persistence: 'none',
     };
   }
+  if (pathname === '/api/push/test') {
+    return {
+      ok: false,
+      sent: 0,
+      failed: 0,
+      removed: 0,
+      targetCount: 0,
+      errors: [],
+      error:
+        'Background Web Push sending requires the live backend server. In-app realtime Firestore alerts remain active.',
+    };
+  }
   if (pathname.startsWith('/api/push/')) {
     return { ok: true };
   }

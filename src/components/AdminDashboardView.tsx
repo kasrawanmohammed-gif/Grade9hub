@@ -57,6 +57,9 @@ import {
   purgeDeletedAccountsFromLocalCache,
 } from '../lib/dataSync';
 import { AccountCleanupPanel } from './AccountCleanupPanel';
+import { PushDiagnosticsCard } from './PushDiagnosticsCard';
+import type { FcmRegistrationDiagnostic } from '../lib/fcmClient';
+import type { PushTestDiagnosticResult } from '../hooks/usePushNotifications';
 import { syncAdminVaultWithStoredKey, syncSessionBoundVault } from '../lib/recoveryVault';
 import { useLanguage } from '../contexts/LanguageContext';
 import { formatMsg } from '../i18n/translations';
@@ -135,6 +138,23 @@ interface AdminDashboardViewProps {
   onNavigate: (tab: TabId) => void;
   onSelectChapter: (chapterNumber: number | 'all') => void;
   onOpenStudentChat: (studentId: number) => void;
+  pushDiagnostics?: {
+    supported: boolean;
+    permission: NotificationPermission;
+    isSubscribed: boolean;
+    subscriptionCount: number;
+    swState: 'unknown' | 'active' | 'missing';
+    vapidMissing: boolean;
+    serverVapidSource: string | null;
+    fcmDiagnostic: FcmRegistrationDiagnostic;
+    busy: boolean;
+    testBusy: boolean;
+    error: string | null;
+    lastTestDiagnostic: PushTestDiagnosticResult | null;
+    onEnablePush: () => Promise<boolean>;
+    onSendTestPush: () => Promise<boolean>;
+    onRefresh: () => Promise<void>;
+  };
 }
 
 type SearchScopeFilter = 'all' | 'students' | 'questions' | 'chapters' | 'messages';
@@ -308,6 +328,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   onNavigate,
   onSelectChapter,
   onOpenStudentChat,
+  pushDiagnostics,
 }) => {
   const { language, t, dir } = useLanguage();
   const searchInputRef = useRef<HTMLInputElement | null>(null);
@@ -2845,38 +2866,44 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
 
         {/* Sub-Tab 1: Community Overview KPIs */}
         {monitoringTab === 'overview' && (
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
-            {[
-              { label: t.admin.statPosts, value: communityOverview?.postsCount ?? 0 },
-              { label: t.admin.statComments, value: communityOverview?.commentsCount ?? 0 },
-              { label: t.admin.statReactions, value: communityOverview?.reactionsCount ?? 0 },
-              { label: t.admin.statPrivateDms, value: communityOverview?.dmCount ?? 0 },
-              { label: t.admin.statGroups, value: communityOverview?.groupCount ?? 0 },
-              { label: t.admin.statGroupMsgs, value: communityOverview?.groupMsgCount ?? 0 },
-              {
-                label: t.admin.statOpenReports,
-                value: communityOverview?.openReportsCount ?? 0,
-                danger: (communityOverview?.openReportsCount ?? 0) > 0,
-              },
-              {
-                label: t.admin.statRestrictedUsers,
-                value: communityOverview?.restrictedCount ?? 0,
-              },
-            ].map((kpi) => (
-              <div
-                key={kpi.label}
-                className="rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] p-4"
-              >
-                <p className="text-[#57534E]">{kpi.label}</p>
-                <p
-                  className={`mt-1 text-2xl font-bold tabular-nums ${
-                    kpi.danger ? 'text-[#DC2626]' : 'text-[#6B1118]'
-                  }`}
+          <div className="space-y-4">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+              {[
+                { label: t.admin.statPosts, value: communityOverview?.postsCount ?? 0 },
+                { label: t.admin.statComments, value: communityOverview?.commentsCount ?? 0 },
+                { label: t.admin.statReactions, value: communityOverview?.reactionsCount ?? 0 },
+                { label: t.admin.statPrivateDms, value: communityOverview?.dmCount ?? 0 },
+                { label: t.admin.statGroups, value: communityOverview?.groupCount ?? 0 },
+                { label: t.admin.statGroupMsgs, value: communityOverview?.groupMsgCount ?? 0 },
+                {
+                  label: t.admin.statOpenReports,
+                  value: communityOverview?.openReportsCount ?? 0,
+                  danger: (communityOverview?.openReportsCount ?? 0) > 0,
+                },
+                {
+                  label: t.admin.statRestrictedUsers,
+                  value: communityOverview?.restrictedCount ?? 0,
+                },
+              ].map((kpi) => (
+                <div
+                  key={kpi.label}
+                  className="rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] p-4"
                 >
-                  {kpi.value}
-                </p>
-              </div>
-            ))}
+                  <p className="text-[#57534E]">{kpi.label}</p>
+                  <p
+                    className={`mt-1 text-2xl font-bold tabular-nums ${
+                      kpi.danger ? 'text-[#DC2626]' : 'text-[#6B1118]'
+                    }`}
+                  >
+                    {kpi.value}
+                  </p>
+                </div>
+              ))}
+            </div>
+
+            {pushDiagnostics && (
+              <PushDiagnosticsCard lang={language} {...pushDiagnostics} />
+            )}
           </div>
         )}
 

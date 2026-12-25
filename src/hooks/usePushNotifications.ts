@@ -2,12 +2,38 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { AppLanguage } from '../i18n/translations';
 import { apiFetch } from '../lib/api';
 import {
+  type FcmRegistrationDiagnostic,
   type ForegroundFcmPayload,
+  getFcmDiagnostics,
   registerFcmTokenForCurrentUser,
   subscribeForegroundFcmMessages,
   unregisterFcmToken,
 } from '../lib/fcmClient';
 import { ensureServiceWorkerActive } from '../utils/serviceWorker';
+
+export interface PushTestDiagnosticError {
+  host: string;
+  statusCode?: number;
+  message: string;
+  unregistered?: boolean;
+}
+
+export interface PushTestDiagnosticResult {
+  ok: boolean;
+  message: string;
+  sent: number;
+  failed: number;
+  removed: number;
+  targetCount: number;
+  storedSubscriptions?: number;
+  notificationsEnabled?: boolean;
+  vapidSource?: string;
+  dispatchLatencyMs?: number;
+  errors: PushTestDiagnosticError[];
+  permission: NotificationPermission | 'unsupported';
+  fcmState: FcmRegistrationDiagnostic['state'];
+  checkedAtIso: string;
+}
 
 export type PushUnsupportedReason = 'ios_home_screen' | 'unsupported' | 'vapid_missing' | null;
 
@@ -53,6 +79,14 @@ function cleanClientVapidKey(raw: unknown): string {
 function getBuildTimeVapidPublicKey(): string {
   try {
     return cleanClientVapidKey(import.meta.env?.VITE_VAPID_PUBLIC_KEY);
+  } catch {
+    return '';
+  }
+}
+
+function getBuildTimeFirebaseFcmVapidKey(): string {
+  try {
+    return cleanClientVapidKey(import.meta.env?.VITE_FIREBASE_VAPID_KEY);
   } catch {
     return '';
   }
@@ -171,6 +205,14 @@ export function usePushNotifications({
   const [error, setError] = useState<string | null>(null);
   const [testBusy, setTestBusy] = useState(false);
   const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
+  const [lastTestDiagnostic, setLastTestDiagnostic] = useState<PushTestDiagnosticResult | null>(
+    null
+  );
+  const [fcmDiagnostic, setFcmDiagnostic] = useState<FcmRegistrationDiagnostic>(() =>
+    getFcmDiagnostics()
+  );
+  const [swState, setSwState] = useState<'unknown' | 'active' | 'missing'>('unknown');
+  const [serverVapidSource, setServerVapidSource] = useState<string | null>(null);
   const lastSyncSigRef = useRef('');
   const lastServerVerifyRef = useRef<{ sig: string; atMs: number } | null>(null);
   const autoResubscribeAttemptedRef = useRef(false);
@@ -321,7 +363,12 @@ export function usePushNotifications({
           setVapidMissingDetails(null);
         }
 
-        if (!reg?.pushManager) return;
+        if (!reg?.pushManager) {
+          setSwState('missing');
+          setFcmDiagnostic(getFcmDiagnostics());
+          return;
+        }
+        setSwState(reg.active ? 'active' : 'missing');
         let sub = await reg.pushManager.getSubscription().catch(() => null);
 
         let grantedNow = false;
@@ -375,6 +422,7 @@ export function usePushNotifications({
             try {
               const status = await apiFetch<{
                 configured?: boolean;
+                vapidSource?: string;
                 subscriptionCount?: number;
                 currentEndpointRegistered?: boolean;
                 persistence?: string;
@@ -383,6 +431,9 @@ export function usePushNotifications({
               });
               if (typeof status?.subscriptionCount === 'number') {
                 setSubscriptionCount(status.subscriptionCount);
+              }
+              if (typeof status?.vapidSource === 'string' && status.vapidSource) {
+                setServerVapidSource(status.vapidSource);
               }
               if (status && status.persistence !== 'none' && !status.currentEndpointRegistered) {
                 needsServerSync = true;
@@ -406,13 +457,19 @@ export function usePushNotifications({
             lastSyncSigRef.current = sig;
           }
 
+          const firebaseVapidKey = getBuildTimeFirebaseFcmVapidKey();
           void registerFcmTokenForCurrentUser({
-            vapidKey: vapidInfo.publicKey,
+            vapidKey: firebaseVapidKey || vapidInfo.publicKey,
+            vapidSource: firebaseVapidKey ? 'firebase-env' : 'server-vapid',
             serviceWorkerRegistration: reg,
             role: userRole,
             lang: language,
             notificationsEnabled: userNotificationsEnabled,
+          }).finally(() => {
+            setFcmDiagnostic(getFcmDiagnostics());
           });
+        } else {
+          setFcmDiagnostic(getFcmDiagnostics());
         }
       })();
     } else if (!isAuthenticated) {
@@ -420,6 +477,10 @@ export function usePushNotifications({
       setVapidMissing(false);
       setVapidMissingDetails(null);
       setSubscriptionCount(0);
+      setSwState('unknown');
+      setServerVapidSource(null);
+      setLastTestDiagnostic(null);
+      setFcmDiagnostic(getFcmDiagnostics());
       lastSyncSigRef.current = '';
       lastServerVerifyRef.current = null;
       autoResubscribeAttemptedRef.current = false;
@@ -626,14 +687,20 @@ export function usePushNotifications({
         writePersistedSyncSig(sig);
         setHasPushSubscription(true);
 
+        const firebaseVapidKey = getBuildTimeFirebaseFcmVapidKey();
         void registerFcmTokenForCurrentUser({
-          vapidKey: publicKey,
+          vapidKey: firebaseVapidKey || publicKey,
+          vapidSource: firebaseVapidKey ? 'firebase-env' : 'server-vapid',
           serviceWorkerRegistration: registration,
           role: userRole,
           lang: language,
           notificationsEnabled: true,
+          forceRefresh: true,
+        }).finally(() => {
+          setFcmDiagnostic(getFcmDiagnostics());
         });
 
+        setSwState(registration.active ? 'active' : 'missing');
         return true;
       } catch (err) {
         if (!options?.silentError) {
@@ -685,35 +752,117 @@ export function usePushNotifications({
     setTestBusy(true);
     setTestResult(null);
     const createdAtMs = Date.now();
+    const currentPerm: NotificationPermission | 'unsupported' = supported
+      ? (() => {
+          try {
+            return window.Notification.permission;
+          } catch {
+            return 'unsupported';
+          }
+        })()
+      : 'unsupported';
+    const currentFcm = getFcmDiagnostics();
+    setFcmDiagnostic(currentFcm);
+
     try {
       const res = await apiFetch<{
         ok?: boolean;
         sent?: number;
+        failed?: number;
+        removed?: number;
+        targetCount?: number;
+        storedSubscriptions?: number;
+        notificationsEnabled?: boolean;
+        vapidSource?: string;
+        errors?: PushTestDiagnosticError[];
         error?: string;
         dispatchLatencyMs?: number;
       }>('/api/push/test', {
         method: 'POST',
         body: JSON.stringify({ lang: language, createdAtMs }),
       });
-      if (res?.ok && (res.sent || 0) > 0) {
-        if (typeof res.dispatchLatencyMs === 'number') {
-          console.debug(`[Grade9Hub Push] test dispatched sent=${res.sent} latency=${res.dispatchLatencyMs}ms`);
-        }
+
+      const ok = Boolean(res?.ok && (res.sent || 0) > 0);
+      if (typeof res?.vapidSource === 'string' && res.vapidSource) {
+        setServerVapidSource(res.vapidSource);
+      }
+      const diagnostic: PushTestDiagnosticResult = {
+        ok,
+        message: ok ? 'sent' : res?.error || 'failed',
+        sent: res?.sent ?? 0,
+        failed: res?.failed ?? 0,
+        removed: res?.removed ?? 0,
+        targetCount: res?.targetCount ?? 0,
+        storedSubscriptions: res?.storedSubscriptions,
+        notificationsEnabled: res?.notificationsEnabled,
+        vapidSource: res?.vapidSource,
+        dispatchLatencyMs: res?.dispatchLatencyMs,
+        errors: Array.isArray(res?.errors) ? res.errors : [],
+        permission: currentPerm,
+        fcmState: currentFcm.state,
+        checkedAtIso: new Date().toISOString(),
+      };
+      setLastTestDiagnostic(diagnostic);
+
+      if (ok) {
+        console.debug(
+          `[Grade9Hub Push] test dispatched sent=${diagnostic.sent} failed=${diagnostic.failed} removed=${diagnostic.removed} latency=${diagnostic.dispatchLatencyMs ?? 'n/a'}ms fcm=${currentFcm.state}`
+        );
         setTestResult({ ok: true, message: 'sent' });
         return true;
       }
-      setTestResult({ ok: false, message: res?.error || 'failed' });
+      console.warn('[Grade9Hub Push] test push failed:', diagnostic);
+      setTestResult({ ok: false, message: diagnostic.message });
       return false;
     } catch (err) {
-      setTestResult({
+      const errMsg = err instanceof Error ? err.message : 'Failed to send test notification.';
+      const diagnostic: PushTestDiagnosticResult = {
         ok: false,
-        message: err instanceof Error ? err.message : 'Failed to send test notification.',
-      });
+        message: errMsg,
+        sent: 0,
+        failed: 0,
+        removed: 0,
+        targetCount: 0,
+        errors: [],
+        permission: currentPerm,
+        fcmState: currentFcm.state,
+        checkedAtIso: new Date().toISOString(),
+      };
+      setLastTestDiagnostic(diagnostic);
+      console.warn('[Grade9Hub Push] test push error:', diagnostic);
+      setTestResult({ ok: false, message: errMsg });
       return false;
     } finally {
       setTestBusy(false);
     }
-  }, [language]);
+  }, [language, supported]);
+
+  const forceRefreshFcmToken = useCallback(async () => {
+    const [reg, vapidInfo] = await Promise.all([
+      ensureServiceWorkerActive({ timeoutMs: 8000 }),
+      resolveVapidKey(),
+    ]);
+    if (!reg) {
+      setSwState('missing');
+      const snap = getFcmDiagnostics();
+      setFcmDiagnostic(snap);
+      return snap;
+    }
+    setSwState(reg.active ? 'active' : 'missing');
+    const firebaseVapidKey = getBuildTimeFirebaseFcmVapidKey();
+    await registerFcmTokenForCurrentUser({
+      vapidKey: firebaseVapidKey || vapidInfo.publicKey,
+      vapidSource: firebaseVapidKey ? 'firebase-env' : 'server-vapid',
+      serviceWorkerRegistration: reg,
+      role: userRole,
+      lang: language,
+      notificationsEnabled: userNotificationsEnabled,
+      forceRefresh: true,
+    });
+    const nextDiag = getFcmDiagnostics();
+    setFcmDiagnostic(nextDiag);
+    return nextDiag;
+  }, [resolveVapidKey, userRole, language, userNotificationsEnabled]);
 
   return {
     supported,
@@ -731,9 +880,14 @@ export function usePushNotifications({
     error,
     testBusy,
     testResult,
+    lastTestDiagnostic,
+    fcmDiagnostic,
+    swState,
+    serverVapidSource,
     subscribe,
     unsubscribe,
     sendTestPush,
     refreshStatus,
+    forceRefreshFcmToken,
   };
 }

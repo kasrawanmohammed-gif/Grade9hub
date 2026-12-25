@@ -204,18 +204,70 @@ self.addEventListener('activate', (event: ExtendableEvent) => {
   );
 });
 
-const SW_TAG_DEDUPE_MS = 60_000;
+const SW_TAG_DEDUPE_MS = 90_000;
 const recentSwPushTags = new Map<string, number>();
 
-function checkAndMarkSwTag(tag: string): boolean {
-  if (!tag || tag === 'grade9hub-notification' || tag === 'grade9hub-test') return false;
-  const now = Date.now();
+function isGenericSwTag(tag: string): boolean {
+  return (
+    !tag ||
+    tag === 'grade9hub-notification' ||
+    tag === 'grade9hub-announcement' ||
+    tag === 'grade9hub-reply' ||
+    tag === 'grade9hub-material' ||
+    tag === 'grade9hub-question' ||
+    tag === 'grade9hub-chapter' ||
+    tag === 'grade9hub-test'
+  );
+}
+
+function pruneSwTags(now: number): void {
   for (const [k, ts] of recentSwPushTags.entries()) {
     if (now - ts > SW_TAG_DEDUPE_MS) recentSwPushTags.delete(k);
   }
-  const prev = recentSwPushTags.get(tag);
-  recentSwPushTags.set(tag, now);
-  return Boolean(prev && now - prev <= SW_TAG_DEDUPE_MS);
+}
+
+function buildSwTagAliases(tag: string, data?: Record<string, unknown>): string[] {
+  const aliases = new Set<string>();
+  const normalizedTag = tag.startsWith('grade9hub-ann-')
+    ? `grade9hub-announcement-${tag.slice('grade9hub-ann-'.length)}`
+    : tag;
+  if (!isGenericSwTag(normalizedTag)) aliases.add(normalizedTag);
+  const annId = Number(data?.announcementId);
+  if (Number.isFinite(annId) && annId > 0) aliases.add(`grade9hub-announcement-${annId}`);
+  const notifId = Number(data?.notificationId);
+  if (Number.isFinite(notifId) && notifId > 0) aliases.add(`grade9hub-notif-${notifId}`);
+  const peerId = Number(data?.peerId);
+  if (Number.isFinite(peerId) && peerId > 0) aliases.add(`grade9hub-dm-${peerId}`);
+  return Array.from(aliases);
+}
+
+function markSwAliasesSeen(aliases: string[]): void {
+  const now = Date.now();
+  pruneSwTags(now);
+  for (const raw of aliases) {
+    if (typeof raw !== 'string') continue;
+    const normalized = raw.trim().startsWith('grade9hub-ann-')
+      ? `grade9hub-announcement-${raw.trim().slice('grade9hub-ann-'.length)}`
+      : raw.trim();
+    if (!isGenericSwTag(normalized)) {
+      recentSwPushTags.set(normalized, now);
+    }
+  }
+}
+
+function checkAndMarkSwTag(tag: string, data?: Record<string, unknown>): boolean {
+  const aliases = buildSwTagAliases(tag, data);
+  if (aliases.length === 0) return false;
+  const now = Date.now();
+  pruneSwTags(now);
+  const alreadySeen = aliases.some((alias) => {
+    const prev = recentSwPushTags.get(alias);
+    return Boolean(prev && now - prev <= SW_TAG_DEDUPE_MS);
+  });
+  for (const alias of aliases) {
+    recentSwPushTags.set(alias, now);
+  }
+  return alreadySeen;
 }
 
 function applySwAppBadge(count?: number): void {
@@ -240,12 +292,14 @@ function applySwAppBadge(count?: number): void {
 }
 
 self.addEventListener('message', (event: ExtendableMessageEvent) => {
-  const msg = event.data as { type?: string; count?: number } | undefined;
+  const msg = event.data as { type?: string; count?: number; aliases?: string[] } | undefined;
   if (!msg) return;
   if (msg.type === 'SKIP_WAITING') {
     event.waitUntil(self.skipWaiting());
   } else if (msg.type === 'SET_APP_BADGE') {
     applySwAppBadge(typeof msg.count === 'number' ? msg.count : 0);
+  } else if (msg.type === 'MARK_TAG_SEEN' && Array.isArray(msg.aliases)) {
+    markSwAliasesSeen(msg.aliases.slice(0, 12));
   }
 });
 
@@ -410,7 +464,7 @@ self.addEventListener('push', (event: PushEvent) => {
         );
       }
 
-      const isDuplicateSwTag = checkAndMarkSwTag(safeTag);
+      const isDuplicateSwTag = checkAndMarkSwTag(safeTag, payload.data);
       const rawUnreadBadge = payload.data?.unreadCount;
       const parsedUnreadBadge =
         rawUnreadBadge !== undefined ? Number(rawUnreadBadge) : undefined;
@@ -514,8 +568,20 @@ self.addEventListener('notificationclick', (event: NotificationEvent) => {
   event.notification.close();
   const notifData = (event.notification.data || {}) as Record<string, unknown>;
   const rawUrl = typeof notifData.url === 'string' && notifData.url ? notifData.url : '/';
-  const fullTargetUrl = new URL(rawUrl, self.location.origin);
   const tabFromData = typeof notifData.tab === 'string' && notifData.tab ? notifData.tab : '';
+  let fullTargetUrl: URL;
+  try {
+    const candidate = new URL(rawUrl, self.location.origin);
+    fullTargetUrl =
+      candidate.origin === self.location.origin
+        ? candidate
+        : new URL(`/?tab=${encodeURIComponent(tabFromData || 'notifications')}`, self.location.origin);
+  } catch {
+    fullTargetUrl = new URL(
+      `/?tab=${encodeURIComponent(tabFromData || 'notifications')}`,
+      self.location.origin
+    );
+  }
   const tab = fullTargetUrl.searchParams.get('tab') || tabFromData || 'notifications';
   if (!fullTargetUrl.searchParams.get('tab')) {
     fullTargetUrl.searchParams.set('tab', tab);

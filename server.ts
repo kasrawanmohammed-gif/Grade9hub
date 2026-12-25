@@ -62,6 +62,7 @@ import { sendVerificationCodeEmail, isSmtpConfigured } from './server/email.ts';
 import {
   countUserPushSubscriptions,
   getPublicVapidKey,
+  getVapidKeyMeta,
   LocalizedPushFactory,
   normalizePushLang,
   PushLang,
@@ -7307,7 +7308,7 @@ async function startServer() {
 
   app.get('/api/push/vapid-public-key', (_req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    res.json({ publicKey: getPublicVapidKey(), configured: true });
+    res.json({ publicKey: getPublicVapidKey(), configured: true, source: getVapidKeyMeta().source });
   });
 
   app.get('/api/push/status', requirePushAuth, (req: AuthenticatedRequest, res: Response) => {
@@ -7322,8 +7323,13 @@ async function startServer() {
         .get(endpoint, user.id) as { id: number } | undefined;
       currentEndpointRegistered = Boolean(match);
     }
+    const userPref = db
+      .prepare('SELECT notifications_enabled FROM users WHERE id = ?')
+      .get(user.id) as { notifications_enabled?: number } | undefined;
     res.json({
       configured: true,
+      vapidSource: getVapidKeyMeta().source,
+      notificationsEnabled: userPref?.notifications_enabled !== 0,
       subscriptionCount,
       currentEndpointRegistered,
       persistence: 'sqlite',
@@ -7390,6 +7396,12 @@ async function startServer() {
     const user = req.user!;
     const lang = normalizePushLang(req.body?.lang);
     const createdAtMs = Date.now();
+    const totalStoredSubscriptions = countUserPushSubscriptions(user.id);
+    const userPref = db
+      .prepare('SELECT notifications_enabled FROM users WHERE id = ?')
+      .get(user.id) as { notifications_enabled?: number } | undefined;
+    const notificationsEnabled = userPref?.notifications_enabled !== 0;
+
     const result = await sendPushToUser(user.id, {
       title:
         lang === 'ku'
@@ -7414,10 +7426,28 @@ async function startServer() {
     });
 
     if (result.sent === 0) {
+      const errorMsg =
+        totalStoredSubscriptions === 0
+          ? 'No active push subscription found on this account. Enable Push Notifications first.'
+          : !notificationsEnabled
+          ? 'Notifications are turned off on this account profile. Enable Push Notifications first.'
+          : result.errors.length > 0
+          ? `Push delivery failed for ${result.failed}/${result.targetCount} device(s): ${result.errors
+              .map((e) => `${e.host} (${e.statusCode ?? 'err'}): ${e.message}`)
+              .join('; ')}`
+          : 'Push delivery failed with no successful targets.';
+
       res.status(400).json({
         ok: false,
         sent: 0,
-        error: 'No active push subscription found on this account. Enable Push Notifications first.',
+        failed: result.failed,
+        removed: result.removed,
+        targetCount: result.targetCount,
+        storedSubscriptions: totalStoredSubscriptions,
+        notificationsEnabled,
+        vapidSource: getVapidKeyMeta().source,
+        errors: result.errors,
+        error: errorMsg,
       });
       return;
     }
@@ -7427,6 +7457,11 @@ async function startServer() {
       sent: result.sent,
       failed: result.failed,
       removed: result.removed,
+      targetCount: result.targetCount,
+      storedSubscriptions: totalStoredSubscriptions,
+      notificationsEnabled,
+      vapidSource: getVapidKeyMeta().source,
+      errors: result.errors,
       createdAtMs: result.createdAtMs,
       dispatchedAtMs: result.dispatchedAtMs,
       dispatchLatencyMs: result.dispatchLatencyMs,
