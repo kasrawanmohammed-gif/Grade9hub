@@ -1,13 +1,15 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
   Database,
+  Download,
   Info,
   Lock,
   RefreshCw,
   ShieldCheck,
   Trash2,
+  Upload,
   Users,
   X,
 } from 'lucide-react';
@@ -83,6 +85,21 @@ function getCopy(lang: AppLanguage) {
       resultTitle: 'ئەنجامی پاککردنەوە',
       resultBackup: 'فایلی یەدەگ:',
       never: 'هیچ چالاکییەک نییە',
+      googleTitle: 'هاوتاکردن تەنها لەگەڵ هەژمارە ماوەکانی Google',
+      googleDesc:
+        'لیستی UID یان ئیمەیڵی هەژمارە ماوەکانی Google دابنێ (یان فایلی JSON/CSV ـی Firebase Auth باربکە) بۆ دۆزینەوەی هەموو تۆمارە سڕاوەکان و نا-Googleـەکان.',
+      googlePlaceholder:
+        'هەر UID یان ئیمەیڵێک لە دێڕێکدا یان بە کۆما جیاکراوە...',
+      uploadExport: 'بارکردنی JSON / CSV',
+      clearAllowlist: 'پاککردنەوەی لیست',
+      parsedSummary: (uids: number, emails: number, skipped: number) =>
+        `${uids} Google UID · ${emails} ئیمەیڵ${skipped > 0 ? ` · ${skipped} نا-Google پشتگوێ خرا` : ''}`,
+      allowlistActiveBadge: (uids: number, emails: number) =>
+        `هاوتاکردنی Google چالاکە (${uids} UID / ${emails} ئیمەیڵ)`,
+      exportReport: 'داگرتنی ڕاپۆرت (JSON)',
+      parseError: 'فایلەکە بە شێوەی JSON یان CSV نەخوێندرایەوە.',
+      importSuccess: (uids: number, emails: number, skipped: number) =>
+        `${uids} UID و ${emails} ئیمەیڵی Google بارکران${skipped > 0 ? ` (${skipped} هەژماری نا-Google جیاکرانەوە)` : ''}.`,
     };
   }
   if (lang === 'ar') {
@@ -129,6 +146,20 @@ function getCopy(lang: AppLanguage) {
       resultTitle: 'نتيجة التنظيف',
       resultBackup: 'النسخة الاحتياطية:',
       never: 'لا يوجد نشاط',
+      googleTitle: 'المطابقة مع حسابات Google المتبقية فقط',
+      googleDesc:
+        'الصق معرّفات UID أو رسائل البريد الإلكتروني لحسابات Google المتبقية (أو ارفع ملف JSON/CSV من Firebase Auth) لاكتشاف جميع السجلات المحذوفة أو غير المرتبطة بـ Google.',
+      googlePlaceholder: 'كل UID أو بريد إلكتروني في سطر أو مفصول بفاصلة...',
+      uploadExport: 'رفع JSON / CSV',
+      clearAllowlist: 'مسح القائمة',
+      parsedSummary: (uids: number, emails: number, skipped: number) =>
+        `${uids} Google UID · ${emails} بريد${skipped > 0 ? ` · تم استبعاد ${skipped} غير Google` : ''}`,
+      allowlistActiveBadge: (uids: number, emails: number) =>
+        `مطابقة Google نشطة (${uids} UID / ${emails} بريد)`,
+      exportReport: 'تنزيل التقرير (JSON)',
+      parseError: 'تعذّر قراءة الملف. استخدم تصدير Firebase Auth JSON أو CSV أو نص عادي.',
+      importSuccess: (uids: number, emails: number, skipped: number) =>
+        `تم استيراد ${uids} UID و ${emails} بريد Google${skipped > 0 ? ` (تم استبعاد ${skipped} حساب غير Google)` : ''}.`,
     };
   }
   return {
@@ -174,7 +205,107 @@ function getCopy(lang: AppLanguage) {
     resultTitle: 'Cleanup Completed',
     resultBackup: 'Backup saved:',
     never: 'No activity',
+    googleTitle: 'Reconcile Against Remaining Google Accounts',
+    googleDesc:
+      'Paste remaining Google UIDs and/or emails (or upload a Firebase Auth export JSON/CSV) to flag every deleted or non-Google record across Firestore and SQLite before purging.',
+    googlePlaceholder: 'One Google UID or email per line (or comma-separated)...',
+    uploadExport: 'Upload JSON / CSV',
+    clearAllowlist: 'Clear List',
+    parsedSummary: (uids: number, emails: number, skipped: number) =>
+      `${uids} Google UID(s) · ${emails} email(s)${skipped > 0 ? ` · ${skipped} non-Google excluded` : ''}`,
+    allowlistActiveBadge: (uids: number, emails: number) =>
+      `Google Allowlist Active (${uids} UID / ${emails} email)`,
+    exportReport: 'Export Report (JSON)',
+    parseError: 'Could not parse file. Use a Firebase Auth JSON export, CSV, or plain UID/email list.',
+    importSuccess: (uids: number, emails: number, skipped: number) =>
+      `Loaded ${uids} Google UID(s) and ${emails} email(s)${skipped > 0 ? ` (${skipped} non-Google skipped)` : ''}.`,
   };
+}
+
+interface ParsedGoogleAllowlist {
+  uids: string[];
+  emails: string[];
+  skippedNonGoogle: number;
+}
+
+function parseRawAllowlistText(raw: string): ParsedGoogleAllowlist {
+  const uidSet = new Set<string>();
+  const emailSet = new Set<string>();
+  const tokens = raw
+    .split(/[\s,;]+/)
+    .map((t) => t.replace(/^["']|["']$/g, '').trim())
+    .filter(Boolean);
+  for (const tok of tokens) {
+    if (tok.includes('@') && tok.includes('.')) {
+      emailSet.add(tok.toLowerCase());
+    } else if (/^[A-Za-z0-9_-]{8,128}$/.test(tok)) {
+      uidSet.add(tok);
+    }
+  }
+  return {
+    uids: Array.from(uidSet).slice(0, 2000),
+    emails: Array.from(emailSet).slice(0, 2000),
+    skippedNonGoogle: 0,
+  };
+}
+
+function parseUploadedAuthExport(content: string): ParsedGoogleAllowlist {
+  const trimmed = content.trim();
+  if (!trimmed) return { uids: [], emails: [], skippedNonGoogle: 0 };
+
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    const parsed: unknown = JSON.parse(trimmed);
+    const records: unknown[] = Array.isArray(parsed)
+      ? parsed
+      : parsed && typeof parsed === 'object' && Array.isArray((parsed as { users?: unknown[] }).users)
+      ? (parsed as { users: unknown[] }).users
+      : [];
+    if (records.length > 0) {
+      const uidSet = new Set<string>();
+      const emailSet = new Set<string>();
+      let skippedNonGoogle = 0;
+
+      for (const entry of records) {
+        if (typeof entry === 'string') {
+          const single = parseRawAllowlistText(entry);
+          single.uids.forEach((u) => uidSet.add(u));
+          single.emails.forEach((e) => emailSet.add(e));
+          continue;
+        }
+        if (!entry || typeof entry !== 'object') continue;
+        const rec = entry as {
+          localId?: unknown;
+          uid?: unknown;
+          email?: unknown;
+          disabled?: unknown;
+          providerUserInfo?: Array<{ providerId?: unknown }>;
+        };
+        if (rec.disabled === true) {
+          skippedNonGoogle += 1;
+          continue;
+        }
+        if (Array.isArray(rec.providerUserInfo)) {
+          const hasGoogle = rec.providerUserInfo.some((p) => p?.providerId === 'google.com');
+          if (!hasGoogle) {
+            skippedNonGoogle += 1;
+            continue;
+          }
+        }
+        const uid = String(rec.localId ?? rec.uid ?? '').trim();
+        const email = String(rec.email ?? '').trim().toLowerCase();
+        if (uid && /^[A-Za-z0-9_-]{8,128}$/.test(uid)) uidSet.add(uid);
+        if (email && email.includes('@')) emailSet.add(email);
+      }
+
+      return {
+        uids: Array.from(uidSet).slice(0, 2000),
+        emails: Array.from(emailSet).slice(0, 2000),
+        skippedNonGoogle,
+      };
+    }
+  }
+
+  return parseRawAllowlistText(trimmed);
 }
 
 function mergeAuditReports(
@@ -249,6 +380,8 @@ function mergeAuditReports(
       isDuplicate: existing.isDuplicate || item.isDuplicate,
       isTestAccount: existing.isTestAccount || item.isTestAccount,
       isOrphaned: existing.isOrphaned || item.isOrphaned,
+      notInGoogleAllowlist: existing.notInGoogleAllowlist || item.notInGoogleAllowlist,
+      authProvider: existing.authProvider || item.authProvider,
     });
   };
 
@@ -294,6 +427,17 @@ function mergeAuditReports(
       sqliteReport?.firebaseAuthNote ||
       cloudReport?.firebaseAuthNote ||
       CLOUD_FIREBASE_AUTH_DELETION_NOTE,
+    googleReconcileActive: Boolean(
+      sqliteReport?.googleReconcileActive || cloudReport?.googleReconcileActive
+    ),
+    allowedGoogleUidsCount: Math.max(
+      sqliteReport?.allowedGoogleUidsCount || 0,
+      cloudReport?.allowedGoogleUidsCount || 0
+    ),
+    allowedGoogleEmailsCount: Math.max(
+      sqliteReport?.allowedGoogleEmailsCount || 0,
+      cloudReport?.allowedGoogleEmailsCount || 0
+    ),
   };
 }
 
@@ -315,6 +459,15 @@ export const AccountCleanupPanel: React.FC<AccountCleanupPanelProps> = ({
   const [purging, setPurging] = useState(false);
   const [purgeResult, setPurgeResult] = useState<AccountCleanupPurgeResult | null>(null);
   const [purgeError, setPurgeError] = useState<string | null>(null);
+  const [allowlistText, setAllowlistText] = useState('');
+  const [skippedNonGoogleCount, setSkippedNonGoogleCount] = useState(0);
+  const [importNotice, setImportNotice] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const parsedAllowlist = useMemo(() => {
+    const parsed = parseRawAllowlistText(allowlistText);
+    return { ...parsed, skippedNonGoogle: skippedNonGoogleCount };
+  }, [allowlistText, skippedNonGoogleCount]);
 
   useModalScrollLock(confirmOpen);
 
@@ -331,6 +484,51 @@ export const AccountCleanupPanel: React.FC<AccountCleanupPanelProps> = ({
 
   const orphanKey = (ref: AccountCleanupOrphanRef) => `${ref.collection}:${ref.docId}`;
 
+  const handleUploadAllowlist = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const content = await file.text();
+      const parsed = parseUploadedAuthExport(content);
+      const mergedLines = [...parsed.uids, ...parsed.emails];
+      setAllowlistText(mergedLines.join('\n'));
+      setSkippedNonGoogleCount(parsed.skippedNonGoogle);
+      setImportNotice(
+        copy.importSuccess(parsed.uids.length, parsed.emails.length, parsed.skippedNonGoogle)
+      );
+      setScanError(null);
+    } catch {
+      setImportNotice(null);
+      setScanError(copy.parseError);
+    }
+  };
+
+  const handleDownloadAuditReport = () => {
+    if (!report) return;
+    const dateSlug = new Date().toISOString().slice(0, 10);
+    const payload = {
+      ...report,
+      exportedAt: new Date().toISOString(),
+      allowlistPreview: {
+        googleUidCount: parsedAllowlist.uids.length,
+        googleEmailCount: parsedAllowlist.emails.length,
+        skippedNonGoogleCount: parsedAllowlist.skippedNonGoogle,
+      },
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], {
+      type: 'application/json;charset=utf-8',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `grade9hub-reconcile-audit-${dateSlug}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
+
   const handleRunAudit = async () => {
     setScanning(true);
     setScanError(null);
@@ -339,16 +537,27 @@ export const AccountCleanupPanel: React.FC<AccountCleanupPanelProps> = ({
     setSelectedItemKeys(new Set());
     setSelectedOrphanKeys(new Set());
 
+    const allowedGoogleUids = parsedAllowlist.uids;
+    const allowedGoogleEmails = parsedAllowlist.emails;
+
     try {
       const [sqliteRes, cloudRes] = await Promise.all([
         apiFetch<AccountCleanupAuditReport>('/api/admin/cleanup/audit', {
           method: 'POST',
-          body: JSON.stringify({ inactiveDays }),
+          body: JSON.stringify({
+            inactiveDays,
+            allowedGoogleUids,
+            allowedGoogleEmails,
+          }),
         }).catch((err) => {
           console.warn('SQLite cleanup audit skipped:', err);
           return null;
         }),
-        runCloudAccountCleanupAudit({ inactiveDays }).catch((err) => {
+        runCloudAccountCleanupAudit({
+          inactiveDays,
+          allowedGoogleUids,
+          allowedGoogleEmails,
+        }).catch((err) => {
           console.warn('Firestore cleanup audit skipped:', err);
           return null;
         }),
@@ -478,6 +687,9 @@ export const AccountCleanupPanel: React.FC<AccountCleanupPanelProps> = ({
             };
 
       const deletedSqliteIds = sqliteRes?.deletedSqliteIds || [];
+      const deletedCloudUids = Array.from(
+        new Set([...(sqliteRes?.deletedCloudUids || []), ...cloudRes.deletedCloudUids])
+      );
       const deletedEmails = Array.from(
         new Set([...(sqliteRes?.deletedEmails || []), ...cloudRes.deletedEmails])
       );
@@ -486,6 +698,7 @@ export const AccountCleanupPanel: React.FC<AccountCleanupPanelProps> = ({
         viewerUserId: currentUserId,
         userIds: deletedSqliteIds,
         emails: deletedEmails,
+        uids: deletedCloudUids,
       });
 
       const combinedResult: AccountCleanupPurgeResult = {
@@ -493,7 +706,7 @@ export const AccountCleanupPanel: React.FC<AccountCleanupPanelProps> = ({
         backupDbFile: sqliteRes?.backupDbFile ?? null,
         backupJsonFile: sqliteRes?.backupJsonFile ?? null,
         deletedSqliteIds,
-        deletedCloudUids: cloudRes.deletedCloudUids,
+        deletedCloudUids,
         deletedEmails,
         deletedOrphanDocs: cloudRes.deletedOrphanDocs,
         skipped: [...(sqliteRes?.skipped || []), ...cloudRes.skipped],
@@ -567,6 +780,73 @@ export const AccountCleanupPanel: React.FC<AccountCleanupPanelProps> = ({
             <p className="text-[#5C450B]/90">{copy.backupNote}</p>
           </div>
         </div>
+      </div>
+
+      {/* Google-Only Allowlist Reconciliation */}
+      <div className="rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] p-3.5 space-y-2.5">
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div className="min-w-0">
+            <p className="text-xs font-bold text-[#1C1917]">{copy.googleTitle}</p>
+            <p className="text-[11px] text-[#57534E] mt-0.5">{copy.googleDesc}</p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".json,.csv,.txt,application/json,text/csv,text/plain"
+              className="hidden"
+              onChange={(e) => void handleUploadAllowlist(e)}
+            />
+            <button
+              type="button"
+              disabled={scanning || purging}
+              onClick={() => fileInputRef.current?.click()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#E6DFD5] bg-white px-2.5 py-1.5 text-xs font-semibold text-[#6B1118] hover:border-[#6B1118] disabled:opacity-50 cursor-pointer"
+            >
+              <Upload className="w-3.5 h-3.5" />
+              <span>{copy.uploadExport}</span>
+            </button>
+            {allowlistText.trim().length > 0 && (
+              <button
+                type="button"
+                disabled={scanning || purging}
+                onClick={() => {
+                  setAllowlistText('');
+                  setSkippedNonGoogleCount(0);
+                  setImportNotice(null);
+                }}
+                className="rounded-lg border border-[#E6DFD5] bg-white px-2.5 py-1.5 text-xs font-semibold text-[#57534E] hover:border-[#6B1118] disabled:opacity-50 cursor-pointer"
+              >
+                {copy.clearAllowlist}
+              </button>
+            )}
+          </div>
+        </div>
+        <textarea
+          value={allowlistText}
+          onChange={(e) => {
+            setAllowlistText(e.target.value);
+            setSkippedNonGoogleCount(0);
+            setImportNotice(null);
+          }}
+          rows={3}
+          dir="ltr"
+          disabled={scanning || purging}
+          placeholder={copy.googlePlaceholder}
+          className="w-full rounded-xl border border-[#E6DFD5] bg-white px-3 py-2 text-xs font-mono text-[#1C1917] focus:outline-none focus:border-[#6B1118] disabled:opacity-50"
+        />
+        {(parsedAllowlist.uids.length > 0 || parsedAllowlist.emails.length > 0 || importNotice) && (
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+            <span className="font-semibold text-[#065F46]">
+              {copy.parsedSummary(
+                parsedAllowlist.uids.length,
+                parsedAllowlist.emails.length,
+                parsedAllowlist.skippedNonGoogle
+              )}
+            </span>
+            {importNotice && <span className="text-[#57534E]">{importNotice}</span>}
+          </div>
+        )}
       </div>
 
       {scanError && (
@@ -649,12 +929,30 @@ export const AccountCleanupPanel: React.FC<AccountCleanupPanelProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#57534E]">
-            <span className="inline-flex items-center gap-1.5">
-              <Database className="w-3.5 h-3.5" />
-              SQLite: {report.summary.sqliteTotal} · Firestore: {report.summary.firestoreTotal} ·{' '}
-              {formatUtcDateTime(report.generatedAt)}
-            </span>
             <div className="flex flex-wrap items-center gap-2">
+              <span className="inline-flex items-center gap-1.5">
+                <Database className="w-3.5 h-3.5" />
+                SQLite: {report.summary.sqliteTotal} · Firestore: {report.summary.firestoreTotal} ·{' '}
+                {formatUtcDateTime(report.generatedAt)}
+              </span>
+              {report.googleReconcileActive && (
+                <span className="inline-flex items-center rounded-md bg-[#ECFDF5] border border-[#059669]/30 px-2 py-0.5 text-[10px] font-bold text-[#065F46]">
+                  {copy.allowlistActiveBadge(
+                    report.allowedGoogleUidsCount || 0,
+                    report.allowedGoogleEmailsCount || 0
+                  )}
+                </span>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={handleDownloadAuditReport}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#E6DFD5] bg-white px-2.5 py-1 text-xs font-semibold text-[#1C1917] hover:border-[#6B1118] cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>{copy.exportReport}</span>
+              </button>
               <button
                 type="button"
                 onClick={handleSelectAllEligible}

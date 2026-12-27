@@ -4189,22 +4189,25 @@ export async function writeCloudAccountRevocation(
 ): Promise<void> {
   if (!(await isCurrentUserCloudAdmin())) return;
   const normalized = clampStr(email, 180).toLowerCase();
-  if (!normalized || normalized === MAIN_ADMIN_EMAIL) return;
-
-  const accountKey = await sha256AccountKey(normalized);
   const cleanUid = clampStr(targetUid || '', 128);
   const hasValidUid = Boolean(cleanUid && VALID_ID_REGEX.test(cleanUid));
+  if (normalized === MAIN_ADMIN_EMAIL) return;
+  if (!normalized && !hasValidUid) return;
 
-  try {
-    await setDoc(doc(db, 'account_revocations', accountKey), {
-      revocationKey: accountKey,
-      accountKey,
-      ...(hasValidUid ? { targetUid: cleanUid } : {}),
-      reason,
-      revokedAt: serverTimestamp(),
-    });
-  } catch {
-    // non-fatal revocation tombstone write
+  let accountKey = '';
+  if (normalized) {
+    accountKey = await sha256AccountKey(normalized);
+    try {
+      await setDoc(doc(db, 'account_revocations', accountKey), {
+        revocationKey: accountKey,
+        accountKey,
+        ...(hasValidUid ? { targetUid: cleanUid } : {}),
+        reason,
+        revokedAt: serverTimestamp(),
+      });
+    } catch {
+      // non-fatal revocation tombstone write
+    }
   }
 
   if (hasValidUid) {
@@ -4214,7 +4217,7 @@ export async function writeCloudAccountRevocation(
         await setDoc(doc(db, 'account_revocations', uidKey), {
           revocationKey: uidKey,
           targetUid: cleanUid,
-          accountKey,
+          ...(accountKey ? { accountKey } : {}),
           reason,
           revokedAt: serverTimestamp(),
         });
@@ -5223,12 +5226,35 @@ export async function deleteCloudFcmTokensForUid(uid: string): Promise<number> {
 
 export async function runCloudAccountCleanupAudit(options?: {
   inactiveDays?: number;
+  allowedGoogleUids?: string[];
+  allowedGoogleEmails?: string[];
 }): Promise<AccountCleanupAuditReport | null> {
   if (!(await isCurrentUserCloudAdmin())) return null;
   const rawDays = Number(options?.inactiveDays);
   const inactiveDays = Number.isFinite(rawDays)
     ? Math.min(365, Math.max(7, Math.floor(rawDays)))
     : 60;
+  const allowedUidSet = new Set(
+    (options?.allowedGoogleUids || [])
+      .map((u) => clampStr(u, 128))
+      .filter((u) => Boolean(u))
+      .slice(0, 2000)
+  );
+  const allowedEmailSet = new Set(
+    (options?.allowedGoogleEmails || [])
+      .map((e) => clampStr(e, 180).toLowerCase())
+      .filter((e) => Boolean(e) && e.includes('@'))
+      .slice(0, 2000)
+  );
+  const googleReconcileActive = allowedUidSet.size > 0 || allowedEmailSet.size > 0;
+  const matchesGoogleAllowlist = (uid?: string, email?: string): boolean => {
+    const cleanUid = clampStr(uid || '', 128);
+    const cleanEmail = clampStr(email || '', 180).toLowerCase();
+    if (cleanEmail === MAIN_ADMIN_EMAIL) return true;
+    if (cleanUid && allowedUidSet.has(cleanUid)) return true;
+    if (cleanEmail && allowedEmailSet.has(cleanEmail)) return true;
+    return false;
+  };
   const nowMs = Date.now();
   const thresholdMs = inactiveDays * 24 * 60 * 60 * 1000;
   const selfUid = auth.currentUser?.uid || '';
@@ -5327,12 +5353,20 @@ export async function runCloudAccountCleanupAudit(options?: {
 
   const userAccountKeys = new Set<string>();
   const userEmails = new Map<string, string[]>();
+  const allowedAccountKeys = new Set<string>();
+  for (const em of allowedEmailSet) {
+    allowedAccountKeys.add(await sha256AccountKey(em));
+  }
+  const protectedUids = new Set<string>();
+  if (selfUid) protectedUids.add(selfUid);
+  const protectedAccountKeys = new Set<string>([await sha256AccountKey(MAIN_ADMIN_EMAIL)]);
   const rawRecords: Array<{
     uid: string;
     email: string;
     name: string;
     role: 'student' | 'teacher';
     isAdmin: boolean;
+    authProvider: string;
     createdAt: string;
     lastActiveIso: string;
     lastActiveMs: number;
@@ -5402,12 +5436,23 @@ export async function runCloudAccountCleanupAudit(options?: {
     if (dmInfo && dmInfo.count > 0) collections.push('direct_messages');
     if (adminsByUid.has(uid)) collections.push('admins');
 
+    if (email === MAIN_ADMIN_EMAIL || isAdmin || role === 'teacher' || (selfUid && uid === selfUid)) {
+      protectedUids.add(uid);
+      if (email) {
+        protectedAccountKeys.add(await sha256AccountKey(email));
+      }
+    }
+    if (email && matchesGoogleAllowlist(uid, email)) {
+      allowedAccountKeys.add(await sha256AccountKey(email));
+    }
+
     rawRecords.push({
       uid,
       email,
       name: clampStr(d.name || d.displayName, 120) || 'Grade 9 Student',
       role,
       isAdmin,
+      authProvider: clampStr(d.authProvider || d.provider || '', 64),
       createdAt: clampStr(d.createdAtIso, 64) || toIsoFromTimestampOrString(d.createdAt),
       lastActiveIso,
       lastActiveMs,
@@ -5446,39 +5491,76 @@ export async function runCloudAccountCleanupAudit(options?: {
 
   for (const [docId, d] of lbById.entries()) {
     const uid = clampStr(d.uid || docId, 128);
+    const email = clampStr(d.email, 180).toLowerCase();
+    const isProtected =
+      protectedUids.has(uid) ||
+      protectedUids.has(docId) ||
+      protectedAccountKeys.has(docId) ||
+      email === MAIN_ADMIN_EMAIL;
     const isRevoked = revokedUids.has(uid) || revokedKeys.has(docId);
     const matchesUser = usersByUid.has(docId) || usersByUid.has(uid) || userAccountKeys.has(docId);
-    if (!matchesUser || isRevoked) {
+    const outsideGoogleAllowlist =
+      googleReconcileActive &&
+      !isProtected &&
+      !matchesGoogleAllowlist(uid, email) &&
+      !allowedUidSet.has(docId) &&
+      !allowedAccountKeys.has(docId);
+    if (!matchesUser || isRevoked || outsideGoogleAllowlist) {
       orphanCounts.leaderboard_entries += 1;
       orphanRefs.push({
         collection: 'leaderboard_entries',
         docId,
         uid: uid || undefined,
-        reason: isRevoked ? 'Revoked deleted account remnant' : 'No matching /users profile',
+        email: email || undefined,
+        reason: isRevoked
+          ? 'Revoked deleted account remnant'
+          : outsideGoogleAllowlist
+          ? 'Not in remaining Google Auth allowlist'
+          : 'No matching /users profile',
       });
     }
   }
 
   for (const [docId, d] of peerById.entries()) {
     const uid = clampStr(d.uid || docId, 128);
+    const email = clampStr(d.email, 180).toLowerCase();
+    const isProtected =
+      protectedUids.has(uid) ||
+      protectedUids.has(docId) ||
+      protectedAccountKeys.has(docId) ||
+      email === MAIN_ADMIN_EMAIL;
     const isRevoked = revokedUids.has(uid) || revokedKeys.has(docId);
     const matchesUser = usersByUid.has(docId) || usersByUid.has(uid) || userAccountKeys.has(docId);
-    if (!matchesUser || isRevoked) {
+    const outsideGoogleAllowlist =
+      googleReconcileActive &&
+      !isProtected &&
+      !matchesGoogleAllowlist(uid, email) &&
+      !allowedUidSet.has(docId) &&
+      !allowedAccountKeys.has(docId);
+    if (!matchesUser || isRevoked || outsideGoogleAllowlist) {
       orphanCounts.peer_presence += 1;
       orphanRefs.push({
         collection: 'peer_presence',
         docId,
         uid: uid || undefined,
-        reason: isRevoked ? 'Revoked deleted account remnant' : 'No matching /users profile',
+        email: email || undefined,
+        reason: isRevoked
+          ? 'Revoked deleted account remnant'
+          : outsideGoogleAllowlist
+          ? 'Not in remaining Google Auth allowlist'
+          : 'No matching /users profile',
       });
     }
   }
 
   for (const [docId, d] of fcmById.entries()) {
     const uid = clampStr(d.uid, 128);
+    const isProtected = Boolean(uid && protectedUids.has(uid));
     const isRevoked = Boolean(uid && revokedUids.has(uid));
     const matchesUser = Boolean(uid && usersByUid.has(uid));
-    if (!uid || !matchesUser || isRevoked) {
+    const outsideGoogleAllowlist =
+      googleReconcileActive && !isProtected && (!uid || !matchesGoogleAllowlist(uid, ''));
+    if (!uid || !matchesUser || isRevoked || outsideGoogleAllowlist) {
       orphanCounts.fcm_tokens += 1;
       orphanRefs.push({
         collection: 'fcm_tokens',
@@ -5488,6 +5570,8 @@ export async function runCloudAccountCleanupAudit(options?: {
           ? 'FCM token belongs to revoked account'
           : !uid
           ? 'FCM token missing owner UID'
+          : outsideGoogleAllowlist
+          ? 'Not in remaining Google Auth allowlist'
           : 'No matching /users profile',
       });
     }
@@ -5495,21 +5579,42 @@ export async function runCloudAccountCleanupAudit(options?: {
 
   for (const [docId, d] of schoolByKey.entries()) {
     const email = clampStr(d.email, 180).toLowerCase();
+    const uid = clampStr(d.uid || d.firebaseUid || '', 128);
+    const isProtected =
+      email === MAIN_ADMIN_EMAIL ||
+      protectedAccountKeys.has(docId) ||
+      Boolean(uid && protectedUids.has(uid));
     const isRevoked = revokedKeys.has(docId);
     const matchesUser = userAccountKeys.has(docId) || (Boolean(email) && userEmails.has(email));
+    const outsideGoogleAllowlist =
+      googleReconcileActive &&
+      !isProtected &&
+      !matchesGoogleAllowlist(uid, email) &&
+      !allowedAccountKeys.has(docId);
     if (isRevoked && email !== MAIN_ADMIN_EMAIL) {
       orphanCounts.school_accounts += 1;
       orphanRefs.push({
         collection: 'school_accounts',
         docId,
+        uid: uid || undefined,
         email: email || undefined,
         reason: 'Revoked deleted account mirror',
+      });
+    } else if (outsideGoogleAllowlist) {
+      orphanCounts.school_accounts += 1;
+      orphanRefs.push({
+        collection: 'school_accounts',
+        docId,
+        uid: uid || undefined,
+        email: email || undefined,
+        reason: 'Not in remaining Google Auth allowlist',
       });
     } else if (!matchesUser && isExcludedTestAccount(String(d.name || ''), email)) {
       orphanCounts.school_accounts += 1;
       orphanRefs.push({
         collection: 'school_accounts',
         docId,
+        uid: uid || undefined,
         email: email || undefined,
         reason: 'Unlinked test/probe mirror record',
       });
@@ -5524,6 +5629,8 @@ export async function runCloudAccountCleanupAudit(options?: {
     const isDuplicate = Boolean(keeperUid && keeperUid !== r.uid);
     const isOrphaned = !r.email;
     const isRevoked = revokedUids.has(r.uid);
+    const notInGoogleAllowlist =
+      googleReconcileActive && !isMainAdmin && !isSelf && !matchesGoogleAllowlist(r.uid, r.email);
 
     const ageMs = r.lastActiveMs > 0 ? Math.max(0, nowMs - r.lastActiveMs) : Number.POSITIVE_INFINITY;
     const daysInactive =
@@ -5542,9 +5649,18 @@ export async function runCloudAccountCleanupAudit(options?: {
       reasons.push('Your active administrator account');
     } else if (r.role === 'teacher' || r.isAdmin) {
       reasons.push('Teacher / administrator role');
+      if (notInGoogleAllowlist) {
+        reasons.push('Not in Google allowlist — review manually');
+      }
     } else if (isRevoked) {
       category = 'duplicate_or_orphaned';
       reasons.push('Already revoked (leftover Firestore profile)');
+    } else if (notInGoogleAllowlist) {
+      category = 'duplicate_or_orphaned';
+      reasons.push('Not in remaining Google Auth allowlist');
+      if (r.authProvider && r.authProvider !== 'google.com') {
+        reasons.push(`Auth provider: ${r.authProvider}`);
+      }
     } else if (isTestAccount) {
       category = 'duplicate_or_orphaned';
       reasons.push('Test/probe account prefix');
@@ -5563,6 +5679,7 @@ export async function runCloudAccountCleanupAudit(options?: {
           : 'No recorded activity'
       );
     } else {
+      if (googleReconcileActive) reasons.push('Matched remaining Google Auth allowlist');
       if (isRecent) reasons.push(`Active within last ${inactiveDays} days`);
       if (r.quizzesCompleted > 0) reasons.push(`${r.quizzesCompleted} quiz attempt(s)`);
       if (r.messagesCount > 0) reasons.push(`${r.messagesCount} message(s)`);
@@ -5589,6 +5706,8 @@ export async function runCloudAccountCleanupAudit(options?: {
       isDuplicate,
       isTestAccount,
       isOrphaned: isOrphaned || isRevoked,
+      notInGoogleAllowlist,
+      authProvider: r.authProvider || undefined,
     };
   });
 
@@ -5615,6 +5734,9 @@ export async function runCloudAccountCleanupAudit(options?: {
     orphanRefs,
     backupAvailable: false,
     firebaseAuthNote: CLOUD_FIREBASE_AUTH_DELETION_NOTE,
+    googleReconcileActive,
+    allowedGoogleUidsCount: allowedUidSet.size,
+    allowedGoogleEmailsCount: allowedEmailSet.size,
   };
 }
 
@@ -5681,13 +5803,16 @@ export async function purgeCloudAccountsAndOrphansAsAdmin(params: {
     }
   }
 
+  const revokedOrphanMarkers = new Set<string>();
   for (const ref of params.orphanRefs) {
     if (!ref.docId || !VALID_ID_REGEX.test(ref.docId)) continue;
-    if (ref.email && ref.email.toLowerCase() === MAIN_ADMIN_EMAIL) {
+    const refEmail = clampStr(ref.email || '', 180).toLowerCase();
+    const refUid = clampStr(ref.uid || '', 128);
+    if (refEmail === MAIN_ADMIN_EMAIL) {
       skipped.push({ label: `${ref.collection}/${ref.docId}`, reason: 'Main admin is protected' });
       continue;
     }
-    if (selfUid && ref.uid === selfUid) {
+    if (selfUid && refUid === selfUid) {
       skipped.push({
         label: `${ref.collection}/${ref.docId}`,
         reason: 'Belongs to your active admin account',
@@ -5695,6 +5820,19 @@ export async function purgeCloudAccountsAndOrphansAsAdmin(params: {
       continue;
     }
     try {
+      const markerKey = `${refEmail}|${refUid}`;
+      if ((refEmail || refUid) && !revokedOrphanMarkers.has(markerKey)) {
+        revokedOrphanMarkers.add(markerKey);
+        await writeCloudAccountRevocation(refEmail, refUid || undefined, 'account_deleted').catch(
+          () => {}
+        );
+        if (refUid && !deletedCloudUids.includes(refUid)) {
+          deletedCloudUids.push(refUid);
+        }
+        if (refEmail && !deletedEmails.includes(refEmail)) {
+          deletedEmails.push(refEmail);
+        }
+      }
       await deleteDoc(doc(db, ref.collection, ref.docId));
       deletedOrphanDocs += 1;
     } catch (err) {

@@ -653,6 +653,12 @@ function isPrivilegedCachedUser(): boolean {
   return Boolean(cached && (cached.role === 'teacher' || cached.isAdmin));
 }
 
+function isAdminCachedUser(): boolean {
+  const cached = getCachedUserLocal();
+  if (!cached) return false;
+  return Boolean(cached.isAdmin || cached.email?.trim().toLowerCase() === MAIN_ADMIN_EMAIL);
+}
+
 function buildFirebaseAppUser(
   uid: string,
   fbEmail: string,
@@ -4736,13 +4742,19 @@ async function triggerVercelPushSend(payload: Record<string, unknown>): Promise<
   }
 
   if (pathname === '/api/admin/cleanup/audit' && method === 'POST') {
-    if (!isPrivilegedCachedUser()) {
+    if (!isAdminCachedUser()) {
       throw new StaticFallbackHttpError('Administrator privileges required.', 403);
     }
     const rawDays = Number(body?.inactiveDays);
     const inactiveDays = Number.isFinite(rawDays)
       ? Math.min(365, Math.max(7, Math.floor(rawDays)))
       : 60;
+    const allowedUids = Array.isArray(body?.allowedGoogleUids)
+      ? body.allowedGoogleUids.map((u: unknown) => String(u || '').trim()).filter(Boolean)
+      : [];
+    const allowedEmails = Array.isArray(body?.allowedGoogleEmails)
+      ? body.allowedGoogleEmails.map((e: unknown) => String(e || '').trim().toLowerCase()).filter(Boolean)
+      : [];
     // In cloud/static mode, Firestore audit & orphan discovery run directly in AccountCleanupPanel.
     return {
       generatedAt: new Date().toISOString(),
@@ -4766,11 +4778,14 @@ async function triggerVercelPushSend(payload: Record<string, unknown>): Promise<
       orphanRefs: [],
       backupAvailable: false,
       firebaseAuthNote: CLOUD_FIREBASE_AUTH_DELETION_NOTE,
+      googleReconcileActive: allowedUids.length > 0 || allowedEmails.length > 0,
+      allowedGoogleUidsCount: allowedUids.length,
+      allowedGoogleEmailsCount: allowedEmails.length,
     };
   }
 
   if (pathname === '/api/admin/cleanup/purge' && method === 'POST') {
-    if (!isPrivilegedCachedUser()) {
+    if (!isAdminCachedUser()) {
       throw new StaticFallbackHttpError('Administrator privileges required.', 403);
     }
     const confirmationText = String(body?.confirmationText || '').trim().toUpperCase();

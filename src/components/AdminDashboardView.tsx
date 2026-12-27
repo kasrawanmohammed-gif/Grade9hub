@@ -2933,18 +2933,20 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
               </div>
             </div>
 
-            <AccountCleanupPanel
-              lang={language}
-              currentUserId={currentUser.id}
-              onPurgeComplete={async () => {
-                await Promise.all([
-                  onRefreshDashboard(),
-                  fetchRegisteredUsers(),
-                  fetchCommunityOverview(),
-                  fetchBackups(),
-                ]);
-              }}
-            />
+            {(currentUser.isAdmin || currentUser.email.trim().toLowerCase() === MAIN_ADMIN_EMAIL) && (
+              <AccountCleanupPanel
+                lang={language}
+                currentUserId={currentUser.id}
+                onPurgeComplete={async () => {
+                  await Promise.all([
+                    onRefreshDashboard(),
+                    fetchRegisteredUsers(),
+                    fetchCommunityOverview(),
+                    fetchBackups(),
+                  ]);
+                }}
+              />
+            )}
 
             <div className="relative">
               <Search className="w-4 h-4 text-[#57534E] absolute start-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />

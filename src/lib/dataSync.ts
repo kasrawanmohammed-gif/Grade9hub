@@ -3142,6 +3142,7 @@ export async function purgeDeletedAccountsFromLocalCache(params: {
   viewerUserId?: number;
   userIds?: number[];
   emails?: string[];
+  uids?: string[];
 }): Promise<void> {
   const idSet = new Set((params.userIds || []).filter((id) => Number.isFinite(id) && id > 0));
   const emailSet = new Set(
@@ -3149,13 +3150,19 @@ export async function purgeDeletedAccountsFromLocalCache(params: {
       .map((e) => String(e || '').trim().toLowerCase())
       .filter((e) => Boolean(e) && e !== MAIN_ADMIN_EMAIL)
   );
-  if (idSet.size === 0 && emailSet.size === 0) return;
+  const uidSet = new Set(
+    (params.uids || []).map((u) => String(u || '').trim()).filter(Boolean)
+  );
+  if (idSet.size === 0 && emailSet.size === 0 && uidSet.size === 0) return;
 
-  const isDeletedPerf = (item?: { id?: number; email?: string } | null): boolean => {
+  const isDeletedPerf = (item?: { id?: number; email?: string; cloudUid?: string } | null): boolean => {
     if (!item) return false;
     if (typeof item.id === 'number' && idSet.has(item.id)) return true;
     const em = String(item.email || '').trim().toLowerCase();
+    if (em === MAIN_ADMIN_EMAIL) return false;
     if (em && emailSet.has(em)) return true;
+    const uid = String(item.cloudUid || '').trim();
+    if (uid && uidSet.has(uid)) return true;
     return false;
   };
 

@@ -884,6 +884,8 @@ export interface AccountCleanupAuditItem {
   isDuplicate?: boolean;
   isTestAccount?: boolean;
   isOrphaned?: boolean;
+  notInGoogleAllowlist?: boolean;
+  authProvider?: string;
   orphanRefs?: AccountCleanupOrphanRef[];
 }
 
@@ -906,6 +908,9 @@ export interface AccountCleanupAuditReport {
   orphanRefs: AccountCleanupOrphanRef[];
   backupAvailable: boolean;
   firebaseAuthNote: string;
+  googleReconcileActive?: boolean;
+  allowedGoogleUidsCount?: number;
+  allowedGoogleEmailsCount?: number;
 }
 
 export interface AccountCleanupPurgeResult {

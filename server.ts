@@ -1593,6 +1593,29 @@ function requireTeacher(req: AuthenticatedRequest, res: Response, next: NextFunc
   next();
 }
 
+function requireAdmin(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
+  const { user, needsPassportRestore, sessionRevoked } = getAuthenticatedUserWithMeta(req);
+  if (!user) {
+    res.status(401).json({
+      error: sessionRevoked
+        ? 'Your account session was ended or removed by an administrator.'
+        : 'Authentication required.',
+      ...(sessionRevoked ? { sessionRevoked: true, reason: 'account_deleted' } : {}),
+      ...(needsPassportRestore && !sessionRevoked
+        ? { needsPassportRestore: true, dbEmpty: getRealUserCount() === 0 }
+        : {}),
+    });
+    return;
+  }
+  const isMainAdmin = user.email.trim().toLowerCase() === TEACHER_EMAIL.toLowerCase();
+  if (!user.isAdmin && !isMainAdmin) {
+    res.status(403).json({ error: 'Administrator privileges required.' });
+    return;
+  }
+  req.user = user;
+  next();
+}
+
 async function requirePushAuth(
   req: AuthenticatedRequest,
   res: Response,
@@ -4435,18 +4458,37 @@ async function startServer() {
     return /^(?:e2e|probe)/i.test(cleanName) || /^(?:e2e|probe)/i.test(emailLocal);
   };
 
-  app.post('/api/admin/cleanup/audit', requireTeacher, (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/admin/cleanup/audit', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
     const requester = req.user!;
     const rawDays = Number(req.body?.inactiveDays);
     const inactiveDays = Number.isFinite(rawDays)
       ? Math.min(365, Math.max(7, Math.floor(rawDays)))
       : 60;
+    const allowedUidSet = new Set(
+      (Array.isArray(req.body?.allowedGoogleUids) ? req.body.allowedGoogleUids : [])
+        .map((u: unknown) => String(u || '').trim())
+        .filter((u: string) => u.length > 0 && u.length <= 128)
+        .slice(0, 2000)
+    );
+    const allowedEmailSet = new Set(
+      (Array.isArray(req.body?.allowedGoogleEmails) ? req.body.allowedGoogleEmails : [])
+        .map((e: unknown) => String(e || '').trim().toLowerCase())
+        .filter((e: string) => e.length > 0 && e.length <= 180 && e.includes('@'))
+        .slice(0, 2000)
+    );
+    const googleReconcileActive = allowedUidSet.size > 0 || allowedEmailSet.size > 0;
+    const matchesGoogleAllowlist = (uid: string, email: string): boolean => {
+      if (email === TEACHER_EMAIL.toLowerCase()) return true;
+      if (uid && allowedUidSet.has(uid)) return true;
+      if (email && allowedEmailSet.has(email)) return true;
+      return false;
+    };
     const nowMs = Date.now();
     const thresholdMs = inactiveDays * 24 * 60 * 60 * 1000;
 
     const rows = db
       .prepare(
-        `SELECT u.id, u.name, u.email, u.role, u.is_admin, u.grade,
+        `SELECT u.id, u.name, u.email, u.firebase_uid, u.role, u.is_admin, u.grade,
                 u.created_at, u.last_active_at, u.last_login_at,
                 COALESCE(qa.quizzes_completed, 0) AS quizzes_completed,
                 qa.latest_quiz_at AS latest_quiz_at,
@@ -4495,6 +4537,7 @@ async function startServer() {
       id: number;
       name: string;
       email: string;
+      firebase_uid: string | null;
       role: string;
       is_admin: number;
       grade: string;
@@ -4552,6 +4595,7 @@ async function startServer() {
 
     const items = rows.map((r) => {
       const normEmail = String(r.email || '').trim().toLowerCase();
+      const fbUid = String(r.firebase_uid || '').trim();
       const isMainAdmin = normEmail === TEACHER_EMAIL.toLowerCase();
       const isSelf = r.id === requester.id;
       const isPrivileged = r.role === 'teacher' || Boolean(r.is_admin);
@@ -4559,6 +4603,8 @@ async function startServer() {
       const keeperId = keeperIdByEmail.get(normEmail);
       const isDuplicate = keeperId !== undefined && keeperId !== r.id;
       const isOrphaned = !normEmail;
+      const notInGoogleAllowlist =
+        googleReconcileActive && !isMainAdmin && !isSelf && !matchesGoogleAllowlist(fbUid, normEmail);
 
       const latestCandidates = [
         r.last_active_at,
@@ -4611,6 +4657,15 @@ async function startServer() {
       } else if (isPrivileged) {
         category = 'protected';
         reasons.push('Teacher / administrator role');
+        if (notInGoogleAllowlist) {
+          reasons.push('Not in Google allowlist — review manually');
+        }
+      } else if (notInGoogleAllowlist) {
+        category = 'duplicate_or_orphaned';
+        reasons.push('Not in remaining Google Auth allowlist');
+        if (!fbUid) {
+          reasons.push('No linked Firebase Google UID');
+        }
       } else if (isTestAccount) {
         category = 'duplicate_or_orphaned';
         reasons.push('Test/probe account prefix');
@@ -4632,6 +4687,7 @@ async function startServer() {
         );
       } else {
         category = 'protected';
+        if (googleReconcileActive) reasons.push('Matched remaining Google Auth allowlist');
         if (isRecent) reasons.push(`Active within last ${inactiveDays} days`);
         if (r.quizzes_completed > 0) reasons.push(`${r.quizzes_completed} quiz attempt(s)`);
         if (r.answers_count > 0) reasons.push(`${r.answers_count} answered question(s)`);
@@ -4643,6 +4699,7 @@ async function startServer() {
         key: `sqlite:${r.id}`,
         source: 'sqlite' as const,
         id: r.id,
+        uid: fbUid || undefined,
         email: r.email || '',
         name: r.name || 'Grade 9 Student',
         role: (r.role === 'teacher' ? 'teacher' : 'student') as 'student' | 'teacher',
@@ -4659,6 +4716,7 @@ async function startServer() {
         isDuplicate,
         isTestAccount,
         isOrphaned,
+        notInGoogleAllowlist,
       };
     });
 
@@ -4686,12 +4744,15 @@ async function startServer() {
       orphanRefs: [],
       backupAvailable: true,
       firebaseAuthNote: FIREBASE_AUTH_DELETION_NOTE,
+      googleReconcileActive,
+      allowedGoogleUidsCount: allowedUidSet.size,
+      allowedGoogleEmailsCount: allowedEmailSet.size,
     });
   });
 
   app.post(
     '/api/admin/cleanup/purge',
-    requireTeacher,
+    requireAdmin,
     async (req: AuthenticatedRequest, res: Response) => {
       const requester = req.user!;
       const confirmationText = String(req.body?.confirmationText || '').trim().toUpperCase();
@@ -4738,6 +4799,7 @@ async function startServer() {
       }
 
       const deletedSqliteIds: number[] = [];
+      const deletedCloudUids: string[] = [];
       const deletedEmails: string[] = [];
       const skipped: Array<{ label: string; reason: string }> = [];
       const errors: string[] = [];
@@ -4748,9 +4810,16 @@ async function startServer() {
           continue;
         }
         const row = db
-          .prepare('SELECT id, name, email, role, is_admin FROM users WHERE id = ?')
+          .prepare('SELECT id, name, email, firebase_uid, role, is_admin FROM users WHERE id = ?')
           .get(targetId) as
-          | { id: number; name: string; email: string; role: string; is_admin: number }
+          | {
+              id: number;
+              name: string;
+              email: string;
+              firebase_uid: string | null;
+              role: string;
+              is_admin: number;
+            }
           | undefined;
 
         if (!row) {
@@ -4776,6 +4845,8 @@ async function startServer() {
         if (result.ok) {
           deletedSqliteIds.push(targetId);
           if (result.deletedEmail) deletedEmails.push(result.deletedEmail);
+          const cleanUid = String(row.firebase_uid || '').trim();
+          if (cleanUid) deletedCloudUids.push(cleanUid);
         } else {
           errors.push(`#${targetId}: ${result.error}`);
         }
@@ -4791,7 +4862,7 @@ async function startServer() {
         backupDbFile,
         backupJsonFile,
         deletedSqliteIds,
-        deletedCloudUids: [],
+        deletedCloudUids,
         deletedEmails,
         deletedOrphanDocs: 0,
         skipped,
